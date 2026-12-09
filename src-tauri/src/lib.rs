@@ -13,6 +13,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
         // Fallback: if a platform loads the redirect instead of reporting the navigation,
         // answer it locally and hand the URL to the waiting sign-in.
         .register_uri_scheme_protocol(xal::REDIRECT_SCHEME, |ctx, request| {
@@ -47,6 +48,11 @@ pub fn run() {
             commands::title_detail,
             commands::achievements,
             commands::list_consoles,
+            commands::settings,
+            commands::choose_download_directory,
+            commands::reset_download_directory,
+            commands::reveal_log,
+            commands::copy_redacted_log,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Greenroom");

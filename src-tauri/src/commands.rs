@@ -8,8 +8,11 @@ use crate::xbox::games::{Achievement, Game, TitleDetail};
 use crate::xbox::profile::Profile;
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 
@@ -232,4 +235,95 @@ pub async fn achievements(state: State<'_, AppState>, title_id: String) -> Resul
 #[tauri::command]
 pub async fn list_consoles(state: State<'_, AppState>) -> Result<Vec<Console>> {
     state.service.consoles().await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub version: String,
+    pub download_directory: String,
+    pub custom_download_directory: bool,
+    pub data_directory: String,
+}
+
+fn settings_of(app: &AppHandle, state: &AppState) -> Settings {
+    let config = state.config();
+    Settings {
+        version: app.package_info().version.to_string(),
+        download_directory: config
+            .download_dir(app.path().download_dir().ok())
+            .to_string_lossy()
+            .into_owned(),
+        custom_download_directory: config.download_directory.is_some(),
+        data_directory: state.service.store().dir().to_string_lossy().into_owned(),
+    }
+}
+
+#[tauri::command]
+pub fn settings(app: AppHandle, state: State<'_, AppState>) -> Settings {
+    settings_of(&app, &state)
+}
+
+/// Opens a folder picker; returns the new settings, or None when canceled.
+#[tauri::command]
+pub async fn choose_download_directory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<Settings>> {
+    let (tx, rx) = oneshot::channel();
+    let mut dialog = app.dialog().file().set_title("Download folder");
+    if let Ok(current) = app.path().download_dir() {
+        dialog = dialog.set_directory(state.config().download_dir(Some(current)));
+    }
+    dialog.pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let Some(folder) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = folder
+        .into_path()
+        .map_err(|_| Error::msg("That folder can't be used."))?;
+    let mut config = state.config();
+    config.download_directory = Some(path.to_string_lossy().into_owned());
+    state.save_config(config)?;
+    log::write("settings: download folder changed");
+    Ok(Some(settings_of(&app, &state)))
+}
+
+#[tauri::command]
+pub fn reset_download_directory(app: AppHandle, state: State<'_, AppState>) -> Result<Settings> {
+    let mut config = state.config();
+    config.download_directory = None;
+    state.save_config(config)?;
+    log::write("settings: download folder reset");
+    Ok(settings_of(&app, &state))
+}
+
+#[tauri::command]
+pub fn reveal_log(app: AppHandle) -> Result<()> {
+    let file = log::file().ok_or_else(|| Error::msg("No log yet."))?;
+    let target = if file.exists() {
+        file
+    } else {
+        log::dir()
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::msg("No log yet."))?
+    };
+    app.opener()
+        .reveal_item_in_dir(&target)
+        .map_err(|_| Error::msg("Could not open the folder."))
+}
+
+/// Copies the redacted log so it can be pasted into a bug report.
+#[tauri::command]
+pub fn copy_redacted_log(app: AppHandle) -> Result<usize> {
+    let text = log::redacted_contents();
+    if text.is_empty() {
+        return Err(Error::msg("The log is empty."));
+    }
+    app.clipboard()
+        .write_text(text.clone())
+        .map_err(|_| Error::msg("Could not copy the log."))?;
+    Ok(text.lines().count())
 }

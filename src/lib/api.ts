@@ -70,6 +70,13 @@ export type Console = {
   storage: Array<{ name: string; isDefault: boolean; freeBytes: number | null; totalBytes: number | null }>;
 };
 
+export type Settings = {
+  version: string;
+  downloadDirectory: string;
+  customDownloadDirectory: boolean;
+  dataDirectory: string;
+};
+
 /** Errors from Rust commands: `{ kind, message }`. */
 export type CommandError = { kind: "message" | "signInRequired" | "canceled"; message?: string };
 
@@ -98,6 +105,11 @@ export const api = {
   titleDetail: (titleId: string) => invoke<TitleDetail | null>("title_detail", { titleId }),
   achievements: (titleId: string) => invoke<Achievement[]>("achievements", { titleId }),
   listConsoles: () => invoke<Console[]>("list_consoles"),
+  settings: () => invoke<Settings>("settings"),
+  chooseDownloadDirectory: () => invoke<Settings | null>("choose_download_directory"),
+  resetDownloadDirectory: () => invoke<Settings>("reset_download_directory"),
+  revealLog: () => invoke<void>("reveal_log"),
+  copyRedactedLog: () => invoke<number>("copy_redacted_log"),
   log: (line: string) => invoke<void>("log_ui", { line }).catch(() => undefined),
 };
 

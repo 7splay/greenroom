@@ -1,6 +1,230 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
+  import { api, type Settings } from "../lib/api";
+  import { app } from "../lib/state.svelte";
+
+  let settings = $state<Settings | null>(null);
+  let busy = $state(false);
+  let confirmSignOut = $state(false);
+
+  async function run<T>(action: () => Promise<T>, done?: (value: T) => void) {
+    busy = true;
+    try {
+      done?.(await action());
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const chooseFolder = () =>
+    run(api.chooseDownloadDirectory, (next) => {
+      if (next) {
+        settings = next;
+        app.notify("Download folder changed.");
+      }
+    });
+  const resetFolder = () =>
+    run(api.resetDownloadDirectory, (next) => {
+      settings = next;
+      app.notify("Downloads go to your Downloads folder.");
+    });
+  const copyLog = () => run(api.copyRedactedLog, (lines) => app.notify(`Copied ${lines} log lines.`));
+
+  async function signOut() {
+    if (!confirmSignOut) {
+      confirmSignOut = true;
+      setTimeout(() => (confirmSignOut = false), 4000);
+      return;
+    }
+    await app.signOut();
+  }
+
+  onMount(() => {
+    api
+      .settings()
+      .then((s) => (settings = s))
+      .catch((error) => app.fail(error));
+  });
 </script>
 
 <PageHeader title="Settings" />
-<div class="empty"><p>Coming soon.</p></div>
+
+<div class="sections">
+  <section>
+    <h2>Account</h2>
+    <div class="account">
+      <div class="pic">
+        {#if app.profile?.gamerpic}<img src={app.profile.gamerpic} alt="" />{:else}<Icon
+            name="games"
+            size={26}
+          />{/if}
+      </div>
+      <div class="who">
+        <strong>{app.profile?.gamertag ?? app.account?.gamertag ?? "Xbox profile"}</strong>
+        {#if app.profile?.gamerscore != null}
+          <span class="gold">{app.profile.gamerscore.toLocaleString("en-US")} G</span>
+        {/if}
+      </div>
+      <button class="btn" class:danger={confirmSignOut} onclick={signOut}>
+        <Icon name="logout" size={17} />
+        {confirmSignOut ? "Click again to sign out" : "Sign out"}
+      </button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Downloads</h2>
+    <p class="hint">Clips and screenshots are saved here.</p>
+    <div class="path">
+      <Icon name="folder" size={18} />
+      <code title={settings?.downloadDirectory}>{settings?.downloadDirectory ?? "…"}</code>
+    </div>
+    <div class="actions">
+      <button class="btn" onclick={chooseFolder} disabled={busy}>Change…</button>
+      {#if settings?.customDownloadDirectory}
+        <button class="btn" onclick={resetFolder} disabled={busy}>Use Downloads</button>
+      {/if}
+      {#if settings}
+        <button
+          class="btn"
+          onclick={() => settings && api.reveal(settings.downloadDirectory).catch(app.fail.bind(app))}
+        >
+          Show in folder
+        </button>
+      {/if}
+    </div>
+  </section>
+
+  <section>
+    <h2>Diagnostics</h2>
+    <p class="hint">
+      Greenroom keeps a small local debug log. Tokens, codes, signatures and cookies are redacted. Attach it
+      to bug reports.
+    </p>
+    <div class="actions">
+      <button class="btn" onclick={() => run(api.revealLog)} disabled={busy}>
+        <Icon name="folder" size={17} /> Reveal Log
+      </button>
+      <button class="btn" onclick={copyLog} disabled={busy}>
+        <Icon name="copy" size={17} /> Copy Redacted Log
+      </button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Privacy</h2>
+    <p class="hint">
+      Your sign-in is stored only on this device, in files readable by your user alone. Greenroom talks to
+      Microsoft and Xbox services directly; nothing is sent anywhere else.
+    </p>
+    {#if settings}
+      <div class="path"><Icon name="lock" size={18} /><code>{settings.dataDirectory}</code></div>
+    {/if}
+  </section>
+
+  <section>
+    <h2>About</h2>
+    <p class="about">
+      <strong>Greenroom {settings ? `v${settings.version}` : ""}</strong><br />
+      The unofficial Xbox app for Mac, Linux and Steam Deck.
+    </p>
+    <p class="hint">Not affiliated with or endorsed by Microsoft, Xbox, or Greenlight.</p>
+    <p class="hint">
+      Want Remote Play or cloud gaming? Try
+      <a href="https://github.com/unknownskl/greenlight" target="_blank" rel="noreferrer">Greenlight</a>.
+    </p>
+  </section>
+</div>
+
+<style>
+  .sections {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-width: 860px;
+    padding: 4px 32px 40px;
+  }
+  section {
+    padding: 18px 20px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--line);
+  }
+  h2 {
+    margin: 0 0 10px;
+    font-size: 17px;
+  }
+  .hint {
+    margin: 0 0 12px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .hint:last-child {
+    margin-bottom: 0;
+  }
+  .hint a {
+    color: var(--green-bright);
+  }
+  .account {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .pic {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--raised);
+    box-shadow: 0 0 0 2px var(--green);
+  }
+  .pic img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .who {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  .gold {
+    color: var(--gold);
+    font-weight: 700;
+  }
+  .btn.danger {
+    border-color: #e5484d;
+    color: #ff8a8d;
+  }
+  .path {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    color: var(--muted);
+  }
+  code {
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--raised);
+    color: var(--text);
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .about {
+    margin: 0 0 10px;
+  }
+</style>

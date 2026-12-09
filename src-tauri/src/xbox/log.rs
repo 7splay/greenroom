@@ -28,6 +28,11 @@ pub fn dir() -> Option<&'static Path> {
     DIR.get().map(PathBuf::as_path)
 }
 
+/// Current log file, when logging is set up.
+pub fn file() -> Option<PathBuf> {
+    DIR.get().map(|dir| dir.join(FILE))
+}
+
 pub fn write(line: impl AsRef<str>) {
     if let Some(dir) = DIR.get() {
         write_to(dir, line.as_ref());
