@@ -1,6 +1,7 @@
 //! Tauri commands: thin wrappers around [`XboxService`].
 
 use crate::xbox::captures::{Capture, CaptureKind};
+use crate::xbox::profile::Profile;
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
 use std::sync::{Arc, Mutex};
@@ -135,4 +136,9 @@ pub async fn list_captures(state: State<'_, AppState>) -> Result<CaptureList> {
     }
     items.sort_by(|a, b| b.date.cmp(&a.date));
     Ok(CaptureList { items, failures })
+}
+
+#[tauri::command]
+pub async fn profile(state: State<'_, AppState>) -> Result<Profile> {
+    state.service.profile().await
 }
