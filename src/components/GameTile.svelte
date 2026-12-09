@@ -42,32 +42,22 @@
     width: 100%;
     min-width: 0;
     padding: 0;
-    border: 1px solid var(--line);
+    border: 0;
     border-radius: var(--radius);
     background: var(--surface);
     overflow: hidden;
     text-align: left;
-    /* Hover lift is a transform: the grid cell never changes size. */
-    transition:
-      transform 0.16s ease-out,
-      box-shadow 0.16s,
-      border-color 0.16s;
-  }
-  .tile:hover,
-  .tile:focus-visible {
-    transform: translateY(-5px) scale(1.025);
-    box-shadow:
-      0 16px 34px rgba(0, 0, 0, 0.55),
-      0 0 0 1px var(--green);
-    border-color: var(--green);
-    z-index: 1;
-  }
-  .tile:focus-visible {
-    outline: 3px solid var(--green-bright);
+    outline: 3px solid transparent;
     outline-offset: 0;
-    box-shadow:
-      0 16px 34px rgba(0, 0, 0, 0.55),
-      0 0 24px var(--green-glow);
+    transition: background 0.12s;
+  }
+  .tile:hover {
+    background: var(--raised);
+    outline-color: var(--line-strong);
+  }
+  .tile:focus-visible {
+    background: var(--raised);
+    outline-color: var(--green);
   }
   .art {
     position: relative;
@@ -81,12 +71,11 @@
     right: 8px;
     width: 26px;
     height: 26px;
-    border-radius: 50%;
+    border-radius: 2px;
     display: grid;
     place-items: center;
     background: var(--gold);
     color: #1d1500;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   }
   .pass {
     position: absolute;

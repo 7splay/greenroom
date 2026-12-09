@@ -17,7 +17,7 @@
     display: flex;
     align-items: center;
     gap: 16px;
-    padding: 22px 32px 14px;
+    padding: 24px var(--gutter) 16px;
     flex-wrap: wrap;
   }
   .titles {
@@ -26,9 +26,8 @@
   }
   h1 {
     margin: 0;
-    font-size: 28px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
+    font-size: 26px;
+    font-weight: 600;
   }
   p {
     margin: 2px 0 0;

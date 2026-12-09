@@ -1,19 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#1b1f1c"/>
-      <stop offset="1" stop-color="#0b0d0c"/>
-    </linearGradient>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#5ee05e"/>
-      <stop offset="1" stop-color="#0e7a0e"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.55" r="0.5">
-      <stop offset="0" stop-color="#2fbf2f" stop-opacity="0.35"/>
-      <stop offset="1" stop-color="#2fbf2f" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#glow)"/>
-  <path d="M675 349 A230 230 0 1 0 742 512 H572" fill="none" stroke="url(#g)" stroke-width="128" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="64" y="64" width="896" height="896" rx="180" fill="#107c10"/>
+  <path d="M675 349 A230 230 0 1 0 742 512 H572" fill="none" stroke="#ffffff" stroke-width="120" stroke-linecap="square" stroke-linejoin="miter"/>
 </svg>

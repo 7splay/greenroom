@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app, SECTIONS, type Section } from "../lib/state.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
+  import Logo from "./Logo.svelte";
 
   const ITEMS: Record<Section, { label: string; icon: IconName; key: string }> = {
     captures: { label: "Captures", icon: "captures", key: "1" },
@@ -9,7 +10,6 @@
     settings: { label: "Settings", icon: "settings", key: "4" },
   };
 
-  const active = $derived(SECTIONS.indexOf(app.section));
   const name = $derived(app.profile?.gamertag ?? app.account?.gamertag ?? "Player");
   const initial = $derived(name.slice(0, 1).toUpperCase());
   let picFailed = $state(false);
@@ -17,22 +17,7 @@
 
 <nav class="rail" aria-label="Sections">
   <div class="brand">
-    <svg viewBox="0 0 64 64" width="34" height="34" aria-hidden="true">
-      <defs>
-        <linearGradient id="rail-g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#5ee05e" />
-          <stop offset="1" stop-color="#0e7a0e" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M42.2 21.8A14.4 14.4 0 1 0 46.4 32H35.8"
-        fill="none"
-        stroke="url(#rail-g)"
-        stroke-width="8"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-    </svg>
+    <span class="mark"><Logo size={26} /></span>
     <span class="label wordmark">Greenroom</span>
   </div>
 
@@ -47,13 +32,12 @@
     <div class="label who">
       <strong>{name}</strong>
       {#if app.profile?.gamerscore != null}
-        <span class="score"><b>G</b> {app.profile.gamerscore.toLocaleString("en-US")}</span>
+        <span class="score">{app.profile.gamerscore.toLocaleString("en-US")} G</span>
       {/if}
     </div>
   </div>
 
-  <ul style={`--active:${active}`}>
-    <span class="indicator" aria-hidden="true"></span>
+  <ul>
     {#each SECTIONS as section (section)}
       {@const item = ITEMS[section]}
       <li>
@@ -63,14 +47,14 @@
           onclick={() => app.go(section)}
           title={`${item.label} (Ctrl+${item.key})`}
         >
-          <Icon name={item.icon} size={24} stroke={2.4} />
+          <Icon name={item.icon} size={22} />
           <span class="label">{item.label}</span>
         </button>
       </li>
     {/each}
   </ul>
 
-  <div class="foot label">Unofficial · not affiliated with Microsoft</div>
+  <div class="foot label">Unofficial. Not affiliated with Microsoft.</div>
 </nav>
 
 <style>
@@ -81,81 +65,67 @@
     width: var(--rail);
     display: flex;
     flex-direction: column;
-    gap: 18px;
-    padding: 18px 14px;
+    gap: 12px;
+    padding: 16px 0;
     overflow: hidden;
-    background:
-      radial-gradient(120% 60% at 0% 0%, rgba(16, 124, 16, 0.35), transparent 60%),
-      repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.025) 0 2px, transparent 2px 9px),
-      linear-gradient(180deg, #141816, #0b0d0c);
-    border-right: 1px solid rgba(63, 196, 63, 0.18);
-    transition:
-      width 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
-      box-shadow 0.22s;
+    background: #161616;
+    border-right: 1px solid var(--line);
+    transition: width 0.16s ease-out;
   }
   .rail:hover,
-  .rail:focus-within {
-    width: 248px;
-    box-shadow: 24px 0 60px rgba(0, 0, 0, 0.55);
+  .rail:has(:focus-visible) {
+    width: 232px;
   }
   .label {
     opacity: 0;
-    transform: translateX(-6px);
-    transition:
-      opacity 0.15s,
-      transform 0.2s;
+    transition: opacity 0.12s;
     white-space: nowrap;
   }
   .rail:hover .label,
-  .rail:focus-within .label {
+  .rail:has(:focus-visible) .label {
     opacity: 1;
-    transform: none;
   }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding-left: 8px;
-    height: 40px;
-  }
-  .brand svg {
-    flex: none;
-    filter: drop-shadow(0 0 10px rgba(63, 196, 63, 0.5));
-  }
-  .wordmark {
-    font-weight: 800;
-    font-size: 19px;
-    letter-spacing: -0.02em;
-  }
-
+  .brand,
   .profile {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 6px 4px;
-    border-radius: 14px;
+    gap: 14px;
+    padding: 0 18px;
+  }
+  .brand {
+    height: 36px;
+  }
+  .mark {
+    flex: none;
+    width: 36px;
+    display: grid;
+    place-items: center;
+  }
+  .wordmark {
+    font-weight: 700;
+    font-size: 17px;
+  }
+  .profile {
+    padding-top: 6px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
   }
   .avatar {
     flex: none;
-    width: 48px;
-    height: 48px;
+    width: 36px;
+    height: 36px;
     border-radius: 50%;
-    padding: 3px;
-    background: conic-gradient(from 210deg, var(--green-bright), #0b4d0b, var(--green-bright));
-    box-shadow: 0 0 18px rgba(63, 196, 63, 0.35);
+    overflow: hidden;
+    background: var(--raised);
   }
   .avatar img,
   .avatar span {
     width: 100%;
     height: 100%;
-    border-radius: 50%;
     display: grid;
     place-items: center;
     object-fit: cover;
-    background: #1d2320;
-    font-weight: 800;
-    font-size: 18px;
+    font-weight: 700;
   }
   .who {
     display: flex;
@@ -163,88 +133,60 @@
     min-width: 0;
   }
   .who strong {
-    font-size: 15px;
+    font-size: 14px;
+    font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .score {
-    color: var(--gold);
-    font-weight: 700;
-    font-size: 13px;
+    color: var(--muted);
+    font-size: 12px;
   }
-  .score b {
-    display: inline-grid;
-    place-items: center;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    border: 2px solid currentColor;
-    font-size: 9px;
-    margin-right: 2px;
-  }
-
   ul {
-    --item: 56px;
-    --gap: 6px;
-    position: relative;
     list-style: none;
-    margin: 6px 0 0;
+    margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--gap);
-  }
-  .indicator {
-    position: absolute;
-    left: -14px;
-    top: 0;
-    width: 5px;
-    height: var(--item);
-    border-radius: 0 6px 6px 0;
-    background: var(--green-bright);
-    box-shadow:
-      0 0 12px var(--green-glow),
-      0 0 28px var(--green-glow);
-    transform: translateY(calc(var(--active) * (var(--item) + var(--gap))));
-    transition: transform 0.28s cubic-bezier(0.3, 1.4, 0.5, 1);
   }
   li button {
+    position: relative;
     width: 100%;
-    height: var(--item);
+    height: 48px;
     display: flex;
     align-items: center;
-    gap: 16px;
-    padding: 0 16px;
+    gap: 18px;
+    padding: 0 25px;
     border: 0;
-    border-radius: 14px;
     background: transparent;
     color: var(--muted);
-    font-weight: 700;
-    font-size: 15px;
-    transition:
-      background 0.15s,
-      color 0.15s;
+    font-weight: 600;
+    font-size: 14px;
   }
   li button:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--raised);
     color: var(--text);
   }
   li button.active {
-    color: #fff;
-    background: linear-gradient(90deg, rgba(63, 196, 63, 0.28), rgba(63, 196, 63, 0.06));
+    color: var(--text);
+    background: var(--raised);
   }
-  li button.active :global(.icon) {
-    color: var(--green-bright);
-    filter: drop-shadow(0 0 6px var(--green-glow));
+  li button.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    bottom: 8px;
+    width: 3px;
+    background: var(--green);
   }
   li button:focus-visible {
     outline-offset: -3px;
   }
-
   .foot {
     margin-top: auto;
+    padding: 0 18px;
     font-size: 11px;
     color: var(--faint);
-    padding-left: 6px;
   }
 </style>

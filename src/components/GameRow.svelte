@@ -33,20 +33,19 @@
     gap: 16px;
     width: 100%;
     padding: 8px 14px 8px 8px;
-    border: 1px solid transparent;
-    border-radius: 12px;
+    border: 0;
+    border-radius: var(--radius);
     background: transparent;
     text-align: left;
   }
   .row:hover {
     background: var(--surface);
-    border-color: var(--line);
   }
   .art {
     position: relative;
     width: 56px;
     height: 56px;
-    border-radius: 9px;
+    border-radius: 2px;
     overflow: hidden;
   }
   .name {

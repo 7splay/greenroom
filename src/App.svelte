@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Banners from "./components/Banners.svelte";
+  import ConfirmDialog from "./components/ConfirmDialog.svelte";
+  import Logo from "./components/Logo.svelte";
   import Rail from "./components/Rail.svelte";
   import { watchGamepads } from "./lib/gamepad";
   import { isTextField, moveFocus, type Direction } from "./lib/nav";
@@ -27,6 +29,12 @@
   function onKeydown(event: KeyboardEvent) {
     const mod = event.metaKey || event.ctrlKey;
     const field = isTextField(event.target);
+    if (app.inputCapture && !app.confirmation && !mod && !field && event.key !== "Escape") {
+      if (app.inputCapture({ source: "key", key: event.key })) {
+        event.preventDefault();
+        return;
+      }
+    }
     if (event.key === "Escape" || (mod && event.key === "[") || (event.altKey && event.key === "ArrowLeft")) {
       if (app.back()) event.preventDefault();
       else if (field) (event.target as HTMLElement).blur();
@@ -60,6 +68,7 @@
   onMount(() => {
     void app.restore();
     return watchGamepads((action) => {
+      if (!app.confirmation && app.inputCapture?.({ source: "pad", action })) return;
       if ("move" in action) {
         moveFocus(action.move);
         return;
@@ -96,7 +105,10 @@
   <main>
     <Banners />
     {#if !app.ready}
-      <div class="empty"><div class="spinner"></div></div>
+      <div class="loading">
+        <Logo size={56} />
+        <div class="spinner"></div>
+      </div>
     {:else if !app.account}
       <SignIn />
     {:else if app.section === "captures"}
@@ -111,15 +123,27 @@
   </main>
 </div>
 
+{#if app.confirmation}
+  {#key app.confirmation}<ConfirmDialog request={app.confirmation} />{/key}
+{/if}
+
 <style>
   .shell {
     position: relative;
     height: 100%;
     padding-left: var(--rail);
-    background: radial-gradient(90% 50% at 100% 0%, rgba(16, 124, 16, 0.12), transparent 60%), var(--bg);
+    background: var(--bg);
   }
   .shell.signed-out {
     padding-left: 0;
+  }
+  .loading {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 28px;
   }
   main {
     position: relative;

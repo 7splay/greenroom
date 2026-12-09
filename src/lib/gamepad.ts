@@ -1,17 +1,23 @@
 /**
  * Controller support (Steam Deck, Xbox and other standard-mapping pads):
  * D-pad / left stick move focus, A activates, B goes back, LB/RB switch sections.
+ * X, Y, View and Guide are reported too, for the console remote.
  */
 import type { Direction } from "./nav";
 
-export type PadAction = { move: Direction } | { press: "a" | "b" | "lb" | "rb" | "start" };
+export type PadButton = "a" | "b" | "x" | "y" | "lb" | "rb" | "view" | "start" | "guide";
+export type PadAction = { move: Direction } | { press: PadButton };
 
 const BUTTONS: Record<number, PadAction> = {
   0: { press: "a" },
   1: { press: "b" },
+  2: { press: "x" },
+  3: { press: "y" },
   4: { press: "lb" },
   5: { press: "rb" },
+  8: { press: "view" },
   9: { press: "start" },
+  16: { press: "guide" },
   12: { move: "up" },
   13: { move: "down" },
   14: { move: "left" },

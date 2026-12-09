@@ -60,7 +60,8 @@ function visible(element: HTMLElement): boolean {
 
 /** Moves focus from the active element. Returns false when nothing qualifies. */
 export function moveFocus(direction: Direction, root: ParentNode = document): boolean {
-  const scope = (document.querySelector("[data-modal]") as ParentNode | null) ?? root;
+  const modals = document.querySelectorAll("[data-modal]");
+  const scope = (modals[modals.length - 1] as ParentNode | undefined) ?? root;
   const elements = Array.from(scope.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(visible);
   const active = document.activeElement as HTMLElement | null;
   if (!active || active === document.body || !elements.includes(active)) {

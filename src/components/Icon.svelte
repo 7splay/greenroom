@@ -32,9 +32,25 @@
     image: "M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15 9h.01",
     film: "M4 5h16v14H4zM8 5v14M16 5v14M4 9.5h4M4 14.5h4M16 9.5h4M16 14.5h4",
     power: "M12 3v8M6.3 6.6a8 8 0 1 0 11.4 0",
+    trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6",
+    select: "M4 4h16v16H4zM8 12l3 3 5-6",
+    gamepad:
+      "M7.5 7h9a4.5 4.5 0 0 1 4.4 5.4l-.9 4.4a2.3 2.3 0 0 1-4 1l-1.8-2.3h-4.4L8 17.8a2.3 2.3 0 0 1-4-1l-.9-4.4A4.5 4.5 0 0 1 7.5 7z",
+    volumeUp: "M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11",
+    volumeDown: "M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6",
+    mute: "M4 9h4l5-4v14l-5-4H4zM16 9l5 6M21 9l-5 6",
+    pause: "M7 5h3v14H7zM14 5h3v14h-3z",
+    next: "M6 5l9 7-9 7zM17 5v14",
+    previous: "M18 5l-9 7 9 7zM7 5v14",
+    home: "M4 11l8-7 8 7M6 9.5V20h12V9.5",
+    menu: "M5 7h14M5 12h14M5 17h14",
+    view: "M5 5h6v6H5zM13 13h6v6h-6z",
+    apps: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+    restart: "M20 12a8 8 0 1 1-2.3-5.6M20 4v4h-4",
     sparkle: "M12 3l2 5.5L19.5 10.5 14 12.5 12 18l-2-5.5L4.5 10.5 10 8.5z",
   } as const;
   export type IconName = keyof typeof PATHS;
+  const FILLED = new Set<string>(["play", "pause", "next", "previous"]);
 </script>
 
 <script lang="ts">
@@ -53,7 +69,7 @@
   stroke-linejoin="round"
   aria-hidden="true"
 >
-  <path d={PATHS[name]} fill={name === "play" ? "currentColor" : "none"} />
+  <path d={PATHS[name]} fill={FILLED.has(name) ? "currentColor" : "none"} />
 </svg>
 
 <style>

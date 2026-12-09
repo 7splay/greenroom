@@ -146,17 +146,17 @@
     flex-direction: column;
     gap: 14px;
     max-width: 860px;
-    padding: 4px 32px 40px;
+    padding: 4px var(--gutter) 40px;
   }
   section {
     padding: 18px 20px;
     border-radius: var(--radius);
     background: var(--surface);
-    border: 1px solid var(--line);
   }
   h2 {
     margin: 0 0 10px;
-    font-size: 17px;
+    font-size: 16px;
+    font-weight: 600;
   }
   .hint {
     margin: 0 0 12px;
@@ -182,7 +182,6 @@
     display: grid;
     place-items: center;
     background: var(--raised);
-    box-shadow: 0 0 0 2px var(--green);
   }
   .pic img {
     width: 100%;
@@ -197,10 +196,6 @@
   .gold {
     color: var(--gold);
     font-weight: 700;
-  }
-  .btn.danger {
-    border-color: #e5484d;
-    color: #ff8a8d;
   }
   .path:last-child {
     margin-bottom: 0;
