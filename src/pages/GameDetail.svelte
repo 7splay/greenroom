@@ -44,20 +44,50 @@
   let backButton = $state<HTMLButtonElement>();
   let consoles = $state<Console[]>([]);
   let consolesRequested = false;
+  /** Console ids that already have this game installed. */
+  let installedOn = $state<Set<string>>(new Set());
+  let installedAppsLoaded = $state(false);
+  let installStateLoading = $state(false);
+  let installStateFailed = $state(false);
   let installing = $state<string | null>(null);
   let closed = false;
 
   const productId = $derived(detail?.productId ?? null);
   // Consoles with remote features on; installs are queued even while they sleep.
   const targets = $derived(consoles.filter((c) => c.remoteManagementEnabled));
+  const installTargets = $derived(targets.filter((c) => !installedOn.has(c.id)));
 
   $effect(() => {
-    if (!productId || consolesRequested) return;
+    // Wait for the detail so "installed" is matched against a real product id, not null.
+    const pid = productId;
+    if (!pid || consolesRequested) return;
     consolesRequested = true;
+    installStateLoading = true;
     api
       .listConsoles()
-      .then((list) => (consoles = list))
-      .catch((error) => void api.log(`install targets unavailable: ${errorText(error)}`));
+      .then(async (list) => {
+        consoles = list;
+        const checks = await Promise.all(
+          list
+            .filter((c) => c.remoteManagementEnabled)
+            .map(async (target) => {
+              try {
+                const apps = await api.installedApps(target.id);
+                return apps.some((item) => item.productId === pid) ? target.id : null;
+              } catch (error) {
+                void api.log(`installed games unavailable console=${target.id}: ${errorText(error)}`);
+                return null;
+              }
+            }),
+        );
+        installedOn = new Set(checks.filter((id): id is string => id !== null));
+        installedAppsLoaded = true;
+      })
+      .catch((error) => {
+        installStateFailed = true;
+        void api.log(`install targets unavailable: ${errorText(error)}`);
+      })
+      .finally(() => (installStateLoading = false));
   });
 
   async function install(target: Console) {
@@ -225,9 +255,13 @@
             <dd>{game.lastPlayed ? relativeTime(game.lastPlayed) : "—"}</dd>
           </div>
         </dl>
-        {#if productId && targets.length}
+        {#if productId && installStateLoading}
+          <div class="install" aria-label="Checking console install status">
+            <div class="spinner small"></div>
+          </div>
+        {:else if productId && installedAppsLoaded && installTargets.length}
           <div class="install">
-            {#each targets as target (target.id)}
+            {#each installTargets as target (target.id)}
               <button
                 class="btn"
                 title={manageBlocked(target) ?? undefined}
@@ -242,7 +276,10 @@
                 Install on {target.name}
               </button>
             {/each}
-            <span class="fine">For games you own or have through Game Pass.</span>
+          </div>
+        {:else if productId && installStateFailed}
+          <div class="install">
+            <span class="fine">Install status unavailable</span>
           </div>
         {/if}
       </div>
@@ -471,7 +508,9 @@
     border: 4px solid var(--bg);
   }
   .title {
+    position: relative;
     min-width: 0;
+    flex: 1;
     padding-bottom: 4px;
   }
   h1 {
@@ -504,15 +543,16 @@
     font-variant-numeric: tabular-nums;
   }
   .install {
+    position: absolute;
+    top: 0;
+    right: 0;
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    margin-top: 16px;
   }
   .fine {
-    font-size: 12px;
     color: var(--muted);
+    font-size: 12px;
   }
   .spinner.small {
     width: 16px;
@@ -687,6 +727,12 @@
   @media (max-width: 900px) {
     .overview {
       grid-template-columns: 1fr;
+    }
+  }
+  @media (max-width: 700px) {
+    .install {
+      position: static;
+      margin-top: 12px;
     }
   }
 </style>
