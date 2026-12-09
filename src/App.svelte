@@ -1,53 +1,130 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+  import Banners from "./components/Banners.svelte";
+  import Rail from "./components/Rail.svelte";
+  import { watchGamepads } from "./lib/gamepad";
+  import { isTextField, moveFocus, type Direction } from "./lib/nav";
+  import { app, SECTIONS } from "./lib/state.svelte";
+  import Captures from "./pages/Captures.svelte";
+  import Consoles from "./pages/Consoles.svelte";
+  import Games from "./pages/Games.svelte";
+  import Settings from "./pages/Settings.svelte";
+  import SignIn from "./pages/SignIn.svelte";
 
-  type Account = { xuid: string; gamertag: string | null };
+  const ARROWS: Record<string, Direction> = {
+    ArrowUp: "up",
+    ArrowDown: "down",
+    ArrowLeft: "left",
+    ArrowRight: "right",
+  };
 
-  let account = $state<Account | null>(null);
-  let error = $state("");
-  let busy = $state(false);
+  function cycleSection(step: number) {
+    const index = SECTIONS.indexOf(app.section);
+    app.go(SECTIONS[(index + step + SECTIONS.length) % SECTIONS.length]!);
+  }
 
-  invoke<Account | null>("restore").then((a) => (account = a));
-
-  async function signIn() {
-    busy = true;
-    error = "";
-    try {
-      account = await invoke<Account>("sign_in");
-    } catch (e) {
-      error = (e as { message?: string }).message ?? String(e);
-    } finally {
-      busy = false;
+  function onKeydown(event: KeyboardEvent) {
+    const mod = event.metaKey || event.ctrlKey;
+    const field = isTextField(event.target);
+    if (event.key === "Escape" || (mod && event.key === "[") || (event.altKey && event.key === "ArrowLeft")) {
+      if (app.back()) event.preventDefault();
+      else if (field) (event.target as HTMLElement).blur();
+      return;
+    }
+    if (event.key === "Backspace" && !field) {
+      if (app.back()) event.preventDefault();
+      return;
+    }
+    if (mod && /^[1-4]$/.test(event.key) && app.account) {
+      app.go(SECTIONS[Number(event.key) - 1]!);
+      event.preventDefault();
+      return;
+    }
+    if (mod && event.key.toLowerCase() === "f") {
+      window.dispatchEvent(new CustomEvent("app:search"));
+      event.preventDefault();
+      return;
+    }
+    if (mod && event.key.toLowerCase() === "r") {
+      window.dispatchEvent(new CustomEvent("app:refresh"));
+      event.preventDefault();
+      return;
+    }
+    const direction = ARROWS[event.key];
+    if (direction && !field && !event.defaultPrevented && !mod && !event.altKey) {
+      if (moveFocus(direction)) event.preventDefault();
     }
   }
+
+  onMount(() => {
+    void app.restore();
+    return watchGamepads((action) => {
+      if ("move" in action) {
+        moveFocus(action.move);
+        return;
+      }
+      const focused = document.activeElement as HTMLElement | null;
+      switch (action.press) {
+        case "a":
+          if (focused && focused !== document.body) focused.click();
+          else moveFocus("down");
+          break;
+        case "b":
+          app.back();
+          break;
+        case "lb":
+          if (app.account) cycleSection(-1);
+          break;
+        case "rb":
+          if (app.account) cycleSection(1);
+          break;
+        case "start":
+          window.dispatchEvent(new CustomEvent("app:refresh"));
+          break;
+      }
+    });
+  });
 </script>
 
-<main>
-  <h1>Greenroom</h1>
-  {#if account}
-    <p>Signed in as {account.gamertag ?? account.xuid}</p>
-  {:else}
-    <button onclick={signIn} disabled={busy}>
-      {busy ? "Waiting for Microsoft…" : "Sign in with Microsoft"}
-    </button>
+<svelte:window onkeydown={onKeydown} />
+
+<div class="shell" class:signed-out={!app.account}>
+  {#if app.account}
+    <Rail />
   {/if}
-  {#if error}<p class="error">{error}</p>{/if}
-</main>
+  <main>
+    <Banners />
+    {#if !app.ready}
+      <div class="empty"><div class="spinner"></div></div>
+    {:else if !app.account}
+      <SignIn />
+    {:else if app.section === "captures"}
+      <Captures />
+    {:else if app.section === "games"}
+      <Games />
+    {:else if app.section === "consoles"}
+      <Consoles />
+    {:else}
+      <Settings />
+    {/if}
+  </main>
+</div>
 
 <style>
-  :global(body) {
-    margin: 0;
-    background: #111214;
-    color: #f2f2f2;
-    font-family: system-ui, sans-serif;
+  .shell {
+    position: relative;
+    height: 100%;
+    padding-left: var(--rail);
+    background: radial-gradient(90% 50% at 100% 0%, rgba(16, 124, 16, 0.12), transparent 60%), var(--bg);
+  }
+  .shell.signed-out {
+    padding-left: 0;
   }
   main {
-    padding: 48px;
-  }
-  button {
-    cursor: pointer;
-  }
-  .error {
-    color: #ff8a80;
+    position: relative;
+    height: 100%;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
   }
 </style>

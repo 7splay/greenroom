@@ -142,3 +142,9 @@ pub async fn list_captures(state: State<'_, AppState>) -> Result<CaptureList> {
 pub async fn profile(state: State<'_, AppState>) -> Result<Profile> {
     state.service.profile().await
 }
+
+/// UI events for the debug log (image failures, navigation). Redacted like every other line.
+#[tauri::command]
+pub fn log_ui(line: String) {
+    log::write(format!("ui: {}", line.chars().take(400).collect::<String>()));
+}
