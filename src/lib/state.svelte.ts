@@ -2,6 +2,15 @@ import { api, errorText, isCommandError, type Account, type Profile } from "./ap
 
 export type Section = "captures" | "games" | "consoles" | "settings";
 export const SECTIONS: Section[] = ["captures", "games", "consoles", "settings"];
+export type ConfirmRequest = {
+  title: string;
+  body: string;
+  action: string;
+  danger?: boolean;
+  resolve: (ok: boolean) => void;
+};
+export type CapturedInput =
+  { source: "key"; key: string } | { source: "pad"; action: import("./gamepad").PadAction };
 export type Banner = { id: number; kind: "success" | "error"; text: string };
 
 const SECTION_KEY = "greenroom.section";
@@ -101,6 +110,31 @@ class AppState {
 
   dismiss(id: number) {
     this.banners = this.banners.filter((b) => b.id !== id);
+  }
+
+  /**
+   * Remote passthrough: while set, keyboard and controller input go to this handler first
+   * (it returns true when it used the input). Escape still reaches back handlers.
+   */
+  inputCapture = $state<((input: CapturedInput) => boolean) | null>(null);
+
+  /** The open confirmation dialog, if any. */
+  confirmation = $state<ConfirmRequest | null>(null);
+
+  /** Asks the user to confirm; resolves false on Cancel, Escape or B. */
+  confirm(request: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
+    this.confirmation?.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      // Cancel, Escape and B can all land before the dialog closes; only the first counts.
+      const settle = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.confirmation?.resolve === settle) this.confirmation = null;
+        resolve(ok);
+      };
+      this.confirmation = { ...request, resolve: settle };
+    });
   }
 
   /** Views register handlers (close viewer, leave detail page); the newest one wins. */

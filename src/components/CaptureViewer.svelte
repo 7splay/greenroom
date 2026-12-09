@@ -7,8 +7,29 @@
   import { app } from "../lib/state.svelte";
   import Icon from "./Icon.svelte";
 
-  let { item, onclose, ongame }: { item: Capture; onclose: () => void; ongame?: (item: Capture) => void } =
-    $props();
+  let {
+    item,
+    onclose,
+    ongame,
+    ondelete,
+  }: {
+    item: Capture;
+    onclose: () => void;
+    ongame?: (item: Capture) => void;
+    ondelete?: (item: Capture) => void;
+  } = $props();
+
+  const details = $derived(
+    [
+      formatDate(item.date, true),
+      item.width && item.height ? `${item.width}×${item.height}` : null,
+      item.device,
+      item.views != null ? `${item.views} ${item.views === 1 ? "view" : "views"}` : null,
+      item.likes ? `${item.likes} ${item.likes === 1 ? "like" : "likes"}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  );
 
   let current = $state<Capture | null>(null);
   let failed = $state("");
@@ -81,9 +102,15 @@
         {:else}
           <strong>{item.titleName}</strong>
         {/if}
-        <span>
-          {formatDate(item.date, true)}{item.width && item.height ? ` · ${item.width}×${item.height}` : ""}
-        </span>
+        <span>{details}</span>
+        {#if item.state || item.restricted}
+          <span class="status">
+            {#if item.state}<span class="chip warn">
+                {item.state === "PendingUpload" ? "Still uploading" : item.state}
+              </span>{/if}
+            {#if item.restricted}<span class="chip warn">Restricted by Xbox</span>{/if}
+          </span>
+        {/if}
       </div>
       <div class="actions">
         <button class="btn primary" data-autofocus disabled={busy} onclick={() => run(download)}>
@@ -98,6 +125,16 @@
         <button class="btn icon-only" disabled={busy} onclick={() => run(reveal)} title="Show in folder">
           <Icon name="external" size={18} />
         </button>
+        {#if ondelete}
+          <button
+            class="btn icon-only"
+            disabled={busy}
+            onclick={() => ondelete(item)}
+            title="Delete from Xbox"
+          >
+            <Icon name="trash" size={18} />
+          </button>
+        {/if}
         <button class="btn icon-only ghost" onclick={onclose} aria-label="Close">
           <Icon name="close" />
         </button>
@@ -119,9 +156,7 @@
     position: absolute;
     inset: 0;
     border: 0;
-    background: rgba(4, 6, 5, 0.78);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
+    background: rgba(0, 0, 0, 0.85);
     cursor: default;
   }
   .sheet {
@@ -130,11 +165,9 @@
     max-height: 100%;
     display: flex;
     flex-direction: column;
-    border-radius: 16px;
+    border-radius: var(--radius);
     overflow: hidden;
     background: var(--surface);
-    border: 1px solid var(--line);
-    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
   }
   .media {
     background: #000;
@@ -179,7 +212,7 @@
     border: 0;
     padding: 0;
     background: none;
-    font-weight: 700;
+    font-weight: 600;
     font-size: 16px;
     text-align: left;
     color: var(--text);
@@ -190,6 +223,12 @@
   }
   strong {
     font-size: 16px;
+    font-weight: 600;
+  }
+  .status {
+    display: flex;
+    gap: 6px;
+    margin-top: 4px;
   }
   .actions {
     display: flex;

@@ -1,4 +1,9 @@
-//! Clips and screenshots uploaded to Xbox cloud storage (mediahub search, contract 3).
+//! Clips and screenshots uploaded to Xbox cloud storage.
+//!
+//! Listing: `POST mediahub.xboxlive.com/{gameclips|screenshots}/search`, contract 3
+//! (xbox-webapi-python `MediahubProvider`).
+//! Deleting: `DELETE mediahub.xboxlive.com/{gameclips|screenshots}/{contentId}`, contract 2, as
+//! sent by the Xbox app (documented in den.dev, "Hidden Xbox APIs: Backing Up Media Captures").
 
 use super::error::Result;
 use super::http::decode;
@@ -76,6 +81,16 @@ pub struct RawCapture {
     pub resolution_height: Option<i64>,
     #[serde(default, deserialize_with = "many")]
     pub content_locators: Vec<Locator>,
+    #[serde(default, deserialize_with = "text")]
+    pub content_state: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    pub enforcement_state: Option<String>,
+    #[serde(default, deserialize_with = "int")]
+    pub view_count: Option<i64>,
+    #[serde(default, deserialize_with = "int")]
+    pub like_count: Option<i64>,
+    #[serde(default, deserialize_with = "text")]
+    pub upload_device_type: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -104,6 +119,96 @@ pub struct Capture {
     pub thumbnail: Option<String>,
     pub media: Option<String>,
     pub media_expiry: Option<String>,
+    /// Upload state when it isn't the normal "Published" (for example still processing).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// True when Xbox enforcement has restricted the capture.
+    #[serde(default)]
+    pub restricted: bool,
+    #[serde(default)]
+    pub views: Option<i64>,
+    #[serde(default)]
+    pub likes: Option<i64>,
+    /// Console family that uploaded it, e.g. "Xbox Series X|S".
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
+/// Friendly names for mediahub `uploadDeviceType` values.
+pub fn device_name(kind: Option<&str>) -> Option<String> {
+    let name = match kind? {
+        "Scarlett" => "Xbox Series X|S",
+        "Durango" | "XboxOne" => "Xbox One",
+        "WindowsOneCore" | "Windows" | "PC" => "Windows PC",
+        "" => return None,
+        other => other,
+    };
+    Some(name.to_string())
+}
+
+/// Where to continue a listing: a continuation token, or a skip offset when the service
+/// doesn't hand one out.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PageCursor {
+    pub continuation: Option<String>,
+    pub skip: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureChunk {
+    pub items: Vec<Capture>,
+    /// None when there is nothing more to load.
+    pub next: Option<PageCursor>,
+}
+
+pub const PAGE_SIZE: usize = 100;
+
+/// mediahub search body for one page of the user's own captures.
+pub fn search_body(xuid: &str, cursor: &PageCursor) -> serde_json::Value {
+    let mut body = json!({"max": PAGE_SIZE, "skip": cursor.skip, "query": format!("OwnerXuid eq {xuid}")});
+    if let Some(token) = cursor.continuation.as_deref().filter(|t| !t.is_empty()) {
+        body["continuationToken"] = json!(token);
+    }
+    body
+}
+
+/// Cursor for the next page. An empty page ends paging even if mediahub still
+/// returns a continuation token (it does that after the last real screenshot page).
+pub fn next_cursor(cursor: &PageCursor, count: usize, token: Option<String>) -> Option<PageCursor> {
+    if count == 0 {
+        return None;
+    }
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        Some(PageCursor {
+            continuation: Some(token),
+            skip: cursor.skip + count,
+        })
+    } else if count >= PAGE_SIZE {
+        Some(PageCursor {
+            continuation: None,
+            skip: cursor.skip + count,
+        })
+    } else {
+        None
+    }
+}
+
+/// Content ids are GUIDs; anything else is refused so it can't alter the request path.
+fn valid_content_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// URL and body of the mediahub delete call. The Xbox app also sends this small JSON body.
+pub fn delete_request(kind: CaptureKind, content_id: &str) -> Result<(String, serde_json::Value)> {
+    if !valid_content_id(content_id) {
+        return Err(super::Error::msg("This capture can't be deleted (invalid id)."));
+    }
+    Ok((
+        format!("https://mediahub.xboxlive.com/{}/{content_id}", kind.endpoint()),
+        json!({"headers": {"Accept": "application/json", "X-XBL-Contract-Version": "2"}}),
+    ))
 }
 
 impl RawCapture {
@@ -169,74 +274,87 @@ impl RawCapture {
                 .as_deref()
                 .and_then(parse_date)
                 .map(|d| d.to_rfc3339()),
+            state: self
+                .content_state
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("published")),
+            restricted: self
+                .enforcement_state
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none")),
+            views: self.view_count,
+            likes: self.like_count,
+            device: device_name(self.upload_device_type.as_deref()),
         }
     }
 }
 
 impl XboxService {
-    /// All captures of one kind, following continuation tokens (or skip offsets) until exhausted.
+    /// One page of captures of one kind.
+    pub async fn capture_page(&self, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
+        let url = format!("https://mediahub.xboxlive.com/{}/search", kind.endpoint());
+        let step = format!("captures {}", kind.endpoint());
+        let body = |s: &super::xal::Session| search_body(&s.xuid, cursor);
+        let data = self
+            .api(ApiCall {
+                step: &step,
+                method: reqwest::Method::POST,
+                version: "3",
+                url: &|_| url.clone(),
+                body: Some(&body),
+                extra_headers: &[],
+            })
+            .await?;
+        let page: CapturePage = decode(&data, &format!("mediahub {} search", kind.endpoint()), None)?;
+        let count = page.values.len();
+        let token = page.continuation_token.filter(|t| !t.is_empty());
+        let next = next_cursor(cursor, count, token.clone());
+        log::write(format!(
+            "captures {}: page skip={} items={count} continuation={} next={}",
+            kind.endpoint(),
+            cursor.skip,
+            if token.is_some() { "yes" } else { "none" },
+            if next.is_some() { "yes" } else { "end" },
+        ));
+        Ok(CaptureChunk {
+            items: page.values.into_iter().map(|c| c.into_capture(kind)).collect(),
+            next,
+        })
+    }
+
+    /// All captures of one kind, following pages until exhausted.
     pub async fn captures(&self, kind: CaptureKind) -> Result<Vec<Capture>> {
         let mut all: Vec<Capture> = Vec::new();
         let mut seen = HashSet::new();
-        let mut skip = 0usize;
-        let mut continuation: Option<String> = None;
-        let url = format!("https://mediahub.xboxlive.com/{}/search", kind.endpoint());
-        let step = format!("captures {}", kind.endpoint());
+        let mut cursor = PageCursor::default();
         for _ in 0..100 {
-            let token = continuation.clone();
-            let offset = skip;
-            let body = move |s: &super::xal::Session| {
-                let mut body =
-                    json!({"max": 100, "skip": offset, "query": format!("OwnerXuid eq {}", s.xuid)});
-                if let Some(token) = &token {
-                    body["continuationToken"] = json!(token);
-                }
-                body
-            };
-            let data = self
-                .api(ApiCall {
-                    step: &step,
-                    method: reqwest::Method::POST,
-                    version: "3",
-                    url: &|_| url.clone(),
-                    body: Some(&body),
-                    extra_headers: &[],
-                })
-                .await?;
-            let page: CapturePage = decode(&data, &format!("mediahub {} search", kind.endpoint()), None)?;
-            let count = page.values.len();
-            let fresh: Vec<Capture> = page
-                .values
-                .into_iter()
-                .filter(|c| seen.insert(c.content_id.clone()))
-                .map(|c| c.into_capture(kind))
-                .collect();
-            let added = fresh.len();
-            all.extend(fresh);
-            log::write(format!(
-                "captures {}: page items={count} new={added} continuation={} total={}",
-                kind.endpoint(),
-                match page.continuation_token.as_deref() {
-                    None => "none",
-                    Some("") => "empty",
-                    Some(_) => "yes",
-                },
-                all.len()
-            ));
-            if added == 0 {
-                break;
+            let chunk = self.capture_page(kind, &cursor).await?;
+            let before = all.len();
+            all.extend(chunk.items.into_iter().filter(|c| seen.insert(c.id.clone())));
+            match chunk.next {
+                Some(next) if all.len() > before => cursor = next,
+                _ => break,
             }
-            if let Some(next) = page.continuation_token.filter(|t| !t.is_empty()) {
-                continuation = Some(next);
-                continue;
-            }
-            if count < 100 {
-                break;
-            }
-            skip += count;
         }
         all.sort_by(|a, b| b.date.cmp(&a.date));
         Ok(all)
+    }
+
+    /// Permanently deletes a clip or screenshot from Xbox cloud storage.
+    pub async fn delete_capture(&self, capture: &Capture) -> Result<()> {
+        let (url, payload) = delete_request(capture.kind, &capture.content_id)?;
+        let body = move |_: &super::xal::Session| payload.clone();
+        let step = format!("delete {}", capture.kind.endpoint());
+        self.api(ApiCall {
+            step: &step,
+            method: reqwest::Method::DELETE,
+            version: "2",
+            url: &|_| url.clone(),
+            body: Some(&body),
+            extra_headers: &[],
+        })
+        .await?;
+        log::write(format!("deleted one {}", capture.kind.endpoint()));
+        Ok(())
     }
 }
 
@@ -291,6 +409,82 @@ mod tests {
             values.next().unwrap().into_capture(CaptureKind::Clip).title_name,
             "Unknown game"
         );
+    }
+
+    #[test]
+    fn search_body_pages_with_token_or_skip() {
+        let first = search_body("2535", &PageCursor::default());
+        assert_eq!(first["query"], "OwnerXuid eq 2535");
+        assert_eq!(first["max"], 100);
+        assert_eq!(first["skip"], 0);
+        assert!(first.get("continuationToken").is_none());
+        let next = search_body(
+            "2535",
+            &PageCursor {
+                continuation: Some("abc".into()),
+                skip: 100,
+            },
+        );
+        assert_eq!(next["continuationToken"], "abc");
+        assert_eq!(next["skip"], 100);
+    }
+
+    #[test]
+    fn empty_page_ends_paging_even_with_token() {
+        let cursor = PageCursor {
+            continuation: Some("stale".into()),
+            skip: 181,
+        };
+        assert_eq!(next_cursor(&cursor, 0, Some("still-here".into())), None);
+        assert_eq!(
+            next_cursor(&cursor, 81, Some("more".into())),
+            Some(PageCursor {
+                continuation: Some("more".into()),
+                skip: 262,
+            })
+        );
+        assert_eq!(
+            next_cursor(&PageCursor::default(), PAGE_SIZE, None),
+            Some(PageCursor {
+                continuation: None,
+                skip: PAGE_SIZE,
+            })
+        );
+        assert_eq!(next_cursor(&PageCursor::default(), 44, None), None);
+    }
+
+    #[test]
+    fn delete_request_targets_mediahub_and_rejects_bad_ids() {
+        let (url, body) = delete_request(CaptureKind::Clip, "0f1e2d3c-aaaa-bbbb-cccc-1234567890ab").unwrap();
+        assert_eq!(
+            url,
+            "https://mediahub.xboxlive.com/gameclips/0f1e2d3c-aaaa-bbbb-cccc-1234567890ab"
+        );
+        assert_eq!(body["headers"]["X-XBL-Contract-Version"], "2");
+        let (url, _) = delete_request(CaptureKind::Screenshot, "ABCDEF12").unwrap();
+        assert_eq!(url, "https://mediahub.xboxlive.com/screenshots/ABCDEF12");
+        assert!(delete_request(CaptureKind::Clip, "../search").is_err());
+        assert!(delete_request(CaptureKind::Clip, "").is_err());
+        assert!(delete_request(CaptureKind::Clip, "abc?x=1").is_err());
+    }
+
+    #[test]
+    fn upload_state_views_and_device() {
+        let json = r#"{"contentId":"c","contentState":"Published","enforcementState":"None","viewCount":3,"likeCount":"1","uploadDeviceType":"Scarlett","contentLocators":[]}"#;
+        let clip = serde_json::from_str::<RawCapture>(json)
+            .unwrap()
+            .into_capture(CaptureKind::Clip);
+        assert_eq!(clip.state, None);
+        assert!(!clip.restricted);
+        assert_eq!(clip.views, Some(3));
+        assert_eq!(clip.likes, Some(1));
+        assert_eq!(clip.device.as_deref(), Some("Xbox Series X|S"));
+        let json = r#"{"contentId":"c","contentState":"PendingUpload","enforcementState":"Restricted"}"#;
+        let clip = serde_json::from_str::<RawCapture>(json)
+            .unwrap()
+            .into_capture(CaptureKind::Clip);
+        assert_eq!(clip.state.as_deref(), Some("PendingUpload"));
+        assert!(clip.restricted);
     }
 
     #[test]

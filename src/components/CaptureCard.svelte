@@ -4,17 +4,38 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { item, onopen }: { item: Capture; onopen: (item: Capture) => void } = $props();
+  let {
+    item,
+    onopen,
+    selecting = false,
+    selected = false,
+  }: { item: Capture; onopen: (item: Capture) => void; selecting?: boolean; selected?: boolean } = $props();
   const duration = $derived(formatDuration(item.durationSeconds));
 </script>
 
-<button class="card" onclick={() => onopen(item)} title={item.titleName}>
+<button
+  class="card"
+  class:selected
+  onclick={() => onopen(item)}
+  title={item.titleName}
+  role={selecting ? "checkbox" : undefined}
+  aria-checked={selecting ? selected : undefined}
+  data-capture-id={item.id}
+>
   <div class="thumb">
     <Cover src={item.thumbnail} placeholder={item.kind === "clip" ? "film" : "image"} />
     <span class="badge">
       <Icon name={item.kind === "clip" ? "play" : "image"} size={12} stroke={2.6} />
       {duration ?? (item.kind === "clip" ? "Clip" : "Screenshot")}
     </span>
+    {#if item.state}<span class="chip warn status">
+        {item.state === "PendingUpload" ? "Uploading" : item.state}
+      </span>{/if}
+    {#if selecting}
+      <span class="check" aria-hidden="true">
+        {#if selected}<Icon name="check" size={16} stroke={3} />{/if}
+      </span>
+    {/if}
   </div>
   <div class="meta">
     <strong>{item.titleName}</strong>
@@ -24,55 +45,82 @@
 
 <style>
   .card {
+    position: relative;
     display: flex;
     flex-direction: column;
     width: 100%;
     padding: 0;
-    border: 1px solid var(--line);
+    border: 0;
     border-radius: var(--radius);
     background: var(--surface);
     overflow: hidden;
     text-align: left;
-    transition:
-      transform 0.16s ease-out,
-      box-shadow 0.16s,
-      border-color 0.16s;
+    outline: 2px solid transparent;
+    transition: background 0.1s;
   }
-  .card:hover,
-  .card:focus-visible {
-    transform: translateY(-4px) scale(1.02);
-    box-shadow: 0 14px 30px rgba(0, 0, 0, 0.5);
-    border-color: var(--green);
+  .card:hover {
+    background: var(--raised);
   }
-  .card:focus-visible {
-    outline: 3px solid var(--green-bright);
-    outline-offset: 0;
+  .card.selected::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    border: 3px solid var(--green);
+    border-radius: inherit;
+    pointer-events: none;
   }
   .thumb {
     position: relative;
     aspect-ratio: 16 / 9;
+    overflow: hidden;
+  }
+  .thumb :global(img) {
+    transition: transform 0.2s ease-out;
   }
   .badge {
     position: absolute;
-    left: 8px;
-    bottom: 8px;
+    left: 6px;
+    bottom: 6px;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 8px;
-    border-radius: 7px;
-    background: rgba(0, 0, 0, 0.65);
+    padding: 2px 6px;
+    border-radius: 2px;
+    background: rgba(0, 0, 0, 0.75);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
+  }
+  .status {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+  }
+  .check {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    border-radius: 2px;
+    border: 2px solid #fff;
+    background: rgba(0, 0, 0, 0.55);
+  }
+  .selected .check {
+    background: var(--green);
+    border-color: var(--green);
   }
   .meta {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    padding: 10px 12px 12px;
+    gap: 1px;
+    padding: 8px 10px 10px;
     min-width: 0;
   }
   strong {
+    font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

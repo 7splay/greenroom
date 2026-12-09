@@ -129,6 +129,11 @@ mod tests {
             thumbnail: None,
             media: None,
             media_expiry: None,
+            state: None,
+            restricted: false,
+            views: None,
+            likes: None,
+            device: None,
         }
     }
 

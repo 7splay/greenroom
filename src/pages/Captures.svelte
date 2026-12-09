@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import CaptureCard from "../components/CaptureCard.svelte";
-  import CaptureViewer from "../components/CaptureViewer.svelte";
+  import CaptureGrid from "../components/CaptureGrid.svelte";
   import Icon from "../components/Icon.svelte";
+  import LoadMore from "../components/LoadMore.svelte";
   import PageHeader from "../components/PageHeader.svelte";
   import type { Capture, CaptureKind } from "../lib/api";
   import { captures } from "../lib/captures.svelte";
@@ -10,6 +10,7 @@
   type TypeFilter = "all" | CaptureKind;
   let type = $state<TypeFilter>("all");
   let game = $state("all");
+  let selecting = $state(false);
 
   const games = $derived(
     [...new Set(captures.items.map((c) => c.titleName))].sort((a, b) => a.localeCompare(b)),
@@ -19,10 +20,22 @@
       (c) => (type === "all" || c.kind === type) && (game === "all" || c.titleName === game),
     ),
   );
+  const counts = $derived({
+    all: captures.items.length,
+    clip: captures.items.filter((c) => c.kind === "clip").length,
+    screenshot: captures.items.filter((c) => c.kind === "screenshot").length,
+  });
 
   let { ongame }: { ongame?: (item: Capture) => void } = $props();
-  let open = $state<Capture | null>(null);
-  const onopen = (item: Capture) => (open = item);
+
+  $effect(() => {
+    // The chosen game can vanish after a refresh or delete.
+    if (game !== "all" && !games.includes(game)) game = "all";
+  });
+
+  $effect(() => {
+    if (!shown.length) selecting = false;
+  });
 
   onMount(() => {
     captures.ensure();
@@ -32,66 +45,66 @@
   });
 </script>
 
-<PageHeader
-  title="Captures"
-  subtitle={captures.loaded ? `${shown.length} of ${captures.items.length}` : undefined}
->
-  <div class="segmented" role="group" aria-label="Type">
-    {#each [["all", "All"], ["clip", "Clips"], ["screenshot", "Screenshots"]] as [value, label] (value)}
-      <button aria-pressed={type === value} onclick={() => (type = value as TypeFilter)}>{label}</button>
-    {/each}
-  </div>
+<PageHeader title="Captures">
   <select class="select" bind:value={game} aria-label="Game">
     <option value="all">All games</option>
     {#each games as name (name)}<option value={name}>{name}</option>{/each}
   </select>
+  <button
+    class="btn"
+    aria-pressed={selecting}
+    onclick={() => (selecting = !selecting)}
+    disabled={!shown.length}
+  >
+    <Icon name="select" size={17} /> Select
+  </button>
   <button
     class="btn icon-only"
     title="Refresh (Ctrl+R)"
     onclick={() => captures.refresh()}
     disabled={captures.loading}
   >
-    <Icon name="refresh" />
+    <Icon name="refresh" size={18} />
   </button>
 </PageHeader>
 
-{#if captures.loading && !captures.loaded}
-  <div class="empty">
-    <div class="spinner"></div>
-    <p>Loading your clips and screenshots…</p>
-  </div>
-{:else if !shown.length}
-  <div class="empty">
-    <Icon name="captures" size={40} />
-    <h2>No captures</h2>
-    <p>Refresh to load your uploaded clips and screenshots.</p>
-  </div>
-{:else}
-  <div class="grid">
-    {#each shown as item (item.id)}
-      <CaptureCard {item} {onopen} />
-    {/each}
-  </div>
-{/if}
+<div class="tabs" role="tablist" aria-label="Type">
+  {#each [["all", "All"], ["clip", "Clips"], ["screenshot", "Screenshots"]] as [value, label] (value)}
+    <button role="tab" aria-selected={type === value} onclick={() => (type = value as TypeFilter)}>
+      {label}{#if captures.loaded}<span class="count">{counts[value as TypeFilter]}</span>{/if}
+    </button>
+  {/each}
+</div>
 
-{#if open}
-  <CaptureViewer
-    item={open}
-    onclose={() => (open = null)}
-    ongame={ongame
-      ? (item) => {
-          open = null;
-          ongame(item);
-        }
-      : undefined}
-  />
-{/if}
+<div class="body">
+  {#if captures.loading && !captures.loaded}
+    <div class="empty">
+      <div class="spinner"></div>
+      <p>Loading your clips and screenshots…</p>
+    </div>
+  {:else if !shown.length}
+    <div class="empty">
+      <Icon name="captures" size={40} />
+      <h2>No captures</h2>
+      {#if captures.items.length && captures.hasMore}
+        <p>None of the loaded captures match. Load more to look further back.</p>
+      {:else}
+        <p>Refresh to load your uploaded clips and screenshots.</p>
+      {/if}
+    </div>
+    {#if captures.loaded && captures.hasMore}
+      <LoadMore onmore={() => captures.loadMore()} loading={captures.loading} />
+    {/if}
+  {:else}
+    <CaptureGrid items={shown} bind:selecting {ongame} />
+  {/if}
+</div>
 
 <style>
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-    gap: 18px;
-    padding: 6px 32px 40px;
+  .tabs {
+    margin: 0 var(--gutter);
+  }
+  .body {
+    padding: 16px 0 24px;
   }
 </style>

@@ -1,5 +1,6 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, mediaExpired, type Capture } from "./api";
+import { deleteConfirmation } from "./capture-list";
 import { captures } from "./captures.svelte";
 import { formatDate, safeUrl } from "./format";
 import { app } from "./state.svelte";
@@ -63,4 +64,21 @@ export async function copyLink(capture: Capture) {
 
 export function isDownloaded(capture: Capture): boolean {
   return downloaded.has(capture.id);
+}
+
+/**
+ * Asks for confirmation (naming the captures), then starts deleting them from Xbox.
+ * Resolves as soon as the user confirms; the store reports the outcome.
+ */
+export async function confirmDelete(items: Capture[]): Promise<boolean> {
+  if (!items.length) return false;
+  const text = deleteConfirmation(items);
+  const ok = await app.confirm({
+    ...text,
+    action: items.length === 1 ? "Delete" : `Delete ${items.length}`,
+    danger: true,
+  });
+  if (!ok) return false;
+  void captures.remove(items);
+  return true;
 }
