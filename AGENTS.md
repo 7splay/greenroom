@@ -7,7 +7,8 @@ Guidance for anyone (human or tool) changing this repo. Read it before you start
 Greenroom is an unofficial Xbox companion app for macOS, Linux and Steam Deck: Tauri v2 with a
 Rust core and a Svelte 5 + TypeScript UI. It signs in with Xbox SISU, reads captures, game
 history, achievements and consoles from Xbox Live, deletes captures, and sends remote-control
-commands to consoles (SmartGlass cloud API, xccs.xboxlive.com).
+commands to consoles (SmartGlass cloud API, xccs.xboxlive.com), including installing and
+uninstalling games on them.
 
 ## Layout
 
@@ -25,7 +26,8 @@ src-tauri/src/
     storage.rs      0600 JSON files in the app-data dir
     log.rs          rotating, redacted debug.log
     captures.rs games.rs consoles.rs profile.rs images.rs   one module per Xbox service
-    remote.rs       xccs commands (power, buttons, media, volume, launch), opStatus, installed games
+    remote.rs       xccs commands (power, buttons, media, volume, launch, install, uninstall),
+                    opStatus, installed games
   webkit_cache.rs   clear WebKit disk cache folders after an app version upgrade
 src/
   App.svelte        shell, routing, keyboard and gamepad handling
@@ -62,8 +64,9 @@ All of these must pass before a commit; CI runs them on every push and pull requ
   tolerant helpers in `xal.rs` (`text`, `int`, `lenient`, `many`) so one odd field never fails a
   whole page.
 - New Xbox endpoints go through `XboxService::api` with a descriptive `step` name; add a parse
-  test with a trimmed real-shaped response. Never invent endpoints. Console install/uninstall is
-  not in xbox-webapi-python's SmartglassProvider — research a real source before adding it.
+  test with a trimmed real-shaped response. Never invent endpoints. Console install/uninstall
+  (`Shell` `InstallPackages` / `UninstallPackage`) come from OpenXbox xcloud-python/xcloud-rs and
+  jetibox, not xbox-webapi-python; cite a source like that for any new command.
 - Lists are games-first: title history and the remote installed list hide non-game apps
   (Spotify, YouTube, and similar).
 - Frontend: Svelte 5 runes, TypeScript strict. Keep logic in `src/lib` as pure, tested functions;
@@ -72,7 +75,7 @@ All of these must pass before a commit; CI runs them on every push and pull requ
 - Look: flat, Xbox-like. Solid dark surfaces, Xbox green (`--green`) only for accents and focus,
   small radii, hierarchy from weight and spacing. No gradients, glows, blur or shadows.
 - Long lists are paged or tabbed (`LoadMore`, "Show more"), never one endless scroll.
-- Anything destructive (deleting captures, turning a console off) asks first through
+- Anything destructive (deleting captures, uninstalling games, turning a console off) asks first through
   `app.confirm`, with Cancel focused. Request builders for writes get unit tests; don't test them
   against a live account from tooling.
 - UI text is concise, plain English. Error messages say what failed and what to do.

@@ -155,6 +155,15 @@ const CONSOLES: Console[] = [
     remoteManagementEnabled: false,
     storage: [{ name: "Internal", isDefault: true, freeBytes: 120e9, totalBytes: 365e9 }],
   },
+  {
+    id: "DEMO3",
+    name: "Office",
+    model: "Xbox Series S",
+    powerState: "ConnectedStandby",
+    streamingEnabled: true,
+    remoteManagementEnabled: true,
+    storage: [{ name: "Internal", isDefault: true, freeBytes: 88e9, totalBytes: 364e9 }],
+  },
 ];
 
 const APPS: InstalledApp[] = GAMES.slice(0, 8).map((g, i) => ({
@@ -164,6 +173,7 @@ const APPS: InstalledApp[] = GAMES.slice(0, 8).map((g, i) => ({
   isGame: true,
   sizeBytes: (20 + i * 11) * 1e9,
   lastActive: g.lastPlayed,
+  instanceId: `{DE000000-0000-0000-0000-000000000001}#DE000000-0000-0000-0000-00000000000${i}`,
 }));
 
 const PROFILE: Profile = { gamertag: "GreenroomDemo", gamerscore: 48210, gamerpic: art("G", 118, 128, 128) };
@@ -204,11 +214,17 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     }
     case "remote_command":
     case "launch_app":
+    case "install_app":
       return respond({ opId: "demo-op" }, 120);
     case "remote_status":
       return respond({ state: "succeeded", message: null });
+    case "uninstall_app": {
+      const index = APPS.findIndex((a) => a.instanceId === args.instanceId);
+      if (index >= 0) APPS.splice(index, 1);
+      return respond({ opId: "demo-op" }, 400);
+    }
     case "installed_apps":
-      return respond(APPS);
+      return respond([...APPS]);
     case "fresh_capture":
       return respond(args.capture);
     case "list_games":
@@ -223,6 +239,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
         publisherName: "Demo Publishing",
         releaseDate: "2021-11-09T00:00:00Z",
         genres: ["Action", "Adventure"],
+        productId: "9NDEMO0",
       });
     case "achievements":
       return respond(ACHIEVEMENTS);

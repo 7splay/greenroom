@@ -1,4 +1,5 @@
-import type { Game, InstalledApp, RemoteAction } from "./api";
+import type { Console, Game, InstalledApp, OperationStatus, RemoteAction } from "./api";
+import { formatBytes } from "./format";
 import type { PadAction } from "./gamepad";
 import type { CapturedInput } from "./state.svelte";
 
@@ -87,3 +88,61 @@ export const POWER_ACTIONS = {
   "power.reboot": { label: "Restart", done: "Console is restarting." },
 } as const;
 export type PowerAction = keyof typeof POWER_ACTIONS;
+
+/**
+ * Why installing or uninstalling on this console can't start, or null when it can.
+ * Xbox queues installs while the console sleeps, so only "Off" and disabled remote features block.
+ */
+export function manageBlocked(
+  device: Pick<Console, "powerState" | "remoteManagementEnabled">,
+): string | null {
+  if (!device.remoteManagementEnabled) return "Turn on remote features on the console first.";
+  if (device.powerState === "Off") return "The console is off. Use Sleep mode to manage games remotely.";
+  return null;
+}
+
+/** Confirmation text for uninstalling an installed game. */
+export function uninstallPrompt(item: Pick<InstalledApp, "name" | "sizeBytes">, consoleName: string) {
+  const size = formatBytes(item.sizeBytes);
+  return {
+    title: `Uninstall ${item.name} from ${consoleName}?`,
+    body: `${size ? `This frees ${size}. ` : ""}Saves stay in the cloud, and you can reinstall it later from your library.`,
+    action: "Uninstall",
+    danger: true,
+  };
+}
+
+/** Confirmation text for queueing an install on a console. */
+export function installPrompt(gameName: string, consoleName: string) {
+  return {
+    title: `Install ${gameName} on ${consoleName}?`,
+    body: "The console downloads it in the background, also in Sleep mode. It only works for games you own or have through Game Pass.",
+    action: "Install",
+  };
+}
+
+type PollOptions = {
+  tries?: number;
+  delayMs?: number;
+  stopped?: () => boolean;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+/** Polls an xccs operation until it settles or the tries run out ("pending"). */
+export async function pollOperation(
+  check: () => Promise<OperationStatus>,
+  {
+    tries = 10,
+    delayMs = 1500,
+    stopped = () => false,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  }: PollOptions = {},
+): Promise<OperationStatus> {
+  for (let i = 0; i < tries && !stopped(); i++) {
+    await sleep(delayMs);
+    if (stopped()) break;
+    const status = await check();
+    if (status.state !== "pending") return status;
+  }
+  return { state: "pending", message: null };
+}

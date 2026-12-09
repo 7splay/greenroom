@@ -20,11 +20,13 @@ for your consoles. It's a small native app built with [Tauri](https://tauri.app)
 - **Games**: your full title history with cover art, time played, gamerscore and completion.
   Sort, filter, search, and switch between grid and list.
 - **Game pages**: Overview, Achievements and Captures tabs. Achievements show rarity, unlock dates
-  and progress, with filters, sorting and search (secrets stay hidden until you ask).
+  and progress, with filters, sorting and search (secrets stay hidden until you ask). "Install on
+  <console>" queues a download on your Xbox, for games you own or have through Game Pass.
 - **Consoles**: the consoles on your account with power state and storage.
 - **Remote**: turn a console on, off or restart it, press D-pad, A/B/X/Y, View, Menu and the Xbox
-  button, control media and volume, and launch installed games. Use your keyboard or controller as
-  the remote. Needs "Remote features" turned on on the console.
+  button, control media and volume, and launch or uninstall installed games (uninstall always asks
+  first). Use your keyboard or controller as the remote. Needs "Remote features" turned on on the
+  console; installing and uninstalling also work while it's in Sleep mode.
 - **Made for the couch and the desk**: works at 1280×800 (Steam Deck) with full controller and
   keyboard navigation.
 - **Private by default**: your sign-in lives in files only your user can read. The local debug log

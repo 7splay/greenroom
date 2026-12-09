@@ -57,6 +57,8 @@ export type InstalledApp = {
   isGame: boolean;
   sizeBytes: number | null;
   lastActive: string | null;
+  /** Needed to uninstall; null when the console didn't report one. */
+  instanceId: string | null;
 };
 
 export type Completion = "completed" | "inProgress" | "notStarted" | "none";
@@ -83,6 +85,8 @@ export type TitleDetail = {
   publisherName: string | null;
   releaseDate: string | null;
   genres: string[];
+  /** Store product id, used to install the game on a console. */
+  productId: string | null;
 };
 export type Achievement = {
   id: string;
@@ -144,6 +148,10 @@ export const api = {
   installedApps: (deviceId: string) => invoke<InstalledApp[]>("installed_apps", { deviceId }),
   launchApp: (deviceId: string, productId: string) =>
     invoke<CommandSent>("launch_app", { deviceId, productId }),
+  uninstallApp: (deviceId: string, instanceId: string) =>
+    invoke<CommandSent>("uninstall_app", { deviceId, instanceId }),
+  installApp: (deviceId: string, productId: string) =>
+    invoke<CommandSent>("install_app", { deviceId, productId }),
   freshCapture: (capture: Capture) => invoke<Capture>("fresh_capture", { capture }),
   downloadCapture: (capture: Capture) =>
     invoke<{ path: string; capture: Capture }>("download_capture", { capture }),

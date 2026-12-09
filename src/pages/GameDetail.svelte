@@ -10,10 +10,19 @@
     type AchievementFilter,
     type AchievementSort,
   } from "../lib/achievements";
-  import { api, type Achievement, type Game, type TitleDetail } from "../lib/api";
+  import {
+    api,
+    errorText,
+    isCommandError,
+    type Achievement,
+    type Console,
+    type Game,
+    type TitleDetail,
+  } from "../lib/api";
   import { captures } from "../lib/captures.svelte";
   import { formatDate, formatPlaytime, relativeTime } from "../lib/format";
   import { games } from "../lib/games.svelte";
+  import { installPrompt, manageBlocked, pollOperation } from "../lib/remote";
   import { app } from "../lib/state.svelte";
 
   type Tab = "overview" | "achievements" | "captures";
@@ -33,6 +42,58 @@
   let limit = $state(PAGE);
   let selecting = $state(false);
   let backButton = $state<HTMLButtonElement>();
+  let consoles = $state<Console[]>([]);
+  let consolesRequested = false;
+  let installing = $state<string | null>(null);
+  let closed = false;
+
+  const productId = $derived(detail?.productId ?? null);
+  // Consoles with remote features on; installs are queued even while they sleep.
+  const targets = $derived(consoles.filter((c) => c.remoteManagementEnabled));
+
+  $effect(() => {
+    if (!productId || consolesRequested) return;
+    consolesRequested = true;
+    api
+      .listConsoles()
+      .then((list) => (consoles = list))
+      .catch((error) => void api.log(`install targets unavailable: ${errorText(error)}`));
+  });
+
+  async function install(target: Console) {
+    if (!productId || installing || manageBlocked(target)) return;
+    if (!(await app.confirm(installPrompt(game.name, target.name)))) return;
+    installing = target.id;
+    try {
+      const sent = await api.installApp(target.id, productId);
+      let status = { state: "pending" as "pending" | "succeeded" | "failed", message: null as string | null };
+      if (sent.opId) {
+        const opId = sent.opId;
+        try {
+          status = await pollOperation(() => api.remoteStatus(target.id, opId), {
+            tries: 20,
+            stopped: () => closed,
+          });
+        } catch (error) {
+          if (isCommandError(error) && error.kind !== "message") throw error;
+          void api.log(`install status unavailable: ${errorText(error)}`);
+        }
+      }
+      if (status.state === "failed") {
+        app.fail(status.message ?? `${target.name} couldn't queue the install.`);
+      } else {
+        app.notify(
+          status.state === "succeeded"
+            ? `${game.name} is queued on ${target.name}. Check My games & apps › Manage › Queue on the console.`
+            : `Install sent to ${target.name}.`,
+        );
+      }
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      installing = null;
+    }
+  }
 
   const minutes = $derived(games.playtime[game.titleId]);
   const gameCaptures = $derived(captures.forGame(game.titleId, game.name));
@@ -93,6 +154,7 @@
       return true;
     });
     return () => {
+      closed = true;
       window.removeEventListener("app:refresh", refresh);
       unregister();
     };
@@ -163,6 +225,26 @@
             <dd>{game.lastPlayed ? relativeTime(game.lastPlayed) : "—"}</dd>
           </div>
         </dl>
+        {#if productId && targets.length}
+          <div class="install">
+            {#each targets as target (target.id)}
+              <button
+                class="btn"
+                title={manageBlocked(target) ?? undefined}
+                disabled={!!installing || !!manageBlocked(target)}
+                onclick={() => install(target)}
+              >
+                {#if installing === target.id}
+                  <span class="spinner small"></span>
+                {:else}
+                  <Icon name="download" size={16} />
+                {/if}
+                Install on {target.name}
+              </button>
+            {/each}
+            <span class="fine">For games you own or have through Game Pass.</span>
+          </div>
+        {/if}
       </div>
     </div>
   </header>
@@ -420,6 +502,22 @@
     margin: 2px 0 0;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+  }
+  .install {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 16px;
+  }
+  .fine {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .spinner.small {
+    width: 16px;
+    height: 16px;
+    border-width: 2px;
   }
   .tabs {
     margin: 20px var(--gutter) 0;

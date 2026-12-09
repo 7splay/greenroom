@@ -59,6 +59,8 @@ pub fn run() {
             commands::remote_status,
             commands::installed_apps,
             commands::launch_app,
+            commands::uninstall_app,
+            commands::install_app,
             commands::settings,
             commands::choose_download_directory,
             commands::reset_download_directory,

@@ -392,3 +392,21 @@ pub async fn launch_app(
 ) -> Result<CommandSent> {
     state.service.launch_app(&device_id, &product_id).await
 }
+
+#[tauri::command]
+pub async fn uninstall_app(
+    state: State<'_, AppState>,
+    device_id: String,
+    instance_id: String,
+) -> Result<CommandSent> {
+    state.service.uninstall_app(&device_id, &instance_id).await
+}
+
+#[tauri::command]
+pub async fn install_app(
+    state: State<'_, AppState>,
+    device_id: String,
+    product_id: String,
+) -> Result<CommandSent> {
+    state.service.install_app(&device_id, &product_id).await
+}

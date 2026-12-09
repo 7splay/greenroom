@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import {
@@ -12,7 +13,16 @@
   } from "../lib/api";
   import { formatBytes, powerLabel, relativeTime } from "../lib/format";
   import { games } from "../lib/games.svelte";
-  import { installedArt, KEY_HINTS, mapInput, POWER_ACTIONS, type PowerAction } from "../lib/remote";
+  import {
+    installedArt,
+    KEY_HINTS,
+    manageBlocked,
+    mapInput,
+    pollOperation,
+    POWER_ACTIONS,
+    uninstallPrompt,
+    type PowerAction,
+  } from "../lib/remote";
   import { app } from "../lib/state.svelte";
 
   let { device, onclose, onpower }: { device: Console; onclose: () => void; onpower?: () => void } = $props();
@@ -27,6 +37,15 @@
   let appsLoading = $state(false);
   let appsLoaded = $state(false);
   let appsError = $state("");
+  /** Row being uninstalled (spinner shown in place of its trash button). */
+  let removing = $state<string | null>(null);
+  /**
+   * Uninstalled ids kept hidden for a while: Xbox's installed list lags behind the console,
+   * so a refresh right after a successful uninstall still contains the game.
+   */
+  const removed = new SvelteMap<string, number>();
+  const REMOVED_TTL = 10 * 60_000;
+  let recheckTimer: ReturnType<typeof setTimeout> | undefined;
   let backButton = $state<HTMLButtonElement>();
   let closed = false;
 
@@ -34,6 +53,7 @@
   const awake = $derived(power === "On");
   const enabled = $derived(device.remoteManagementEnabled);
   const ready = $derived(enabled && awake);
+  const blocked = $derived(manageBlocked(device));
 
   let lastSent = 0;
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
@@ -83,28 +103,20 @@
   }
 
   /**
-   * Polls the operation for up to ~15 s; Xbox reports power results asynchronously.
+   * Polls the operation (~15 s by default); Xbox reports results asynchronously.
    * The command is already queued, so a status lookup that fails counts as pending.
    */
-  async function waitFor(opId: string): Promise<"succeeded" | "failed" | "pending"> {
-    for (let i = 0; i < 10 && !closed; i++) {
-      await new Promise((r) => setTimeout(r, 1500));
-      if (closed) break;
-      let status;
-      try {
-        status = await api.remoteStatus(device.id, opId);
-      } catch (error) {
-        if (isCommandError(error) && error.kind !== "message") throw error;
-        void api.log(`remote status unavailable: ${errorText(error)}`);
-        return "pending";
-      }
-      if (status.state === "succeeded") return "succeeded";
-      if (status.state === "failed") {
-        app.fail(status.message ?? "Your Xbox couldn't complete that.");
-        return "failed";
-      }
+  async function waitFor(opId: string, tries = 10): Promise<"succeeded" | "failed" | "pending"> {
+    let status;
+    try {
+      status = await pollOperation(() => api.remoteStatus(device.id, opId), { tries, stopped: () => closed });
+    } catch (error) {
+      if (isCommandError(error) && error.kind !== "message") throw error;
+      void api.log(`remote status unavailable: ${errorText(error)}`);
+      return "pending";
     }
-    return "pending";
+    if (status.state === "failed") app.fail(status.message ?? "Your Xbox couldn't complete that.");
+    return status.state;
   }
 
   async function loadApps() {
@@ -112,7 +124,12 @@
     appsLoading = true;
     appsError = "";
     try {
-      apps = await api.installedApps(device.id);
+      const list = await api.installedApps(device.id);
+      const now = Date.now();
+      for (const [id, at] of removed) {
+        if (now - at > REMOVED_TTL || !list.some((a) => a.instanceId === id)) removed.delete(id);
+      }
+      apps = list.filter((a) => !a.instanceId || !removed.has(a.instanceId));
       appsLoaded = true;
     } catch (error) {
       appsError = errorText(error);
@@ -132,6 +149,37 @@
       app.fail(error);
     } finally {
       busy = null;
+    }
+  }
+
+  /** Asks first, shows a spinner on the row while the console works, then hides it. */
+  async function uninstall(item: InstalledApp) {
+    const instanceId = item.instanceId;
+    if (!instanceId || busy || blocked) return;
+    if (!(await app.confirm(uninstallPrompt(item, device.name)))) return;
+    busy = `uninstall:${instanceId}`;
+    removing = instanceId;
+    try {
+      const sent = await api.uninstallApp(device.id, instanceId);
+      const result = sent.opId ? await waitFor(sent.opId, 20) : "pending";
+      if (result === "failed") return;
+      removed.set(instanceId, Date.now());
+      apps = apps.filter((a) => a.instanceId !== instanceId);
+      app.notify(
+        result === "succeeded"
+          ? `Uninstalled ${item.name} from ${device.name}.`
+          : `Uninstall sent to ${device.name}. It can take a minute to finish.`,
+      );
+      // Recheck once the list has had time to catch up; the id stays hidden until it does.
+      clearTimeout(recheckTimer);
+      recheckTimer = setTimeout(() => {
+        if (!closed && tab === "apps") void loadApps();
+      }, 30_000);
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      busy = null;
+      removing = null;
     }
   }
 
@@ -182,6 +230,7 @@
       unregister();
       window.removeEventListener("app:refresh", refresh);
       clearTimeout(flashTimer);
+      clearTimeout(recheckTimer);
     };
   });
 
@@ -451,25 +500,28 @@
       {:else if !apps.length}
         <div class="bar">
           <button class="btn icon-only" title="Refresh" disabled={appsLoading} onclick={loadApps}>
-            <Icon name="refresh" size={17} />
+            {#if appsLoading}<div class="spinner small-spin"></div>{:else}<Icon
+                name="refresh"
+                size={17}
+              />{/if}
           </button>
           <span class="muted">No installed games reported.</span>
         </div>
       {:else}
         <div class="bar">
           <button class="btn icon-only" title="Refresh" disabled={appsLoading} onclick={loadApps}>
-            <Icon name="refresh" size={17} />
+            {#if appsLoading}<div class="spinner small-spin"></div>{:else}<Icon
+                name="refresh"
+                size={17}
+              />{/if}
           </button>
-          <span class="muted">Sorted by last used</span>
+          <span class="muted">{appsLoading ? "Refreshing…" : "Sorted by last used"}</span>
         </div>
         <ul class="apps">
           {#each apps as item (item.productId ?? item.titleId ?? item.name)}
             <li>
               <div class="app-icon">
-                <Cover
-                  src={installedArt(item, games.items)}
-                  placeholder="games"
-                />
+                <Cover src={installedArt(item, games.items)} placeholder="games" />
               </div>
               <div class="text">
                 <strong>{item.name}</strong>
@@ -482,6 +534,22 @@
                 onclick={() => launch(item)}
               >
                 <Icon name="play" size={15} /> Launch
+              </button>
+              <button
+                class="btn icon-only"
+                title={removing === item.instanceId
+                  ? "Uninstalling…"
+                  : (blocked ??
+                    (item.instanceId ? `Uninstall ${item.name}` : "This game can't be uninstalled remotely"))}
+                aria-label={`Uninstall ${item.name}`}
+                disabled={!!blocked || !item.instanceId || !!busy}
+                aria-busy={removing === item.instanceId}
+                onclick={() => uninstall(item)}
+              >
+                {#if removing === item.instanceId}<div class="spinner small-spin"></div>{:else}<Icon
+                    name="trash"
+                    size={16}
+                  />{/if}
               </button>
             </li>
           {/each}
@@ -524,6 +592,11 @@
   }
   .state.on {
     color: var(--green-bright);
+  }
+  .small-spin {
+    width: 16px;
+    height: 16px;
+    border-width: 2px;
   }
   .state.standby {
     color: var(--gold);

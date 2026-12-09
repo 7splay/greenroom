@@ -297,6 +297,9 @@ pub struct TitleDetail {
     pub release_date: Option<String>,
     #[serde(default, deserialize_with = "many")]
     pub genres: Vec<String>,
+    /// Store product id (bigId) from titlehub's `productId` decoration; used to install on a console.
+    #[serde(default, deserialize_with = "text")]
+    pub product_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -305,9 +308,29 @@ struct DetailPage {
     titles: Vec<DetailEntry>,
 }
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct DetailEntry {
     #[serde(default, deserialize_with = "lenient")]
     detail: Option<TitleDetail>,
+    #[serde(default, deserialize_with = "text")]
+    product_id: Option<String>,
+}
+
+/// Title detail plus the Store product id, which titlehub puts on the title, not in `detail`.
+pub fn parse_detail(body: &[u8]) -> Result<Option<TitleDetail>> {
+    let page: DetailPage = decode(body, "titlehub detail", None)?;
+    let Some(entry) = page.titles.into_iter().next() else {
+        return Ok(None);
+    };
+    let product_id = entry.product_id.filter(|p| super::remote::valid_product_id(p));
+    Ok(match (entry.detail, product_id) {
+        (Some(detail), product_id) => Some(TitleDetail { product_id, ..detail }),
+        (None, Some(product_id)) => Some(TitleDetail {
+            product_id: Some(product_id),
+            ..TitleDetail::default()
+        }),
+        (None, None) => None,
+    })
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -565,17 +588,17 @@ impl XboxService {
                 method: reqwest::Method::GET,
                 version: "2",
                 url: &|s| {
-                    format!("https://titlehub.xboxlive.com/users/xuid({})/titles/titleid({title_id})/decoration/detail", s.xuid)
+                    format!("https://titlehub.xboxlive.com/users/xuid({})/titles/titleid({title_id})/decoration/detail,productId", s.xuid)
                 },
                 body: None,
                 extra_headers: &TITLEHUB_HEADERS,
             })
             .await?;
-        let page: DetailPage = decode(&data, "titlehub detail", None)?;
-        let detail = page.titles.into_iter().next().and_then(|t| t.detail);
+        let detail = parse_detail(&data)?;
         log::write(format!(
-            "titlehub detail: present={} genres={} release={}",
+            "titlehub detail: present={} productId={} genres={} release={}",
             detail.is_some(),
+            detail.as_ref().is_some_and(|d| d.product_id.is_some()),
             detail.as_ref().map(|d| d.genres.len()).unwrap_or(0),
             detail.as_ref().is_some_and(|d| d.release_date.is_some())
         ));
@@ -765,5 +788,22 @@ mod tests {
         let detail = page.titles.into_iter().next().unwrap().detail.unwrap();
         assert_eq!(detail.genres, vec!["Shooter"]);
         assert_eq!(detail.developer_name.as_deref(), Some("Dev"));
+    }
+
+    #[test]
+    fn detail_carries_product_id() {
+        let body = br#"{"titles":[{"titleId":"1","productId":"9NBLGGH4R315","productIds":["9NBLGGH4R315"],"detail":{"description":"D","genres":[]}}]}"#;
+        let detail = parse_detail(body).unwrap().unwrap();
+        assert_eq!(detail.product_id.as_deref(), Some("9NBLGGH4R315"));
+        assert_eq!(detail.description.as_deref(), Some("D"));
+        let only_id = parse_detail(br#"{"titles":[{"productId":"9A"}]}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(only_id.product_id.as_deref(), Some("9A"));
+        let bad = parse_detail(br#"{"titles":[{"productId":"../x","detail":{}}]}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad.product_id, None);
+        assert_eq!(parse_detail(br#"{"titles":[]}"#).unwrap(), None);
     }
 }

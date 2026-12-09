@@ -5,6 +5,12 @@
 //! - `GET /opStatus` (contract 3, `x-xbl-opId`, `x-xbl-deviceId`) for a command's outcome
 //! - `GET /lists/installedApps?deviceId=…` (contract 4); we keep games only (no Spotify-style apps)
 //!
+//! Managing what's installed goes through the same `/commands` endpoint:
+//! - `Shell` `UninstallPackage` with the list's `instanceId`, as in OpenXbox xcloud-python /
+//!   xcloud-rs (`command_shell_uninstall_package`) and jetibox (`XccsController.deleteApplication`)
+//! - `Shell` `InstallPackages` with a comma-separated `bigCatIdList` of Store product ids, as in
+//!   OpenXbox xcloud-python / xcloud-rs (`command_shell_install_packages`)
+//!
 //! The console must have "Remote features" enabled, and be on or in Sleep mode to wake.
 
 use super::consoles::XCCS_HEADERS;
@@ -92,12 +98,14 @@ pub fn command_body(
     })
 }
 
+/// Store product ids (bigIds such as `9NBLGGH4R315`) are short and alphanumeric.
+pub fn valid_product_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Body for launching an installed title by its Store product id.
 pub fn launch_body(device_id: &str, session: &str, product_id: &str) -> Result<Value> {
-    if product_id.is_empty()
-        || product_id.len() > 32
-        || !product_id.chars().all(|c| c.is_ascii_alphanumeric())
-    {
+    if !valid_product_id(product_id) {
         return Err(Error::msg("This app can't be launched remotely."));
     }
     Ok(command_body(
@@ -106,6 +114,56 @@ pub fn launch_body(device_id: &str, session: &str, product_id: &str) -> Result<V
         "Shell",
         "ActivateApplicationWithOneStoreProductId",
         Some(json!([{"oneStoreProductId": product_id}])),
+    ))
+}
+
+/// installedApps `instanceId` values look like `{storage-guid}#unique-id`.
+pub fn valid_instance_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id.contains('#')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "{}#-._!".contains(c))
+}
+
+/// jetibox wraps the part after `#` in braces before sending (`{storage}#{unique}`), which is
+/// the form the Xbox app sends; ids that already have braces pass through unchanged.
+pub fn uninstall_instance(id: &str) -> String {
+    match id.split_once('#') {
+        Some((storage, unique)) if !unique.starts_with('{') => format!("{storage}#{{{unique}}}"),
+        _ => id.to_string(),
+    }
+}
+
+/// Body for uninstalling one installed package by its installedApps `instanceId`.
+pub fn uninstall_body(device_id: &str, session: &str, instance_id: &str) -> Result<Value> {
+    if !valid_instance_id(instance_id) {
+        return Err(Error::msg("This game can't be uninstalled remotely."));
+    }
+    Ok(command_body(
+        device_id,
+        session,
+        "Shell",
+        "UninstallPackage",
+        Some(json!([
+            {"instanceId": uninstall_instance(instance_id)},
+            {"installEvents": "true"}
+        ])),
+    ))
+}
+
+/// Body for queueing downloads of Store products on the console.
+pub fn install_body(device_id: &str, session: &str, product_ids: &[&str]) -> Result<Value> {
+    if product_ids.is_empty() || product_ids.len() > 25 || !product_ids.iter().all(|p| valid_product_id(p)) {
+        return Err(Error::msg("This game can't be installed remotely."));
+    }
+    Ok(command_body(
+        device_id,
+        session,
+        "Shell",
+        "InstallPackages",
+        Some(json!([{"bigCatIdList": product_ids.join(",")}])),
     ))
 }
 
@@ -248,6 +306,33 @@ struct RawApp {
     last_active_time: Option<String>,
     #[serde(default, deserialize_with = "text")]
     parent_id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    instance_id: Option<String>,
+    /// Current xccs responses have no `instanceId`; it's built from these two (as jetibox does).
+    #[serde(default, deserialize_with = "text")]
+    storage_device_id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    unique_id: Option<String>,
+}
+
+fn braced(id: &str) -> String {
+    if id.starts_with('{') {
+        id.to_string()
+    } else {
+        format!("{{{id}}}")
+    }
+}
+
+/// `instanceId` when the list sends it, else `{storageDeviceId}#{uniqueId}`.
+fn app_instance_id(a: &RawApp) -> Option<String> {
+    a.instance_id
+        .clone()
+        .or_else(|| match (&a.storage_device_id, &a.unique_id) {
+            (Some(s), Some(u)) if !s.is_empty() && !u.is_empty() => {
+                Some(format!("{}#{}", braced(s), braced(u)))
+            }
+            _ => None,
+        })
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -259,6 +344,8 @@ pub struct InstalledApp {
     pub is_game: bool,
     pub size_bytes: Option<i64>,
     pub last_active: Option<String>,
+    /// Needed to uninstall; None when the console didn't report one.
+    pub instance_id: Option<String>,
 }
 
 fn raw_is_game(a: &RawApp) -> bool {
@@ -276,16 +363,20 @@ pub fn parse_installed(body: &[u8]) -> Result<Vec<InstalledApp>> {
         .into_iter()
         // Add-ons/DLC and non-games (YouTube, Spotify, …) stay off the list.
         .filter(|a| a.parent_id.as_deref().is_none_or(str::is_empty) && raw_is_game(a))
-        .map(|a| InstalledApp {
-            product_id: a.one_store_product_id.filter(|p| !p.is_empty()),
-            title_id: a.title_id,
-            name: a
-                .name
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Unknown".into()),
-            is_game: true,
-            size_bytes: a.size_in_bytes,
-            last_active: a.last_active_time,
+        .map(|a| {
+            let instance_id = app_instance_id(&a).filter(|i| valid_instance_id(i));
+            InstalledApp {
+                product_id: a.one_store_product_id.filter(|p| !p.is_empty()),
+                title_id: a.title_id,
+                name: a
+                    .name
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "Unknown".into()),
+                is_game: true,
+                size_bytes: a.size_in_bytes,
+                last_active: a.last_active_time,
+                instance_id,
+            }
         })
         .collect();
     apps.sort_by(|a, b| {
@@ -312,6 +403,22 @@ impl XboxService {
         }
         let body = launch_body(device_id, session_id(), product_id)?;
         self.send_command(&body, "xccs Shell.Activate").await
+    }
+
+    pub async fn uninstall_app(&self, device_id: &str, instance_id: &str) -> Result<CommandSent> {
+        if !valid_device_id(device_id) {
+            return Err(Error::msg("Unknown console."));
+        }
+        let body = uninstall_body(device_id, session_id(), instance_id)?;
+        self.send_command(&body, "xccs Shell.UninstallPackage").await
+    }
+
+    pub async fn install_app(&self, device_id: &str, product_id: &str) -> Result<CommandSent> {
+        if !valid_device_id(device_id) {
+            return Err(Error::msg("Unknown console."));
+        }
+        let body = install_body(device_id, session_id(), &[product_id])?;
+        self.send_command(&body, "xccs Shell.InstallPackages").await
     }
 
     async fn send_command(&self, body: &Value, step: &str) -> Result<CommandSent> {
@@ -421,6 +528,43 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_body_matches_xbox_app() {
+        let body = uninstall_body(
+            "F4001",
+            "s",
+            "{A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4}#AC093B66-C37C-4F95-BD9B-1817C789E41F",
+        )
+        .unwrap();
+        assert_eq!(body["type"], "Shell");
+        assert_eq!(body["command"], "UninstallPackage");
+        assert_eq!(body["linkedXboxId"], "F4001");
+        assert_eq!(
+            body["parameters"],
+            json!([
+                {"instanceId": "{A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4}#{AC093B66-C37C-4F95-BD9B-1817C789E41F}"},
+                {"installEvents": "true"}
+            ])
+        );
+        assert_eq!(uninstall_instance("{A}#{B}"), "{A}#{B}");
+        assert!(uninstall_body("F4001", "s", "").is_err());
+        assert!(uninstall_body("F4001", "s", "no-hash").is_err());
+        assert!(uninstall_body("F4001", "s", "{A}#B\r\nx").is_err());
+    }
+
+    #[test]
+    fn install_body_lists_product_ids() {
+        let body = install_body("F4001", "s", &["9NBLGGH4R315"]).unwrap();
+        assert_eq!(body["type"], "Shell");
+        assert_eq!(body["command"], "InstallPackages");
+        assert_eq!(body["parameters"], json!([{"bigCatIdList": "9NBLGGH4R315"}]));
+        let two = install_body("F4001", "s", &["9A", "9B"]).unwrap();
+        assert_eq!(two["parameters"][0]["bigCatIdList"], "9A,9B");
+        assert!(install_body("F4001", "s", &[]).is_err());
+        assert!(install_body("F4001", "s", &["9A,9B"]).is_err());
+        assert!(install_body("F4001", "s", &["../x"]).is_err());
+    }
+
+    #[test]
     fn command_responses_and_errors() {
         let ok = br#"{"result":null,"uiText":null,"destination":{"id":"F4"},"userInfo":null,"opId":"op-1","status":{"errorCode":"OK","errorMessage":null}}"#;
         assert_eq!(parse_command_response(ok).unwrap().op_id.as_deref(), Some("op-1"));
@@ -445,7 +589,7 @@ mod tests {
     #[test]
     fn installed_apps_skip_addons_and_sort_recent_first() {
         let body = br#"{"result":[
-            {"oneStoreProductId":"9A","titleId":1,"name":"Old","contentType":"Game","lastActiveTime":"2026-01-01T00:00:00Z","sizeInBytes":"1000"},
+            {"oneStoreProductId":"9A","titleId":1,"name":"Old","contentType":"Game","lastActiveTime":"2026-01-01T00:00:00Z","sizeInBytes":"1000","instanceId":"{A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4}#AC093B66-C37C-4F95-BD9B-1817C789E41F"},
             {"oneStoreProductId":"9B","titleId":2,"name":"New","isGame":true,"contentType":"Game","lastActiveTime":"2026-06-01T00:00:00Z"},
             {"oneStoreProductId":"9D","titleId":3,"name":"YouTube","contentType":"App","lastActiveTime":"2026-03-01T00:00:00Z"},
             {"oneStoreProductId":"9C","name":"DLC","contentType":"Durable","parentId":"9A"}
@@ -457,5 +601,25 @@ mod tests {
         );
         assert!(apps.iter().all(|a| a.is_game));
         assert_eq!(apps[1].size_bytes, Some(1000));
+        assert_eq!(
+            apps[1].instance_id.as_deref(),
+            Some("{A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4}#AC093B66-C37C-4F95-BD9B-1817C789E41F")
+        );
+        assert_eq!(apps[0].instance_id, None);
+    }
+
+    #[test]
+    fn instance_id_from_storage_and_unique() {
+        let a: RawApp = serde_json::from_value(serde_json::json!({
+            "storageDeviceId": "A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4",
+            "uniqueId": "AC093B66-C37C-4F95-BD9B-1817C789E41F"
+        }))
+        .unwrap();
+        let id = app_instance_id(&a).unwrap();
+        assert_eq!(
+            id,
+            "{A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4}#{AC093B66-C37C-4F95-BD9B-1817C789E41F}"
+        );
+        assert!(valid_instance_id(&id));
     }
 }
