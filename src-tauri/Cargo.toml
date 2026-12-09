@@ -5,7 +5,7 @@ description = "The unofficial Xbox app for Mac, Linux and Steam Deck"
 authors = ["Oleksandr Prybylov"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.92"
 
 [lib]
 name = "greenroom_lib"
