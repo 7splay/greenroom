@@ -1,13 +1,37 @@
 <script lang="ts">
-  import { getVersion } from "@tauri-apps/api/app";
+  import { invoke } from "@tauri-apps/api/core";
 
-  let version = $state("");
-  getVersion().then((v) => (version = v));
+  type Account = { xuid: string; gamertag: string | null };
+
+  let account = $state<Account | null>(null);
+  let error = $state("");
+  let busy = $state(false);
+
+  invoke<Account | null>("account").then((a) => (account = a));
+
+  async function signIn() {
+    busy = true;
+    error = "";
+    try {
+      account = await invoke<Account>("sign_in");
+    } catch (e) {
+      error = (e as { message?: string }).message ?? String(e);
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 <main>
   <h1>Greenroom</h1>
-  <p>{version}</p>
+  {#if account}
+    <p>Signed in as {account.gamertag ?? account.xuid}</p>
+  {:else}
+    <button onclick={signIn} disabled={busy}>
+      {busy ? "Waiting for Microsoft…" : "Sign in with Microsoft"}
+    </button>
+  {/if}
+  {#if error}<p class="error">{error}</p>{/if}
 </main>
 
 <style>
@@ -19,5 +43,11 @@
   }
   main {
     padding: 48px;
+  }
+  button {
+    cursor: pointer;
+  }
+  .error {
+    color: #ff8a80;
   }
 </style>

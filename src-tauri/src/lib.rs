@@ -1,8 +1,37 @@
+pub mod commands;
 pub mod xbox;
+
+use commands::AppState;
+use std::borrow::Cow;
+use tauri::Manager;
+use xbox::{log, service::XboxService, storage::Store, xal};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Fallback: if a platform loads the redirect instead of reporting the navigation,
+        // answer it locally and hand the URL to the waiting sign-in.
+        .register_uri_scheme_protocol(xal::REDIRECT_SCHEME, |ctx, request| {
+            commands::deliver_login(ctx.app_handle(), Ok(request.uri().to_string()));
+            tauri::http::Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(Cow::Borrowed(
+                    &b"<p>Signed in. You can close this window.</p>"[..],
+                ))
+                .expect("static response")
+        })
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            log::init(dir.clone());
+            log::start_run(&app.package_info().version.to_string());
+            app.manage(AppState::new(XboxService::new(Store::new(dir))));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::sign_in,
+            commands::account,
+            commands::sign_out
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Greenroom");
 }

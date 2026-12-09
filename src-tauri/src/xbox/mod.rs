@@ -1,6 +1,11 @@
 //! Xbox network services: sign-in (XAL/SISU), request signing and the read-only APIs the app uses.
 
+pub mod error;
+pub mod http;
 pub mod log;
+pub mod service;
 pub mod signing;
 pub mod storage;
 pub mod xal;
+
+pub use error::{Error, Result};

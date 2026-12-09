@@ -1,0 +1,109 @@
+//! Tauri commands: thin wrappers around [`XboxService`].
+
+use crate::xbox::service::{Account, XboxService};
+use crate::xbox::{log, xal, Error, Result};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tokio::sync::oneshot;
+
+const LOGIN_LABEL: &str = "login";
+
+pub struct AppState {
+    pub service: Arc<XboxService>,
+    login: Mutex<Option<oneshot::Sender<Result<String>>>>,
+}
+
+impl AppState {
+    pub fn new(service: XboxService) -> Self {
+        Self {
+            service: Arc::new(service),
+            login: Mutex::new(None),
+        }
+    }
+}
+
+/// Hands the login outcome to the waiting `sign_in` call (first one wins).
+pub fn deliver_login(app: &AppHandle, outcome: Result<String>) {
+    let sender = app
+        .state::<AppState>()
+        .login
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(sender) = sender {
+        let _ = sender.send(outcome);
+    }
+}
+
+fn is_redirect(url: &url::Url) -> bool {
+    url.scheme().eq_ignore_ascii_case(xal::REDIRECT_SCHEME)
+}
+
+/// Opens the Microsoft login page in its own window with a non-persistent data store and waits for
+/// the `ms-xal-…://auth` redirect, which is intercepted before the webview tries to load it.
+#[tauri::command]
+pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Account> {
+    log::write("sign-in started");
+    if let Some(existing) = app.get_webview_window(LOGIN_LABEL) {
+        let _ = existing.set_focus();
+        return Err(Error::msg("A sign-in window is already open."));
+    }
+    let url = state.service.begin_sign_in().await?;
+    let (sender, receiver) = oneshot::channel();
+    *state
+        .login
+        .lock()
+        .map_err(|_| Error::msg("Sign-in state is unavailable."))? = Some(sender);
+
+    let handle = app.clone();
+    let window = WebviewWindowBuilder::new(&app, LOGIN_LABEL, WebviewUrl::External(url.clone()))
+        .title("Sign in with Microsoft")
+        .inner_size(480.0, 720.0)
+        .incognito(true)
+        .on_navigation(move |target| {
+            if is_redirect(target) {
+                deliver_login(&handle, Ok(target.to_string()));
+                return false;
+            }
+            true
+        })
+        .build()
+        .map_err(|e| Error::Message(format!("Could not open the sign-in window: {e}")))?;
+    log::write(format!(
+        "login window opened host={}",
+        url.host_str().unwrap_or("-")
+    ));
+    let closer = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            deliver_login(&closer, Err(Error::Canceled));
+        }
+    });
+
+    let outcome = receiver.await.unwrap_or(Err(Error::Canceled));
+    if let Some(window) = app.get_webview_window(LOGIN_LABEL) {
+        let _ = window.destroy();
+    }
+    match outcome {
+        Ok(redirect) => {
+            let account = state.service.complete_sign_in(&redirect).await?;
+            log::write("sign-in complete");
+            Ok(account)
+        }
+        Err(error) => {
+            log::write("sign-in canceled (window closed)");
+            state.service.cancel_sign_in().await;
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
+    Ok(state.service.account().await)
+}
+
+#[tauri::command]
+pub async fn sign_out(state: State<'_, AppState>) -> Result<()> {
+    state.service.sign_out().await
+}

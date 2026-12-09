@@ -26,6 +26,10 @@ getrandom = "0.3"
 regex = "1.13.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 uuid = { version = "1.26.1", features = ["v4", "serde"] }
+reqwest = { version = "0.13.5", features = ["json", "form", "gzip"] }
+serde_path_to_error = "0.1.20"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "time", "macros", "rt"] }
 
 [profile.release]
 codegen-units = 1
