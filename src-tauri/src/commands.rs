@@ -3,6 +3,7 @@
 use crate::config::{Config, CONFIG_FILE};
 use crate::downloads;
 use crate::xbox::captures::{Capture, CaptureKind};
+use crate::xbox::consoles::Console;
 use crate::xbox::games::{Achievement, Game, TitleDetail};
 use crate::xbox::profile::Profile;
 use crate::xbox::service::{Account, XboxService};
@@ -226,4 +227,9 @@ pub async fn title_detail(state: State<'_, AppState>, title_id: String) -> Resul
 #[tauri::command]
 pub async fn achievements(state: State<'_, AppState>, title_id: String) -> Result<Vec<Achievement>> {
     state.service.achievements(&title_id).await
+}
+
+#[tauri::command]
+pub async fn list_consoles(state: State<'_, AppState>) -> Result<Vec<Console>> {
+    state.service.consoles().await
 }

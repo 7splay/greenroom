@@ -46,6 +46,7 @@ pub fn run() {
             commands::playtime,
             commands::title_detail,
             commands::achievements,
+            commands::list_consoles,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Greenroom");

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDuration, formatPlaytime, relativeTime, safeUrl } from "./format";
+import { formatBytes, formatDuration, formatPlaytime, powerLabel, relativeTime, safeUrl } from "./format";
 
 describe("formatPlaytime", () => {
   it("formats minutes and hours", () => {
@@ -32,5 +32,16 @@ describe("safeUrl", () => {
   it("drops the query", () => {
     expect(safeUrl("https://a.invalid/x.mp4?sig=secret")).toBe("https://a.invalid/x.mp4?…");
     expect(safeUrl("nope")).toBe("-");
+  });
+});
+
+describe("console labels", () => {
+  it("formats bytes and power states", () => {
+    expect(formatBytes(1_000_000_000_000)).toBe("1.0 TB");
+    expect(formatBytes(512_000_000)).toBe("512 MB");
+    expect(formatBytes(null)).toBeNull();
+    expect(powerLabel("ConnectedStandby")).toBe("Standby");
+    expect(powerLabel("SystemUpdate")).toBe("System Update");
+    expect(powerLabel(null)).toBe("Unknown");
   });
 });

@@ -3,5 +3,10 @@
   "identifier": "default",
   "description": "Permissions for the main window. The login window gets none.",
   "windows": ["main"],
-  "permissions": ["core:default", "clipboard-manager:allow-write-text"]
+  "permissions": [
+    "core:default",
+    "clipboard-manager:allow-write-text",
+    "opener:allow-open-url",
+    "opener:allow-default-urls"
+  ]
 }
