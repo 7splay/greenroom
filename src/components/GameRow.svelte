@@ -7,7 +7,7 @@
     $props();
 </script>
 
-<button class="row" onclick={() => onopen(game)}>
+<button class="row" data-title-id={game.titleId} onclick={() => onopen(game)}>
   <span class="art"><Cover src={game.square} placeholder="games" /></span>
   <span class="name">
     <strong>{game.name}</strong>

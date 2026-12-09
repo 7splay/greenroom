@@ -5,6 +5,7 @@
   import { watchGamepads } from "./lib/gamepad";
   import { isTextField, moveFocus, type Direction } from "./lib/nav";
   import { app, SECTIONS } from "./lib/state.svelte";
+  import { games } from "./lib/games.svelte";
   import Captures from "./pages/Captures.svelte";
   import Consoles from "./pages/Consoles.svelte";
   import Games from "./pages/Games.svelte";
@@ -99,7 +100,7 @@
     {:else if !app.account}
       <SignIn />
     {:else if app.section === "captures"}
-      <Captures />
+      <Captures ongame={(c) => games.openFromCapture(c.titleId, c.titleName)} />
     {:else if app.section === "games"}
       <Games />
     {:else if app.section === "consoles"}

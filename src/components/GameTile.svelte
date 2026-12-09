@@ -8,7 +8,7 @@
     $props();
 </script>
 
-<button class="tile" onclick={() => onopen(game)} title={game.name}>
+<button class="tile" data-title-id={game.titleId} onclick={() => onopen(game)} title={game.name}>
   <div class="art">
     <Cover src={game.cover} alt="" placeholder="games" />
     {#if game.completion === "completed"}
