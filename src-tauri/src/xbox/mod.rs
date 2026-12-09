@@ -2,6 +2,7 @@
 
 pub mod captures;
 pub mod error;
+pub mod games;
 pub mod http;
 pub mod images;
 pub mod log;

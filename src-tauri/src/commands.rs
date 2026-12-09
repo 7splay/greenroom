@@ -3,6 +3,7 @@
 use crate::config::{Config, CONFIG_FILE};
 use crate::downloads;
 use crate::xbox::captures::{Capture, CaptureKind};
+use crate::xbox::games::{Achievement, Game, TitleDetail};
 use crate::xbox::profile::Profile;
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
@@ -201,4 +202,28 @@ pub fn reveal_path(app: AppHandle, path: String) -> Result<()> {
     app.opener()
         .reveal_item_in_dir(&path)
         .map_err(|_| Error::msg("Could not open the folder."))
+}
+
+#[tauri::command]
+pub async fn list_games(state: State<'_, AppState>) -> Result<Vec<Game>> {
+    state.service.games().await
+}
+
+/// Minutes played per title id; titles without stats are missing from the map.
+#[tauri::command]
+pub async fn playtime(
+    state: State<'_, AppState>,
+    title_ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, i64>> {
+    state.service.minutes_played(&title_ids).await
+}
+
+#[tauri::command]
+pub async fn title_detail(state: State<'_, AppState>, title_id: String) -> Result<Option<TitleDetail>> {
+    state.service.title_detail(&title_id).await
+}
+
+#[tauri::command]
+pub async fn achievements(state: State<'_, AppState>, title_id: String) -> Result<Vec<Achievement>> {
+    state.service.achievements(&title_id).await
 }
