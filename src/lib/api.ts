@@ -20,6 +20,46 @@ export type Capture = {
 };
 export type CaptureList = { items: Capture[]; failures: string[] };
 
+export type Completion = "completed" | "inProgress" | "notStarted" | "none";
+export type Game = {
+  titleId: string;
+  name: string;
+  isGame: boolean;
+  cover: string | null;
+  square: string | null;
+  hero: string | null;
+  logo: string | null;
+  platforms: string[];
+  isGamePass: boolean | null;
+  lastPlayed: string | null;
+  achievements: { current: number; total: number; currentGamerscore: number; totalGamerscore: number };
+  hasAchievements: boolean;
+  progress: number;
+  completion: Completion;
+};
+export type TitleDetail = {
+  description: string | null;
+  shortDescription: string | null;
+  developerName: string | null;
+  publisherName: string | null;
+  releaseDate: string | null;
+  genres: string[];
+};
+export type Achievement = {
+  id: string;
+  name: string;
+  description: string | null;
+  lockedDescription: string | null;
+  unlocked: boolean;
+  isSecret: boolean;
+  gamerscore: number;
+  unlockDate: string | null;
+  icon: string | null;
+  rarity: { category: string | null; percentage: number | null } | null;
+  progressCurrent: string | null;
+  progressTarget: string | null;
+};
+
 /** Errors from Rust commands: `{ kind, message }`. */
 export type CommandError = { kind: "message" | "signInRequired" | "canceled"; message?: string };
 
@@ -43,6 +83,10 @@ export const api = {
   downloadCapture: (capture: Capture) =>
     invoke<{ path: string; capture: Capture }>("download_capture", { capture }),
   reveal: (path: string) => invoke<void>("reveal_path", { path }),
+  listGames: () => invoke<Game[]>("list_games"),
+  playtime: (titleIds: string[]) => invoke<Record<string, number>>("playtime", { titleIds }),
+  titleDetail: (titleId: string) => invoke<TitleDetail | null>("title_detail", { titleId }),
+  achievements: (titleId: string) => invoke<Achievement[]>("achievements", { titleId }),
   log: (line: string) => invoke<void>("log_ui", { line }).catch(() => undefined),
 };
 
