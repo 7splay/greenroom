@@ -33,8 +33,19 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::sign_in,
+            commands::restore,
             commands::account,
-            commands::sign_out
+            commands::sign_out,
+            commands::profile,
+            commands::log_ui,
+            commands::list_captures,
+            commands::fresh_capture,
+            commands::download_capture,
+            commands::reveal_path,
+            commands::list_games,
+            commands::playtime,
+            commands::title_detail,
+            commands::achievements,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Greenroom");
