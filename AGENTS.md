@@ -1,0 +1,87 @@
+# AGENTS.md
+
+Guidance for anyone (human or tool) changing this repo. Read it before you start.
+
+## What this is
+
+Greenroom is an unofficial Xbox companion app for macOS, Linux and Steam Deck: Tauri v2 with a
+Rust core and a Svelte 5 + TypeScript UI. It signs in with Xbox SISU and reads captures, game
+history, achievements and consoles from Xbox Live.
+
+## Layout
+
+```
+src-tauri/src/
+  lib.rs            app setup, plugins, command registration
+  commands.rs       #[tauri::command] layer: thin wrappers around XboxService
+  config.rs         user settings (config.json)
+  downloads.rs      streaming capture downloads
+  xbox/
+    signing.rs      P-256 request signing and PKCE (golden-vector tests)
+    xal.rs          SISU/MSA/XSTS endpoints, request bodies, tolerant serde helpers
+    service.rs      XboxService: sign-in flow, token refresh, the generic `api` call
+    http.rs         reqwest client, error mapping, logged decoding
+    storage.rs      0600 JSON files in the app-data dir
+    log.rs          rotating, redacted debug.log
+    captures.rs games.rs consoles.rs profile.rs images.rs   one module per Xbox service
+src/
+  App.svelte        shell, routing, keyboard and gamepad handling
+  lib/              api bindings, stores (*.svelte.ts), pure helpers (+ *.test.ts), demo data
+  components/       reusable UI
+  pages/            one component per section (+ GameDetail)
+```
+
+## Commands
+
+```sh
+npm ci
+npm run tauri dev           # run the app
+npm run dev:demo            # UI only, sample data, no sign-in
+npm run tauri build         # installers in src-tauri/target/release/bundle
+
+npm run lint                # ESLint
+npm run check               # svelte-check (warnings fail)
+npm run format:check        # Prettier (npm run format to fix)
+npm test                    # Vitest
+
+cd src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+All of these must pass before a commit; CI runs them on every push and pull request.
+
+## Conventions
+
+- Rust: no `unsafe`, no `println!`/`dbg!`; return `xbox::Result`, map failures to short
+  user-facing messages, and log the details with `log::write`. Parse Xbox responses with the
+  tolerant helpers in `xal.rs` (`text`, `int`, `lenient`, `many`) so one odd field never fails a
+  whole page.
+- New Xbox endpoints go through `XboxService::api` with a descriptive `step` name; add a parse
+  test with a trimmed real-shaped response.
+- Frontend: Svelte 5 runes, TypeScript strict. Keep logic in `src/lib` as pure, tested functions;
+  components stay presentational. Every clickable control gets `cursor: pointer` and must work
+  with keyboard, D-pad and the A/B buttons. Check layouts at 1280×800.
+- UI text is concise, plain English. Error messages say what failed and what to do.
+- Add new commands to `generate_handler!` in `lib.rs`, to `api.ts`, and to `demo.ts`.
+
+## Security and privacy (non-negotiable)
+
+- **Never log or print secrets**: tokens, authorization codes, signatures, cookies, refresh
+  tokens, device keys. Only use `log::write` (it redacts) and log shapes, counts and status
+  codes, never response bodies. Don't add secrets to error messages.
+- Tokens, the device key and config are stored only as 0600 JSON files in the Tauri app-data
+  directory via `storage.rs`. Don't use the system keychain or an OS keyring.
+- The login window is incognito and gets no capabilities. Keep the CSP in `tauri.conf.json`
+  tight; don't widen capabilities without a reason.
+- Never commit `tokens.json`, `device.json`, logs or `.env` files.
+
+## Commits
+
+- [Conventional Commits](https://www.conventionalcommits.org) with optional scopes:
+  `feat(games): …`, `fix(auth): …`, `docs: …`, `ci: …`, `chore(deps): …`.
+- Linear history on `main`: rebase, no merge commits. Pull requests are squash-merged and their
+  title becomes the commit message, so it must follow the same format.
+- Small, focused commits. No attribution trailers or generated-by notes.
+- Don't hand-edit `CHANGELOG.md` or version numbers; release-please owns them.
