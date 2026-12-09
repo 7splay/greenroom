@@ -202,6 +202,9 @@
     border-color: #e5484d;
     color: #ff8a8d;
   }
+  .path:last-child {
+    margin-bottom: 0;
+  }
   .path {
     display: flex;
     align-items: center;

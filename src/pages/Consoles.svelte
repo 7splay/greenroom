@@ -94,8 +94,11 @@
     {/each}
   </div>
   <p class="note">
-    <Icon name="info" size={16} /> Read-only for now. For Remote Play, try
-    <a href="https://github.com/unknownskl/greenlight" target="_blank" rel="noreferrer">Greenlight</a>.
+    <Icon name="info" size={16} />
+    <span>
+      Read-only for now. For Remote Play, try
+      <a href="https://github.com/unknownskl/greenlight" target="_blank" rel="noreferrer">Greenlight</a>.
+    </span>
   </p>
 {/if}
 
