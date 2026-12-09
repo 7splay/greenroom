@@ -60,7 +60,7 @@ describe("filterGames", () => {
     expect(filterGames(library, { ...DEFAULT_QUERY, search: "AST" }, {}).map((g) => g.name)).toEqual([
       "Asteroids",
     ]);
-    expect(filterGames(library, { ...DEFAULT_QUERY, includeApps: true, sort: "name" }, {}).length).toBe(4);
+    expect(filterGames(library, DEFAULT_QUERY, {}).some((g) => !g.isGame)).toBe(false);
   });
   it("sorts by completion and achievements", () => {
     expect(filterGames(library, { ...DEFAULT_QUERY, sort: "completion" }, {})[0]?.name).toBe("Halo");

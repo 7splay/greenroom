@@ -1,5 +1,6 @@
 import { api, errorText, type Game } from "./api";
 import { DEFAULT_QUERY, type GameQuery } from "./games";
+import { GAMES_ART_PRELOAD, warmImages } from "./images";
 import { app } from "./state.svelte";
 
 const QUERY_KEY = "greenroom.games.query";
@@ -19,12 +20,15 @@ class GameStore {
   playtime = $state<Record<string, number>>({});
   loading = $state(false);
   loaded = $state(false);
+  /** The last load failed (the error banner says why). */
+  failed = $state(false);
   playtimeLoading = $state(false);
   query = $state<GameQuery>(savedQuery());
   layout = $state<"grid" | "list">(globalThis.localStorage?.getItem(LAYOUT_KEY) === "list" ? "list" : "grid");
   /** Open detail page, by title id. */
   openId = $state<string | null>(null);
   private epoch = 0;
+  private playtimeRun = 0;
   private pendingOpen: { titleId: string | null; name: string } | null = null;
 
   constructor() {
@@ -34,6 +38,8 @@ class GameStore {
       this.playtime = {};
       this.loaded = false;
       this.loading = false;
+      this.failed = false;
+      this.playtimeLoading = false;
       this.openId = null;
     });
   }
@@ -52,16 +58,24 @@ class GameStore {
     if (this.loading) return;
     const epoch = this.epoch;
     this.loading = true;
+    this.failed = false;
     try {
       const games = await api.listGames();
+      if (epoch !== this.epoch) return;
+      // First screen of covers only, with a timeout — never wait on the whole library.
+      await warmImages(
+        games.map((g) => g.cover ?? g.square),
+        { limit: GAMES_ART_PRELOAD },
+      );
       if (epoch !== this.epoch) return;
       this.items = games;
       this.loaded = true;
       if (!games.length) app.notify("No games returned.");
       this.resolvePendingOpen();
-      void this.loadPlaytime(games, epoch);
+      void this.loadPlaytime(games);
     } catch (error) {
       if (epoch === this.epoch) {
+        this.failed = true;
         app.fail(error);
         this.pendingOpen = null;
       }
@@ -70,15 +84,18 @@ class GameStore {
     }
   }
 
-  private async loadPlaytime(games: Game[], epoch: number) {
+  private async loadPlaytime(games: Game[]) {
+    const run = ++this.playtimeRun;
+    const epoch = this.epoch;
+    const current = () => run === this.playtimeRun && epoch === this.epoch;
     this.playtimeLoading = true;
     try {
       const minutes = await api.playtime(games.map((g) => g.titleId));
-      if (epoch === this.epoch) this.playtime = minutes;
+      if (current()) this.playtime = minutes;
     } catch (error) {
       void api.log(`playtime unavailable: ${errorText(error)}`);
     } finally {
-      if (epoch === this.epoch) this.playtimeLoading = false;
+      if (current()) this.playtimeLoading = false;
     }
   }
 

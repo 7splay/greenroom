@@ -3,15 +3,18 @@
   import GameRow from "../components/GameRow.svelte";
   import GameTile from "../components/GameTile.svelte";
   import Icon from "../components/Icon.svelte";
+  import LoadMore from "../components/LoadMore.svelte";
   import PageHeader from "../components/PageHeader.svelte";
   import GameDetail from "./GameDetail.svelte";
   import type { Game } from "../lib/api";
   import { formatPlaytime } from "../lib/format";
   import { DEFAULT_QUERY, filterGames, isFiltered, PLATFORMS, summarize, type GameSort } from "../lib/games";
   import { games } from "../lib/games.svelte";
+  import { GAMES_ART_PRELOAD, warmImages } from "../lib/images";
 
   let searchInput = $state<HTMLInputElement>();
   let scrollTop = 0;
+  let moreLoading = $state(false);
   const scroller = () => document.querySelector("main");
   const current = $derived(games.get(games.openId));
 
@@ -39,9 +42,27 @@
     ["achievements", "Achievements"],
   ];
 
+  const STEP = GAMES_ART_PRELOAD;
+  let limit = $state(STEP);
   const shown = $derived(filterGames(games.items, games.query, games.playtime));
+  const visible = $derived(shown.slice(0, limit));
   const summary = $derived(summarize(shown, games.playtime));
   const filtered = $derived(isFiltered(games.query));
+
+  async function showMore() {
+    if (moreLoading) return;
+    const next = Math.min(limit + STEP, shown.length);
+    moreLoading = true;
+    try {
+      await warmImages(
+        shown.slice(limit, next).map((g) => g.cover ?? g.square),
+        { limit: STEP, timeoutMs: 800 },
+      );
+      limit = next;
+    } finally {
+      moreLoading = false;
+    }
+  }
 
   $effect(() => {
     void [
@@ -50,9 +71,14 @@
       games.query.status,
       games.query.onlyAchievements,
       games.query.onlyGamePass,
-      games.query.includeApps,
     ];
     games.saveQuery();
+  });
+
+  $effect(() => {
+    // Back to the first screenful whenever the filter changes.
+    void JSON.stringify(games.query);
+    limit = STEP;
   });
 
   function clear() {
@@ -143,13 +169,6 @@
     >
       Game Pass
     </button>
-    <button
-      class="toggle"
-      aria-pressed={games.query.includeApps}
-      onclick={() => (games.query.includeApps = !games.query.includeApps)}
-    >
-      Include apps
-    </button>
   </div>
 
   {#if games.loaded}
@@ -171,6 +190,12 @@
       <div class="spinner"></div>
       <p>Loading your games…</p>
     </div>
+  {:else if games.failed && !games.loaded}
+    <div class="empty">
+      <Icon name="games" size={40} />
+      <h2>Couldn't load your games</h2>
+      <button class="btn" onclick={() => games.refresh()}>Try again</button>
+    </div>
   {:else if !shown.length}
     <div class="empty">
       <Icon name="games" size={40} />
@@ -179,16 +204,23 @@
     </div>
   {:else if games.layout === "grid"}
     <div class="grid">
-      {#each shown as game (game.titleId)}
+      {#each visible as game (game.titleId)}
         <GameTile {game} minutes={games.playtime[game.titleId]} {onopen} />
       {/each}
     </div>
   {:else}
     <div class="list">
-      {#each shown as game (game.titleId)}
+      {#each visible as game (game.titleId)}
         <GameRow {game} minutes={games.playtime[game.titleId]} {onopen} />
       {/each}
     </div>
+  {/if}
+  {#if visible.length < shown.length}
+    <LoadMore
+      onmore={showMore}
+      loading={moreLoading}
+      label={`Show more (${Math.min(STEP, shown.length - visible.length)} of ${shown.length - visible.length})`}
+    />
   {/if}
 </div>
 
@@ -197,18 +229,17 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 38px;
-    padding: 0 12px;
+    height: 36px;
+    padding: 0 10px;
     width: 240px;
-    border-radius: 10px;
-    border: 1px solid var(--line);
-    background: var(--surface);
+    border-radius: var(--radius);
+    background: var(--raised);
     color: var(--muted);
     cursor: text;
+    border-bottom: 2px solid transparent;
   }
   .search:focus-within {
-    border-color: var(--green-bright);
-    box-shadow: 0 0 0 4px rgba(63, 196, 63, 0.18);
+    border-bottom-color: var(--green);
   }
   .search input {
     flex: 1;
@@ -221,8 +252,9 @@
   .filters {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
-    padding: 0 32px 12px;
+    padding: 0 var(--gutter) 12px;
   }
   .field {
     display: inline-flex;
@@ -231,34 +263,35 @@
     color: var(--muted);
   }
   .toggle {
-    height: 38px;
-    padding: 0 14px;
+    height: 36px;
+    padding: 0 12px;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    border-radius: 999px;
-    border: 1px solid var(--line);
-    background: var(--surface);
+    border-radius: var(--radius);
+    border: 0;
+    background: var(--raised);
     color: var(--muted);
     font-weight: 600;
   }
-  .toggle[aria-pressed="true"] {
-    background: rgba(63, 196, 63, 0.16);
-    border-color: var(--green-bright);
+  .toggle:hover {
+    background: var(--hover);
     color: var(--text);
+  }
+  .toggle[aria-pressed="true"] {
+    background: var(--green);
+    color: #fff;
   }
   .stats {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 22px;
-    margin: 0 32px 16px;
-    padding: 10px 16px;
-    border-radius: 12px;
-    background: linear-gradient(90deg, rgba(16, 124, 16, 0.22), rgba(255, 255, 255, 0.03));
-    border: 1px solid rgba(63, 196, 63, 0.2);
+    gap: 24px;
+    margin: 0 var(--gutter) 16px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
     color: var(--muted);
-    font-size: 14px;
   }
   .stats span {
     display: inline-flex;
@@ -267,28 +300,27 @@
   }
   .stats b {
     color: var(--text);
-  }
-  .stats .gold b,
-  .stats .gold {
-    color: var(--gold);
+    font-weight: 600;
   }
   .link {
     margin-left: auto;
     border: 0;
     background: none;
     color: var(--green-bright);
-    font-weight: 700;
+    font-weight: 600;
+  }
+  .link:hover {
+    text-decoration: underline;
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-    gap: 18px;
-    padding: 4px 32px 40px;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 12px;
+    padding: 0 var(--gutter) 8px;
   }
   .list {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    padding: 0 24px 40px;
+    padding: 0 var(--gutter) 8px;
   }
 </style>

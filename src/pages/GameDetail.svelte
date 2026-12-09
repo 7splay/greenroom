@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import CaptureCard from "../components/CaptureCard.svelte";
-  import CaptureViewer from "../components/CaptureViewer.svelte";
+  import CaptureGrid from "../components/CaptureGrid.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import {
@@ -11,31 +10,58 @@
     type AchievementFilter,
     type AchievementSort,
   } from "../lib/achievements";
-  import { api, type Achievement, type Capture, type Game, type TitleDetail } from "../lib/api";
+  import { api, type Achievement, type Game, type TitleDetail } from "../lib/api";
   import { captures } from "../lib/captures.svelte";
   import { formatDate, formatPlaytime, relativeTime } from "../lib/format";
   import { games } from "../lib/games.svelte";
   import { app } from "../lib/state.svelte";
 
+  type Tab = "overview" | "achievements" | "captures";
+  const PAGE = 50;
+
   let { game, onclose }: { game: Game; onclose: () => void } = $props();
 
+  let tab = $state<Tab>("overview");
   let detail = $state<TitleDetail | null>(null);
   let achievements = $state<Achievement[]>([]);
   let achievementsLoading = $state(false);
   let achievementsError = $state("");
   let filter = $state<AchievementFilter>("all");
   let sort = $state<AchievementSort>("default");
+  let search = $state("");
   let showSecrets = $state(false);
-  let viewing = $state<Capture | null>(null);
+  let limit = $state(PAGE);
+  let selecting = $state(false);
   let backButton = $state<HTMLButtonElement>();
 
   const minutes = $derived(games.playtime[game.titleId]);
   const gameCaptures = $derived(captures.forGame(game.titleId, game.name));
-  const shown = $derived(arrangeAchievements(achievements, filter, sort));
+  const arranged = $derived(
+    arrangeAchievements(achievements, filter, sort).filter((a) => {
+      const q = search.trim().toLowerCase();
+      return !q || (!hiddenSecret(a) && `${a.name} ${a.description ?? ""}`.toLowerCase().includes(q));
+    }),
+  );
+  const shown = $derived(arranged.slice(0, limit));
   const unlockedCount = $derived(achievements.filter((a) => a.unlocked).length);
+  const recent = $derived(
+    achievements
+      .filter((a) => a.unlocked && a.unlockDate)
+      .sort((a, b) => (b.unlockDate ?? "").localeCompare(a.unlockDate ?? ""))
+      .slice(0, 4),
+  );
+
+  $effect(() => {
+    void [filter, sort, search, showSecrets];
+    limit = PAGE;
+  });
+
+  $effect(() => {
+    if (tab !== "captures" || !gameCaptures.length) selecting = false;
+  });
 
   async function loadAchievements() {
-    if (!game.hasAchievements) return;
+    if (!game.hasAchievements || achievementsLoading) return;
     achievementsLoading = true;
     achievementsError = "";
     try {
@@ -57,7 +83,10 @@
       .catch((error) => void api.log(`title detail unavailable: ${String(error?.message ?? error)}`));
     void loadAchievements();
     void tick().then(() => backButton?.focus({ preventScroll: true }));
-    const refresh = () => void loadAchievements();
+    const refresh = () => {
+      if (tab === "captures") void captures.refresh();
+      else void loadAchievements();
+    };
     window.addEventListener("app:refresh", refresh);
     const unregister = app.registerBack(() => {
       onclose();
@@ -69,22 +98,39 @@
     };
   });
 
-  const hiddenSecret = (a: Achievement) => a.isSecret && !a.unlocked && !showSecrets;
+  function hiddenSecret(a: Achievement) {
+    return a.isSecret && !a.unlocked && !showSecrets;
+  }
   const describe = (a: Achievement) =>
     hiddenSecret(a)
-      ? "Keep playing to reveal this secret achievement."
+      ? "Secret achievement. Keep playing to reveal it."
       : ((a.unlocked ? a.description : (a.lockedDescription ?? a.description)) ?? "");
+
+  const TABS: Array<[Tab, string]> = [
+    ["overview", "Overview"],
+    ["achievements", "Achievements"],
+    ["captures", "Captures"],
+  ];
+  const tabCount = (t: Tab) =>
+    t === "achievements"
+      ? achievements.length
+        ? `${unlockedCount}/${achievements.length}`
+        : ""
+      : t === "captures" && captures.loaded
+        ? `${gameCaptures.length}`
+        : "";
 </script>
 
 <article class="detail">
-  <header class="hero">
-    <div class="backdrop">
-      {#if game.hero}<Cover src={game.hero} />{:else}<Cover src={game.cover} />{/if}
-    </div>
-    <button class="btn back" bind:this={backButton} onclick={onclose} title="Back (Esc)">
+  {#if game.hero}
+    <div class="banner"><Cover src={game.hero} /></div>
+  {/if}
+
+  <header class="head">
+    <button class="btn ghost back" bind:this={backButton} onclick={onclose} title="Back (Esc)">
       <Icon name="back" size={18} /> Games
     </button>
-    <div class="hero-body">
+    <div class="identity">
       <div class="poster"><Cover src={game.cover} placeholder="games" /></div>
       <div class="title">
         <h1>{game.name}</h1>
@@ -93,82 +139,99 @@
           {#if game.isGamePass}<span class="chip green">Game Pass</span>{/if}
           {#if game.completion === "completed"}<span class="chip gold">Completed</span>{/if}
         </div>
-        {#if detail?.shortDescription ?? detail?.description}
-          <p class="blurb">{detail?.shortDescription ?? detail?.description}</p>
-        {/if}
+        <dl class="quick">
+          <div>
+            <dt>Time played</dt>
+            <dd>{formatPlaytime(minutes) ?? (games.playtimeLoading ? "…" : "—")}</dd>
+          </div>
+          <div>
+            <dt>Gamerscore</dt>
+            <dd>
+              {game.hasAchievements
+                ? `${game.achievements.currentGamerscore} / ${game.achievements.totalGamerscore}`
+                : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Achievements</dt>
+            <dd>
+              {game.hasAchievements ? `${game.achievements.current} / ${game.achievements.total}` : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Last played</dt>
+            <dd>{game.lastPlayed ? relativeTime(game.lastPlayed) : "—"}</dd>
+          </div>
+        </dl>
       </div>
     </div>
   </header>
 
-  <section class="stats">
-    <div class="stat">
-      <span class="label"><Icon name="clock" size={15} /> Time played</span>
-      <b>{formatPlaytime(minutes) ?? (games.playtimeLoading ? "…" : "—")}</b>
-    </div>
-    <div class="stat">
-      <span class="label"><Icon name="trophy" size={15} /> Gamerscore</span>
-      <b class="gold">
-        {game.hasAchievements
-          ? `${game.achievements.currentGamerscore} / ${game.achievements.totalGamerscore}`
-          : "—"}
-      </b>
-    </div>
-    <div class="stat">
-      <span class="label"><Icon name="check" size={15} /> Achievements</span>
-      <b>{game.hasAchievements ? `${game.achievements.current} / ${game.achievements.total}` : "—"}</b>
-      {#if game.hasAchievements}
-        <div class="progress" class:done={game.completion === "completed"}>
-          <span style:width={`${Math.round(game.progress * 100)}%`}></span>
-        </div>
+  <div class="tabs" role="tablist" aria-label="Game sections">
+    {#each TABS as [value, label] (value)}
+      {#if value !== "achievements" || game.hasAchievements}
+        <button role="tab" aria-selected={tab === value} onclick={() => (tab = value)}>
+          {label}{#if tabCount(value)}<span class="count">{tabCount(value)}</span>{/if}
+        </button>
       {/if}
-    </div>
-    <div class="stat">
-      <span class="label"><Icon name="games" size={15} /> Last played</span>
-      <b>{game.lastPlayed ? relativeTime(game.lastPlayed) : "—"}</b>
-    </div>
-  </section>
+    {/each}
+  </div>
 
-  {#if detail && (detail.developerName || detail.publisherName || detail.releaseDate || detail.genres.length)}
-    <dl class="facts">
-      {#if detail.developerName}<div>
-          <dt>Developer</dt>
-          <dd>{detail.developerName}</dd>
-        </div>{/if}
-      {#if detail.publisherName}<div>
-          <dt>Publisher</dt>
-          <dd>{detail.publisherName}</dd>
-        </div>{/if}
-      {#if detail.releaseDate}<div>
-          <dt>Released</dt>
-          <dd>{formatDate(detail.releaseDate)}</dd>
-        </div>{/if}
-      {#if detail.genres.length}<div>
-          <dt>Genres</dt>
-          <dd>{detail.genres.join(", ")}</dd>
-        </div>{/if}
-    </dl>
-  {/if}
-
-  <section>
-    <h2>Captures <span class="count">{captures.loaded ? gameCaptures.length : ""}</span></h2>
-    {#if captures.loading && !captures.loaded}
-      <p class="muted">Loading captures…</p>
-    {:else if !gameCaptures.length}
-      <p class="muted">No uploaded clips or screenshots for this game.</p>
-    {:else}
-      <div class="captures">
-        {#each gameCaptures as item (item.id)}<CaptureCard {item} onopen={(c) => (viewing = c)} />{/each}
+  <div class="panel" role="tabpanel">
+    {#if tab === "overview"}
+      <div class="overview">
+        <div class="main">
+          {#if game.hasAchievements}
+            <h2>Progress</h2>
+            <div class="progress big" class:done={game.completion === "completed"}>
+              <span style:width={`${Math.round(game.progress * 100)}%`}></span>
+            </div>
+            <p class="muted">{Math.round(game.progress * 100)}% complete</p>
+            {#if recent.length}
+              <h2>Recently unlocked</h2>
+              <ul class="achievements">
+                {#each recent as a (a.id)}
+                  <li class="unlocked">
+                    <div class="icon"><Cover src={a.icon} placeholder="trophy" /></div>
+                    <div class="text">
+                      <strong>{a.name}</strong>
+                      <span class="sub">{a.unlockDate ? formatDate(a.unlockDate) : ""}</span>
+                    </div>
+                    <span class="score">{a.gamerscore} G</span>
+                  </li>
+                {/each}
+              </ul>
+              <button class="btn" onclick={() => (tab = "achievements")}>All achievements</button>
+            {/if}
+          {/if}
+          {#if detail?.shortDescription ?? detail?.description}
+            <h2>About</h2>
+            <p class="blurb">{detail?.shortDescription ?? detail?.description}</p>
+          {/if}
+        </div>
+        {#if detail && (detail.developerName || detail.publisherName || detail.releaseDate || detail.genres.length)}
+          <dl class="facts">
+            {#if detail.developerName}<div>
+                <dt>Developer</dt>
+                <dd>{detail.developerName}</dd>
+              </div>{/if}
+            {#if detail.publisherName}<div>
+                <dt>Publisher</dt>
+                <dd>{detail.publisherName}</dd>
+              </div>{/if}
+            {#if detail.releaseDate}<div>
+                <dt>Released</dt>
+                <dd>{formatDate(detail.releaseDate)}</dd>
+              </div>{/if}
+            {#if detail.genres.length}<div>
+                <dt>Genres</dt>
+                <dd>{detail.genres.join(", ")}</dd>
+              </div>{/if}
+          </dl>
+        {/if}
       </div>
-    {/if}
-  </section>
-
-  {#if game.hasAchievements}
-    <section>
-      <div class="section-head">
-        <h2>
-          Achievements
-          {#if achievements.length}<span class="count">{unlockedCount} / {achievements.length}</span>{/if}
-        </h2>
+    {:else if tab === "achievements"}
+      <div class="toolbar">
         <div class="segmented" role="group" aria-label="Achievement filter">
           {#each [["all", "All"], ["unlocked", "Unlocked"], ["locked", "Locked"]] as [value, label] (value)}
             <button aria-pressed={filter === value} onclick={() => (filter = value as AchievementFilter)}>
@@ -176,7 +239,7 @@
             </button>
           {/each}
         </div>
-        <label class="sort">
+        <label class="field">
           <Icon name="sort" size={16} />
           <select class="select" bind:value={sort} aria-label="Sort achievements">
             <option value="default">Default</option>
@@ -185,17 +248,22 @@
             <option value="gamerscore">Gamerscore</option>
           </select>
         </label>
+        <label class="find">
+          <Icon name="search" size={16} />
+          <input bind:value={search} type="search" placeholder="Find" aria-label="Find achievement" />
+        </label>
         {#if achievements.some((a) => a.isSecret && !a.unlocked)}
-          <button class="btn" aria-pressed={showSecrets} onclick={() => (showSecrets = !showSecrets)}>
+          <button class="btn ghost" aria-pressed={showSecrets} onclick={() => (showSecrets = !showSecrets)}>
             <Icon name="lock" size={16} />
             {showSecrets ? "Hide secrets" : "Show secrets"}
           </button>
         {/if}
+        <span class="total">{arranged.length} shown</span>
       </div>
 
       {#if achievementsLoading && !achievements.length}
         <div class="empty small"><div class="spinner"></div></div>
-      {:else if achievementsError}
+      {:else if achievementsError && !achievements.length}
         <div class="empty small">
           <p>{achievementsError}</p>
           <button class="btn" onclick={loadAchievements}>Try again</button>
@@ -203,299 +271,324 @@
       {:else if !shown.length}
         <p class="muted">Nothing here.</p>
       {:else}
-        <ul class="achievements">
+        <ul class="achievements grid">
           {#each shown as a (a.id)}
             {@const rarity = rarityLabel(a)}
             {@const progress = progressText(a)}
             <li class:unlocked={a.unlocked} tabindex="-1">
               <div class="icon" class:locked={!a.unlocked}>
                 {#if hiddenSecret(a)}
-                  <div class="secret"><Icon name="lock" size={24} /></div>
+                  <div class="secret"><Icon name="lock" size={20} /></div>
                 {:else}
                   <Cover src={a.icon} placeholder="trophy" />
                 {/if}
               </div>
               <div class="text">
                 <strong>{hiddenSecret(a) ? "Secret achievement" : a.name}</strong>
-                <p>{describe(a)}</p>
-                <div class="meta">
+                <p title={describe(a)}>{describe(a)}</p>
+                <span class="sub">
                   {#if a.unlocked && a.unlockDate}
                     <span class="ok">
-                      <Icon name="check" size={13} stroke={3} />
+                      <Icon name="check" size={12} stroke={3} />
                       {formatDate(a.unlockDate)}
                     </span>
                   {:else if progress}
-                    <span>{progress}</span>
+                    {progress}
                   {:else if !a.unlocked}
-                    <span><Icon name="lock" size={13} /> Locked</span>
+                    Locked
                   {/if}
-                  {#if rarity}<span class:rare={(a.rarity?.percentage ?? 100) < 10}>{rarity}</span>{/if}
-                </div>
+                  {#if rarity}<span class:rare={(a.rarity?.percentage ?? 100) < 10}> · {rarity}</span>{/if}
+                </span>
               </div>
               <span class="score">{a.gamerscore} G</span>
             </li>
           {/each}
         </ul>
+        {#if shown.length < arranged.length}
+          <div class="more">
+            <button class="btn" onclick={() => (limit += PAGE)}>
+              Show more ({arranged.length - shown.length})
+            </button>
+          </div>
+        {/if}
       {/if}
-    </section>
-  {/if}
+    {:else}
+      <div class="toolbar">
+        <button
+          class="btn"
+          aria-pressed={selecting}
+          disabled={!gameCaptures.length}
+          onclick={() => (selecting = !selecting)}
+        >
+          <Icon name="select" size={17} /> Select
+        </button>
+        {#if captures.hasMore && captures.loaded}
+          <span class="total">More captures may load with Load more.</span>
+        {/if}
+      </div>
+      {#if captures.loading && !captures.loaded}
+        <div class="empty small"><div class="spinner"></div></div>
+      {:else if !gameCaptures.length && !captures.hasMore}
+        <p class="muted">No uploaded clips or screenshots for this game.</p>
+      {:else if !gameCaptures.length}
+        <p class="muted">None of the loaded captures are from this game yet.</p>
+        <div class="bleed">
+          <CaptureGrid items={[]} bind:selecting min={220} />
+        </div>
+      {:else}
+        <div class="bleed">
+          <CaptureGrid items={gameCaptures} bind:selecting min={220} />
+        </div>
+      {/if}
+    {/if}
+  </div>
 </article>
-
-{#if viewing}
-  <CaptureViewer item={viewing} onclose={() => (viewing = null)} />
-{/if}
 
 <style>
   .detail {
+    position: relative;
     padding-bottom: 48px;
   }
-  .hero {
+  .banner {
     position: relative;
-    min-height: 300px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    padding: 20px 32px 24px;
+    height: 180px;
     overflow: hidden;
+    background: var(--surface);
   }
-  .backdrop {
-    position: absolute;
-    inset: 0;
-    opacity: 0.55;
-  }
-  .backdrop::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background:
-      linear-gradient(180deg, rgba(17, 18, 20, 0.2), var(--bg) 96%),
-      linear-gradient(90deg, rgba(17, 18, 20, 0.85), transparent 70%);
+  .head {
+    padding: 16px var(--gutter) 0;
   }
   .back {
-    position: relative;
-    align-self: flex-start;
-    background: rgba(0, 0, 0, 0.45);
-    backdrop-filter: blur(8px);
+    margin-left: -12px;
+    margin-bottom: 12px;
   }
-  .hero-body {
-    position: relative;
+  .identity {
     display: flex;
-    align-items: flex-end;
     gap: 24px;
-    margin-top: 24px;
+    align-items: flex-end;
+  }
+  .banner + .head .identity {
+    margin-top: -96px;
+  }
+  .banner + .head .back {
+    position: absolute;
+    top: 12px;
+    left: calc(var(--gutter) - 12px);
+    margin: 0;
+    z-index: 1;
+    background: var(--bg);
   }
   .poster {
     position: relative;
     flex: none;
-    width: 150px;
+    width: 128px;
     aspect-ratio: 2 / 3;
     border-radius: var(--radius);
     overflow: hidden;
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--surface);
+    border: 4px solid var(--bg);
   }
   .title {
     min-width: 0;
+    padding-bottom: 4px;
   }
   h1 {
-    margin: 0 0 10px;
-    font-size: 36px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-    line-height: 1.1;
+    margin: 0 0 8px;
+    font-size: 30px;
+    font-weight: 600;
+    line-height: 1.15;
   }
   .chips {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+    margin-bottom: 14px;
   }
-  .chip.gold {
-    background: rgba(255, 196, 0, 0.18);
-    color: var(--gold);
-  }
-  .blurb {
-    max-width: 720px;
-    margin: 12px 0 0;
-    color: var(--muted);
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .stats {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
-    padding: 0 32px;
-  }
-  .stat {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 14px 16px;
-    border-radius: var(--radius);
-    background: var(--surface);
-    border: 1px solid var(--line);
-  }
-  .label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--muted);
-    font-size: 13px;
-  }
-  .stat b {
-    font-size: 20px;
-    font-variant-numeric: tabular-nums;
-  }
-  .gold {
-    color: var(--gold);
-  }
-  .facts {
+  .quick {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px 32px;
-    margin: 18px 32px 0;
+    gap: 8px 32px;
+    margin: 0;
   }
+  .quick dt,
   .facts dt {
-    color: var(--faint);
     font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    color: var(--muted);
   }
+  .quick dd,
   .facts dd {
     margin: 2px 0 0;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
-  section {
-    padding: 0 32px;
+  .tabs {
+    margin: 20px var(--gutter) 0;
   }
-  h2 {
-    margin: 28px 0 12px;
-    font-size: 20px;
+  .panel {
+    padding: 20px var(--gutter) 0;
   }
-  .count {
-    margin-left: 6px;
-    color: var(--muted);
-    font-size: 15px;
-    font-weight: 600;
+  .bleed {
+    margin: 0 calc(-1 * var(--gutter));
   }
-  .muted {
-    color: var(--muted);
-  }
-  .captures {
+  .overview {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    gap: 16px;
+    grid-template-columns: minmax(0, 1fr) 260px;
+    gap: 40px;
+    max-width: 1100px;
   }
-  .section-head {
+  .overview h2 {
+    font-size: 16px;
+    margin: 0 0 10px;
+  }
+  .overview h2:not(:first-child) {
+    margin-top: 24px;
+  }
+  .progress.big {
+    height: 6px;
+  }
+  .blurb {
+    margin: 0;
+    color: var(--muted);
+    line-height: 1.55;
+    max-width: 70ch;
+  }
+  .facts {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    margin: 0;
+    padding: 16px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    align-self: start;
+  }
+  .toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
-    margin: 28px 0 12px;
+    gap: 8px;
+    margin-bottom: 16px;
   }
-  .section-head h2 {
-    flex: 1;
-    margin: 0;
-  }
-  .sort {
+  .field,
+  .find {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     color: var(--muted);
   }
-  .empty.small {
-    padding: 32px;
+  .find {
+    height: 36px;
+    padding: 0 10px;
+    border-radius: var(--radius);
+    background: var(--raised);
+  }
+  .find input {
+    width: 140px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+  }
+  .total {
+    margin-left: auto;
+    color: var(--faint);
+    font-size: 13px;
   }
   .achievements {
     list-style: none;
-    margin: 0;
+    margin: 0 0 16px;
     padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .achievements.grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
-    gap: 10px;
+    gap: 4px;
   }
   .achievements li {
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 10px 14px 10px 10px;
-    border-radius: 12px;
-    background: var(--surface);
-    border: 1px solid var(--line);
+    gap: 12px;
     min-width: 0;
+    padding: 8px 12px 8px 8px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border-left: 3px solid transparent;
   }
   .achievements li.unlocked {
-    border-color: rgba(63, 196, 63, 0.3);
-    background: linear-gradient(90deg, rgba(16, 124, 16, 0.16), var(--surface) 60%);
+    border-left-color: var(--green);
   }
   .icon {
     position: relative;
     flex: none;
-    width: 64px;
-    height: 64px;
-    border-radius: 10px;
+    width: 48px;
+    height: 48px;
+    border-radius: 2px;
     overflow: hidden;
+    background: var(--raised);
   }
   .icon.locked {
-    filter: grayscale(1) brightness(0.6);
+    opacity: 0.45;
   }
   .secret {
-    position: absolute;
-    inset: 0;
+    width: 100%;
+    height: 100%;
     display: grid;
     place-items: center;
-    background: var(--raised);
-    color: var(--muted);
+    color: var(--faint);
   }
   .text {
     flex: 1;
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
-  .text strong {
-    display: block;
-    white-space: nowrap;
+  .text strong,
+  .text p {
     overflow: hidden;
+    white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .text p {
-    margin: 2px 0 6px;
-    color: var(--muted);
-    font-size: 13px;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+  .text strong {
+    font-size: 14px;
+    font-weight: 600;
   }
-  .meta {
-    display: flex;
-    gap: 12px;
+  .text p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .sub {
     font-size: 12px;
     color: var(--faint);
   }
-  .meta span {
+  .ok {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-  }
-  .meta .ok {
+    gap: 3px;
     color: var(--green-bright);
   }
-  .meta .rare {
+  .rare {
     color: var(--gold);
   }
   .score {
     flex: none;
-    font-weight: 800;
-    color: var(--gold);
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
+    color: var(--muted);
   }
-  @media (max-width: 1100px) {
-    .stats {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+  .unlocked .score {
+    color: var(--text);
+  }
+  .muted {
+    color: var(--muted);
+  }
+  @media (max-width: 900px) {
+    .overview {
+      grid-template-columns: 1fr;
     }
   }
 </style>

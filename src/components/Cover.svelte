@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../lib/api";
   import { safeUrl } from "../lib/format";
+  import { warmedImages } from "../lib/images";
   import Icon, { type IconName } from "./Icon.svelte";
 
   let {
@@ -12,28 +13,37 @@
 
   let failed = $state(false);
   let loaded = $state(false);
+  let activeSrc = $state<string | null>(null);
 
   $effect(() => {
-    void src;
+    if (src === activeSrc) return;
+    activeSrc = src;
     failed = false;
-    loaded = false;
+    loaded = src != null && warmedImages.has(src);
   });
+
+  function onLoad() {
+    if (src) warmedImages.add(src);
+    loaded = true;
+  }
 
   function onError() {
     failed = true;
+    if (src) warmedImages.delete(src);
     void api.log(`image FAILED url=${safeUrl(src)}`);
   }
 </script>
 
-<div class="cover" class:loaded>
+<div class="cover">
   {#if src && !failed}
     <img
+      class:ready={loaded}
       {src}
       {alt}
       loading="lazy"
       decoding="async"
       style:object-fit={fit}
-      onload={() => (loaded = true)}
+      onload={onLoad}
       onerror={onError}
     />
   {/if}
@@ -47,16 +57,15 @@
     position: absolute;
     inset: 0;
     overflow: hidden;
-    background: linear-gradient(160deg, #262b2e, #15181a);
+    background: #222;
   }
   img {
     width: 100%;
     height: 100%;
     display: block;
     opacity: 0;
-    transition: opacity 0.25s;
   }
-  .loaded img {
+  img.ready {
     opacity: 1;
   }
   .placeholder {
@@ -64,6 +73,6 @@
     inset: 0;
     display: grid;
     place-items: center;
-    color: rgba(255, 255, 255, 0.22);
+    color: #4a4a4a;
   }
 </style>

@@ -219,7 +219,35 @@ impl RawTitle {
 
 pub fn parse_titles(body: &[u8]) -> Result<Vec<Game>> {
     let page: TitlePage = decode(body, "titlehub", None)?;
-    Ok(page.titles.into_iter().filter_map(RawTitle::into_game).collect())
+    Ok(unique_games(page.titles))
+}
+
+/// The UI keys games by title id, so a repeated title keeps only its first entry.
+fn unique_games(titles: Vec<RawTitle>) -> Vec<Game> {
+    let mut seen = HashSet::new();
+    titles
+        .into_iter()
+        .filter_map(RawTitle::into_game)
+        .filter(|g| seen.insert(g.title_id.clone()))
+        .collect()
+}
+
+/// 100 per page; caps paging if the service keeps handing out fresh tokens.
+const MAX_ACHIEVEMENT_PAGES: usize = 50;
+
+/// Adds one page, skipping repeated ids (the UI keys achievements by id) and giving
+/// id-less entries a stable placeholder. Returns how many were new.
+fn add_achievements(all: &mut Vec<Achievement>, seen: &mut HashSet<String>, page: Vec<Achievement>) -> usize {
+    let before = all.len();
+    for mut achievement in page {
+        if achievement.id.is_empty() {
+            achievement.id = format!("#{}", all.len());
+        }
+        if seen.insert(achievement.id.clone()) {
+            all.push(achievement);
+        }
+    }
+    all.len() - before
 }
 
 #[derive(Deserialize, Default)]
@@ -460,7 +488,7 @@ impl XboxService {
             .iter()
             .filter(|t| t.game_pass.as_ref().and_then(|g| g.is_game_pass).is_some())
             .count();
-        let games: Vec<Game> = page.titles.into_iter().filter_map(RawTitle::into_game).collect();
+        let games = unique_games(page.titles);
         log::write(format!(
             "titlehub: titles={} games={} withCover={} withScid={with_scid} gamePassFlag={flags} devices={devices:?}",
             games.len(),
@@ -561,8 +589,9 @@ impl XboxService {
         }
         let mut all = Vec::new();
         let mut seen = HashSet::new();
+        let mut ids = HashSet::new();
         let mut continuation: Option<String> = None;
-        loop {
+        for _ in 0..MAX_ACHIEVEMENT_PAGES {
             let token = continuation.clone();
             let url = move |s: &super::xal::Session| {
                 let mut url = url::Url::parse(&format!(
@@ -589,17 +618,21 @@ impl XboxService {
                 })
                 .await?;
             let page: AchievementPage = decode(&data, "achievements", None)?;
-            all.extend(
+            let added = add_achievements(
+                &mut all,
+                &mut ids,
                 page.achievements
                     .into_iter()
-                    .map(RawAchievement::into_achievement),
+                    .map(RawAchievement::into_achievement)
+                    .collect(),
             );
+            // A page with nothing new ends paging even if a token comes back.
             match page
                 .paging_info
                 .and_then(|p| p.continuation_token)
                 .filter(|t| !t.is_empty())
             {
-                Some(next) if seen.insert(next.clone()) => continuation = Some(next),
+                Some(next) if added > 0 && seen.insert(next.clone()) => continuation = Some(next),
                 _ => break,
             }
         }
@@ -660,6 +693,37 @@ mod tests {
             started.cover.as_deref(),
             Some("https://store-images.s-microsoft.com/image/sq?w=360")
         );
+    }
+
+    #[test]
+    fn repeated_titles_keep_the_first_entry() {
+        let body = br#"{"titles":[{"titleId":"7","name":"First"},{"titleId":"8","name":"Other"},{"titleId":7,"name":"Again"}]}"#;
+        let games = parse_titles(body).unwrap();
+        assert_eq!(
+            games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            ["First", "Other"]
+        );
+    }
+
+    #[test]
+    fn achievement_pages_skip_repeats_and_fill_missing_ids() {
+        let body = br#"{"achievements":[{"id":"1","name":"A"},{"id":"2","name":"B"},{"name":"No id"},{"name":"No id either"}]}"#;
+        let page = |body: &[u8]| -> Vec<Achievement> {
+            serde_json::from_slice::<AchievementPage>(body)
+                .unwrap()
+                .achievements
+                .into_iter()
+                .map(RawAchievement::into_achievement)
+                .collect()
+        };
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        assert_eq!(add_achievements(&mut all, &mut seen, page(body)), 4);
+        let ids: HashSet<_> = all.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        let repeat = br#"{"achievements":[{"id":"1","name":"A"},{"id":"2","name":"B"}]}"#;
+        assert_eq!(add_achievements(&mut all, &mut seen, page(repeat)), 0);
+        assert_eq!(all.len(), 4);
     }
 
     #[test]

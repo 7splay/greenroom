@@ -11,7 +11,6 @@ export type GameQuery = {
   status: StatusFilter;
   onlyAchievements: boolean;
   onlyGamePass: boolean;
-  includeApps: boolean;
 };
 
 export const DEFAULT_QUERY: GameQuery = {
@@ -21,7 +20,6 @@ export const DEFAULT_QUERY: GameQuery = {
   status: "all",
   onlyAchievements: false,
   onlyGamePass: false,
-  includeApps: false,
 };
 
 const time = (iso: string | null) => (iso ? new Date(iso).getTime() || 0 : 0);
@@ -31,7 +29,7 @@ export function filterGames(games: Game[], query: GameQuery, playtime: Record<st
   const needle = query.search.trim().toLowerCase();
   const list = games.filter(
     (g) =>
-      (query.includeApps || g.isGame) &&
+      g.isGame &&
       (!needle || g.name.toLowerCase().includes(needle)) &&
       (query.platform === "all" || g.platforms.includes(query.platform)) &&
       (query.status === "all" || g.completion === query.status) &&
@@ -59,8 +57,7 @@ export function isFiltered(query: GameQuery): boolean {
     query.platform !== "all" ||
     query.status !== "all" ||
     query.onlyAchievements ||
-    query.onlyGamePass ||
-    query.includeApps
+    query.onlyGamePass
   );
 }
 
