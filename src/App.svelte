@@ -7,7 +7,7 @@
   let error = $state("");
   let busy = $state(false);
 
-  invoke<Account | null>("account").then((a) => (account = a));
+  invoke<Account | null>("restore").then((a) => (account = a));
 
   async function signIn() {
     busy = true;

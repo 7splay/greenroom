@@ -14,6 +14,9 @@ use tokio::sync::Mutex;
 use url::Url;
 
 pub const DEVICE_FILE: &str = "device.json";
+pub const TOKENS_FILE: &str = "tokens.json";
+/// Renew tokens this long before they expire.
+const MARGIN_SECONDS: i64 = 300;
 
 /// Public account info for the UI.
 #[derive(Serialize, Clone, Debug)]
@@ -51,6 +54,18 @@ pub struct XboxService {
     http: Http,
     store: Store,
     state: Mutex<State>,
+    /// Serialises token renewal so parallel API calls share one refresh.
+    refresh: Mutex<()>,
+}
+
+/// One authorized Xbox Live API call.
+pub struct ApiCall<'a> {
+    pub step: &'a str,
+    pub method: reqwest::Method,
+    pub version: &'a str,
+    pub url: &'a (dyn Fn(&Session) -> String + Sync),
+    pub body: Option<&'a (dyn Fn(&Session) -> serde_json::Value + Sync)>,
+    pub extra_headers: &'a [(&'a str, &'a str)],
 }
 
 impl XboxService {
@@ -59,6 +74,7 @@ impl XboxService {
             http: Http::new(),
             store,
             state: Mutex::new(State::default()),
+            refresh: Mutex::new(()),
         }
     }
 
@@ -70,12 +86,41 @@ impl XboxService {
         self.state.lock().await.session.as_ref().map(Account::from)
     }
 
+    pub fn http(&self) -> &Http {
+        &self.http
+    }
+
+    /// Loads tokens.json. An unreadable file (older format, corruption) is removed: sign in again.
+    pub async fn restore(&self) -> Option<Account> {
+        let session = match self.store.load::<Session>(TOKENS_FILE) {
+            Ok(session) => session,
+            Err(error) => {
+                log::write(format!("restore: tokens.json unreadable ({error}); removed"));
+                let _ = self.store.remove(TOKENS_FILE);
+                None
+            }
+        };
+        match &session {
+            Some(s) => log::write(format!(
+                "restore: saved session found, xstsValidFor={}s",
+                (s.expires_at - Utc::now()).num_seconds()
+            )),
+            None => log::write("restore: saved session none"),
+        }
+        let account = session.as_ref().map(Account::from);
+        self.state.lock().await.session = session;
+        account
+    }
+
     pub async fn sign_out(&self) -> Result<()> {
         log::write("sign out");
-        let mut state = self.state.lock().await;
-        state.generation += 1;
-        state.session = None;
-        state.pending = None;
+        {
+            let mut state = self.state.lock().await;
+            state.generation += 1;
+            state.session = None;
+            state.pending = None;
+        }
+        self.store.remove(TOKENS_FILE)?;
         Ok(())
     }
 
@@ -218,6 +263,7 @@ impl XboxService {
         if state.generation != generation {
             return Err(Error::Canceled);
         }
+        self.store.save(TOKENS_FILE, &session)?;
         let account = Account::from(&session);
         state.session = Some(session);
         Ok(account)
@@ -369,6 +415,114 @@ impl XboxService {
     }
 }
 
+impl XboxService {
+    /// Valid session, renewing silently: XSTS only while the SISU tokens last, otherwise
+    /// refresh token → device token → SISU authorize → XSTS.
+    pub async fn authorized_session(&self) -> Result<Session> {
+        let _renewal = self.refresh.lock().await;
+        let (saved, generation) = {
+            let state = self.state.lock().await;
+            let saved = state
+                .session
+                .clone()
+                .ok_or_else(|| Error::SignInRequired("Sign in first.".into()))?;
+            (saved, state.generation)
+        };
+        let now = Utc::now();
+        let margin = Duration::seconds(MARGIN_SECONDS);
+        if !saved.xsts.is_empty() && saved.expires_at - now > margin {
+            return Ok(saved);
+        }
+        log::write(format!(
+            "refresh: xstsExpiresIn={}s sisuExpiresIn={}s deviceExpiresIn={}s",
+            (saved.expires_at - now).num_seconds(),
+            (saved.sisu_expires_at - now).num_seconds(),
+            (saved.device_expires_at - now).num_seconds()
+        ));
+        let renewed = if saved.sisu_expires_at - now > margin {
+            log::write("refresh: renewing XSTS only");
+            self.xsts(saved.clone()).await
+        } else {
+            log::write("refresh: full chain (MSA refresh → device → SISU authorize → XSTS)");
+            self.full_refresh(&saved).await
+        };
+        let next = match renewed {
+            Ok(next) => next,
+            Err(error) => {
+                log::write(format!("refresh: FAILED {error}"));
+                return Err(error);
+            }
+        };
+        let mut state = self.state.lock().await;
+        if state.generation != generation {
+            return Err(Error::Canceled);
+        }
+        self.store.save(TOKENS_FILE, &next)?;
+        log::write(format!(
+            "refresh: ok, xstsValidFor={}s",
+            (next.expires_at - Utc::now()).num_seconds()
+        ));
+        state.session = Some(next.clone());
+        Ok(next)
+    }
+
+    async fn full_refresh(&self, saved: &Session) -> Result<Session> {
+        let msa = self.msa_token(&xal::refresh_form(&saved.refresh_token)).await?;
+        let access = msa.access_token.clone().ok_or_else(|| {
+            Error::msg("MSA token refresh: response lacked access_token. Details in debug.log.")
+        })?;
+        let device = self.device_token(Some(saved)).await?;
+        let refresh = msa
+            .refresh_token
+            .clone()
+            .unwrap_or_else(|| saved.refresh_token.clone());
+        self.authorize(&access, &refresh, &device, None).await
+    }
+
+    async fn expire_xsts(&self) {
+        if let Some(session) = self.state.lock().await.session.as_mut() {
+            session.expires_at = chrono::DateTime::<Utc>::UNIX_EPOCH;
+        }
+    }
+
+    /// Authorized call with one forced-refresh retry on 401.
+    pub async fn api(&self, call: ApiCall<'_>) -> Result<Vec<u8>> {
+        for attempt in 0..2 {
+            let auth = self.authorized_session().await?;
+            let url = Url::parse(&(call.url)(&auth)).map_err(|_| Error::msg("Invalid service URL."))?;
+            let authorization = auth.authorization();
+            let mut builder = self.http.request(
+                call.method.clone(),
+                &url,
+                Some(&authorization),
+                Some(call.version),
+            );
+            if let Some(body) = call.body {
+                builder = builder
+                    .header("Content-Type", "application/json")
+                    .body(body(&auth).to_string());
+            }
+            for (name, value) in call.extra_headers {
+                builder = builder.header(*name, *value);
+            }
+            let response = self.http.send(builder, call.step).await?;
+            if response.status == 401 && attempt == 0 {
+                log::write(format!(
+                    "step={} 401, forcing token refresh and retrying once",
+                    call.step
+                ));
+                self.expire_xsts().await;
+                continue;
+            }
+            check(&response, url.host_str().unwrap_or("Xbox"))?;
+            return Ok(response.body);
+        }
+        Err(Error::SignInRequired(
+            "Xbox session expired. Sign in again.".into(),
+        ))
+    }
+}
+
 fn incomplete(step: &str, key: &str, response: &Response) -> Error {
     log::write(format!(
         "INCOMPLETE step={step} status={} missing={key} shape={}",
@@ -376,4 +530,54 @@ fn incomplete(step: &str, key: &str, response: &Response) -> Error {
         log::shape(&response.body)
     ));
     Error::Message(format!("{step}: response lacked {key}. Details in debug.log."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xbox::storage::temp_dir;
+
+    fn session(valid_for: Duration) -> Session {
+        let now = Utc::now();
+        Session {
+            refresh_token: "r".into(),
+            device_token: "d".into(),
+            device_expires_at: now + Duration::days(1),
+            title_token: "t".into(),
+            user_token: "u".into(),
+            sisu_expires_at: now + Duration::days(1),
+            xsts: "x".into(),
+            user_hash: "h".into(),
+            xuid: "2535400000000000".into(),
+            gamertag: Some("Tag".into()),
+            expires_at: now + valid_for,
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_removes_unreadable_tokens() {
+        let store = Store::new(temp_dir("restore-bad"));
+        store.ensure_dir().unwrap();
+        std::fs::write(store.path(TOKENS_FILE), b"{\"old\":true}").unwrap();
+        let service = XboxService::new(store.clone());
+        assert!(service.restore().await.is_none());
+        assert!(!store.path(TOKENS_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn restore_and_reuse_valid_session_without_network() {
+        let store = Store::new(temp_dir("restore-ok"));
+        store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
+        let service = XboxService::new(store.clone());
+        let account = service.restore().await.unwrap();
+        assert_eq!(account.gamertag.as_deref(), Some("Tag"));
+        let auth = service.authorized_session().await.unwrap();
+        assert_eq!(auth.authorization(), "XBL3.0 x=h;x");
+        service.sign_out().await.unwrap();
+        assert!(!store.path(TOKENS_FILE).exists());
+        assert_eq!(
+            service.authorized_session().await.unwrap_err(),
+            Error::SignInRequired("Sign in first.".into())
+        );
+    }
 }

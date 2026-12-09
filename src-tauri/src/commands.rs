@@ -99,6 +99,11 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
 }
 
 #[tauri::command]
+pub async fn restore(state: State<'_, AppState>) -> Result<Option<Account>> {
+    Ok(state.service.restore().await)
+}
+
+#[tauri::command]
 pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
     Ok(state.service.account().await)
 }
