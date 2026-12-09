@@ -1,4 +1,8 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { demoInvoke } from "./demo";
+
+/** `npm run dev:demo` swaps every command for sample data. */
+const invoke: typeof tauriInvoke = import.meta.env.VITE_DEMO === "1" ? demoInvoke : tauriInvoke;
 
 export type Account = { xuid: string; gamertag: string | null };
 export type Profile = { gamertag: string | null; gamerscore: number | null; gamerpic: string | null };
