@@ -21,8 +21,43 @@ export type Capture = {
   thumbnail: string | null;
   media: string | null;
   mediaExpiry: string | null;
+  /** Upload state when not the normal "Published", e.g. "PendingUpload". */
+  state: string | null;
+  restricted: boolean;
+  views: number | null;
+  likes: number | null;
+  device: string | null;
 };
-export type CaptureList = { items: Capture[]; failures: string[] };
+export type PageCursor = { continuation: string | null; skip: number };
+export type CaptureChunk = { items: Capture[]; next: PageCursor | null };
+export type DeleteOutcome = { deleted: string[]; failed: Array<{ id: string; message: string }> };
+
+export type RemoteAction =
+  | "power.wakeUp"
+  | "power.turnOff"
+  | "power.reboot"
+  | "audio.mute"
+  | "audio.unmute"
+  | "audio.volumeUp"
+  | "audio.volumeDown"
+  | "media.play"
+  | "media.pause"
+  | "media.next"
+  | "media.previous"
+  | "shell.home"
+  | "shell.back"
+  | `key.${RemoteKey}`;
+export type RemoteKey = "A" | "B" | "X" | "Y" | "Up" | "Down" | "Left" | "Right" | "View" | "Menu" | "Nexus";
+export type CommandSent = { opId: string | null };
+export type OperationStatus = { state: "pending" | "succeeded" | "failed"; message: string | null };
+export type InstalledApp = {
+  productId: string | null;
+  titleId: string | null;
+  name: string;
+  isGame: boolean;
+  sizeBytes: number | null;
+  lastActive: string | null;
+};
 
 export type Completion = "completed" | "inProgress" | "notStarted" | "none";
 export type Game = {
@@ -99,7 +134,16 @@ export const api = {
   signIn: () => invoke<Account>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
   profile: () => invoke<Profile>("profile"),
-  listCaptures: () => invoke<CaptureList>("list_captures"),
+  capturePage: (kind: CaptureKind, cursor: PageCursor | null) =>
+    invoke<CaptureChunk>("capture_page", { kind, cursor }),
+  deleteCaptures: (captures: Capture[]) => invoke<DeleteOutcome>("delete_captures", { captures }),
+  remote: (deviceId: string, action: RemoteAction) =>
+    invoke<CommandSent>("remote_command", { deviceId, action }),
+  remoteStatus: (deviceId: string, opId: string) =>
+    invoke<OperationStatus>("remote_status", { deviceId, opId }),
+  installedApps: (deviceId: string) => invoke<InstalledApp[]>("installed_apps", { deviceId }),
+  launchApp: (deviceId: string, productId: string) =>
+    invoke<CommandSent>("launch_app", { deviceId, productId }),
   freshCapture: (capture: Capture) => invoke<Capture>("fresh_capture", { capture }),
   downloadCapture: (capture: Capture) =>
     invoke<{ path: string; capture: Capture }>("download_capture", { capture }),

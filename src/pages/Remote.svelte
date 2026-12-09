@@ -1,0 +1,772 @@
+<script lang="ts">
+  import { onMount, tick } from "svelte";
+  import Cover from "../components/Cover.svelte";
+  import Icon from "../components/Icon.svelte";
+  import {
+    api,
+    errorText,
+    isCommandError,
+    type Console,
+    type InstalledApp,
+    type RemoteAction,
+  } from "../lib/api";
+  import { formatBytes, powerLabel, relativeTime } from "../lib/format";
+  import { games } from "../lib/games.svelte";
+  import { installedArt, KEY_HINTS, mapInput, POWER_ACTIONS, type PowerAction } from "../lib/remote";
+  import { app } from "../lib/state.svelte";
+
+  let { device, onclose, onpower }: { device: Console; onclose: () => void; onpower?: () => void } = $props();
+
+  type Tab = "remote" | "apps";
+  let tab = $state<Tab>("remote");
+  let passthrough = $state(false);
+  let flash = $state<RemoteAction | null>(null);
+  let busy = $state<string | null>(null);
+  let lastError = $state("");
+  let apps = $state<InstalledApp[]>([]);
+  let appsLoading = $state(false);
+  let appsLoaded = $state(false);
+  let appsError = $state("");
+  let backButton = $state<HTMLButtonElement>();
+  let closed = false;
+
+  const power = $derived(powerLabel(device.powerState));
+  const awake = $derived(power === "On");
+  const enabled = $derived(device.remoteManagementEnabled);
+  const ready = $derived(enabled && awake);
+
+  let lastSent = 0;
+  let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Sends one button or media command. Fire-and-forget: Xbox only queues it. */
+  async function send(action: RemoteAction) {
+    flash = action;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => (flash = null), 160);
+    const now = Date.now();
+    if (now - lastSent < 90) return;
+    lastSent = now;
+    try {
+      await api.remote(device.id, action);
+      lastError = "";
+    } catch (error) {
+      lastError = errorText(error);
+      if (typeof error === "object" && error && "kind" in error && error.kind !== "message") app.fail(error);
+    }
+  }
+
+  async function powerCommand(action: PowerAction) {
+    if (busy) return;
+    if (action !== "power.wakeUp") {
+      const ok = await app.confirm({
+        title: `${POWER_ACTIONS[action].label} ${device.name}?`,
+        body:
+          action === "power.turnOff"
+            ? "Any game that's running will close. Unsaved progress may be lost."
+            : "The console will restart. Any game that's running will close.",
+        action: POWER_ACTIONS[action].label,
+      });
+      if (!ok) return;
+    }
+    busy = action;
+    try {
+      const sent = await api.remote(device.id, action);
+      const result = sent.opId ? await waitFor(sent.opId) : null;
+      if (result === "failed") return;
+      app.notify(result === "succeeded" ? POWER_ACTIONS[action].done : "Command sent to your Xbox.");
+      if (!closed) onpower?.();
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      busy = null;
+    }
+  }
+
+  /**
+   * Polls the operation for up to ~15 s; Xbox reports power results asynchronously.
+   * The command is already queued, so a status lookup that fails counts as pending.
+   */
+  async function waitFor(opId: string): Promise<"succeeded" | "failed" | "pending"> {
+    for (let i = 0; i < 10 && !closed; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (closed) break;
+      let status;
+      try {
+        status = await api.remoteStatus(device.id, opId);
+      } catch (error) {
+        if (isCommandError(error) && error.kind !== "message") throw error;
+        void api.log(`remote status unavailable: ${errorText(error)}`);
+        return "pending";
+      }
+      if (status.state === "succeeded") return "succeeded";
+      if (status.state === "failed") {
+        app.fail(status.message ?? "Your Xbox couldn't complete that.");
+        return "failed";
+      }
+    }
+    return "pending";
+  }
+
+  async function loadApps() {
+    if (appsLoading) return;
+    appsLoading = true;
+    appsError = "";
+    try {
+      apps = await api.installedApps(device.id);
+      appsLoaded = true;
+    } catch (error) {
+      appsError = errorText(error);
+      app.fail(error);
+    } finally {
+      appsLoading = false;
+    }
+  }
+
+  async function launch(item: InstalledApp) {
+    if (!item.productId || busy) return;
+    busy = `launch:${item.productId}`;
+    try {
+      await api.launchApp(device.id, item.productId);
+      app.notify(`Opening ${item.name} on ${device.name}.`);
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      busy = null;
+    }
+  }
+
+  $effect(() => {
+    // One automatic try; after a failure the user retries from the tab.
+    if (tab === "apps" && !appsLoaded && !appsLoading && !appsError && enabled) {
+      games.ensure();
+      void loadApps();
+    }
+  });
+
+  $effect(() => {
+    if (!passthrough) return;
+    app.inputCapture = (input) => {
+      const mapped = mapInput(input);
+      if (!mapped) return false;
+      if ("exit" in mapped) passthrough = false;
+      else void send(mapped.action);
+      return true;
+    };
+    const unregister = app.registerBack(() => {
+      passthrough = false;
+      return true;
+    });
+    return () => {
+      app.inputCapture = null;
+      unregister();
+    };
+  });
+
+  $effect(() => {
+    if (!ready || tab !== "remote") passthrough = false;
+  });
+
+  onMount(() => {
+    void api.log("remote opened");
+    void tick().then(() => backButton?.focus({ preventScroll: true }));
+    const unregister = app.registerBack(() => {
+      onclose();
+      return true;
+    });
+    const refresh = () => {
+      if (tab === "apps" && enabled) void loadApps();
+    };
+    window.addEventListener("app:refresh", refresh);
+    return () => {
+      closed = true;
+      unregister();
+      window.removeEventListener("app:refresh", refresh);
+      clearTimeout(flashTimer);
+    };
+  });
+
+  const appMeta = (item: InstalledApp) =>
+    [formatBytes(item.sizeBytes), item.lastActive ? relativeTime(item.lastActive) : null]
+      .filter(Boolean)
+      .join(" · ");
+
+  const FACE: Array<{ key: "Y" | "X" | "B" | "A"; area: string }> = [
+    { key: "Y", area: "y" },
+    { key: "X", area: "x" },
+    { key: "B", area: "b" },
+    { key: "A", area: "a" },
+  ];
+  // The chevron icon points down; each button turns it.
+  const DPAD: Array<{ key: "Up" | "Down" | "Left" | "Right"; area: string; turn: number }> = [
+    { key: "Up", area: "up", turn: 180 },
+    { key: "Left", area: "left", turn: 90 },
+    { key: "Right", area: "right", turn: -90 },
+    { key: "Down", area: "down", turn: 0 },
+  ];
+</script>
+
+<article class="remote">
+  <header class="head">
+    <button class="btn ghost back" bind:this={backButton} onclick={onclose} title="Back (Esc)">
+      <Icon name="back" size={18} /> Consoles
+    </button>
+    <div class="title-row">
+      <div>
+        <h1>{device.name}</h1>
+        <p class="sub">
+          <span class="state" class:on={awake} class:standby={power === "Standby"}>{power}</span>
+          · {device.model}
+        </p>
+      </div>
+      <div class="power">
+        <button
+          class="btn"
+          class:primary={!awake}
+          disabled={!enabled || awake || !!busy}
+          onclick={() => powerCommand("power.wakeUp")}
+        >
+          <Icon name="power" size={17} />
+          {busy === "power.wakeUp" ? "Turning on…" : "Turn on"}
+        </button>
+        <button class="btn" disabled={!ready || !!busy} onclick={() => powerCommand("power.turnOff")}>
+          <Icon name="power" size={17} />
+          {busy === "power.turnOff" ? "Turning off…" : "Turn off"}
+        </button>
+        <button class="btn" disabled={!ready || !!busy} onclick={() => powerCommand("power.reboot")}>
+          <Icon name="restart" size={17} />
+          {busy === "power.reboot" ? "Restarting…" : "Restart"}
+        </button>
+      </div>
+    </div>
+  </header>
+
+  {#if !enabled}
+    <div class="notice error" role="alert">
+      <Icon name="alert" size={18} />
+      <div>
+        <strong>Remote features are off on this console.</strong>
+        <p>
+          On the Xbox, go to Settings › Devices &amp; connections › Remote features and turn on “Enable remote
+          features”.
+        </p>
+      </div>
+    </div>
+  {:else if !awake}
+    <div class="notice" role="status">
+      <Icon name="info" size={18} />
+      <div>
+        <strong>{device.name} is {power === "Standby" ? "in standby" : "off"}.</strong>
+        <p>
+          Turn it on to use the remote. Waking from off needs the “Sleep” power mode (Settings › General ›
+          Power options).
+        </p>
+      </div>
+    </div>
+  {/if}
+
+  <div class="tabs" role="tablist" aria-label="Remote sections">
+    <button role="tab" aria-selected={tab === "remote"} onclick={() => (tab = "remote")}>Remote</button>
+    <button role="tab" aria-selected={tab === "apps"} onclick={() => (tab = "apps")}>
+      Games{#if appsLoaded}<span class="count">{apps.length}</span>{/if}
+    </button>
+  </div>
+
+  <div class="panel" role="tabpanel">
+    {#if tab === "remote"}
+      <div class="bar">
+        <button
+          class="btn"
+          class:primary={passthrough}
+          aria-pressed={passthrough}
+          disabled={!ready}
+          onclick={() => (passthrough = !passthrough)}
+        >
+          <Icon name="gamepad" size={18} />
+          {passthrough ? "Controlling console · Esc or LB to stop" : "Use keyboard & controller"}
+        </button>
+        {#if lastError}<span class="error-text" role="alert">{lastError}</span>{/if}
+      </div>
+
+      <div class="pad" class:live={passthrough} class:disabled={!ready} aria-disabled={!ready}>
+        <div class="dpad" role="group" aria-label="D-pad">
+          {#each DPAD as { key, area, turn } (key)}
+            <button
+              class="dir {area}"
+              class:hit={flash === `key.${key}`}
+              disabled={!ready}
+              aria-label={key}
+              onclick={() => send(`key.${key}`)}
+            >
+              <span class="turn" style:transform={`rotate(${turn}deg)`}>
+                <Icon name="chevron" size={22} stroke={2.4} />
+              </span>
+            </button>
+          {/each}
+        </div>
+
+        <div class="center">
+          <button
+            class="round"
+            class:hit={flash === "key.Nexus"}
+            disabled={!ready}
+            title="Xbox button"
+            onclick={() => send("key.Nexus")}
+          >
+            <Icon name="gamepad" size={24} />
+          </button>
+          <div class="pair">
+            <button
+              class="small"
+              class:hit={flash === "key.View"}
+              disabled={!ready}
+              title="View"
+              onclick={() => send("key.View")}
+            >
+              <Icon name="view" size={18} />
+            </button>
+            <button
+              class="small"
+              class:hit={flash === "key.Menu"}
+              disabled={!ready}
+              title="Menu"
+              onclick={() => send("key.Menu")}
+            >
+              <Icon name="menu" size={18} />
+            </button>
+          </div>
+          <button class="btn ghost" disabled={!ready} onclick={() => send("shell.home")}>
+            <Icon name="home" size={16} /> Home
+          </button>
+        </div>
+
+        <div class="face" role="group" aria-label="Buttons">
+          {#each FACE as { key, area } (key)}
+            <button
+              class="face-btn {area}"
+              class:hit={flash === `key.${key}`}
+              disabled={!ready}
+              onclick={() => send(`key.${key}`)}
+            >
+              {key}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="strips">
+        <section>
+          <h2>Media</h2>
+          <div class="strip">
+            <button
+              class="btn icon-only"
+              class:hit={flash === "media.previous"}
+              disabled={!ready}
+              title="Previous"
+              onclick={() => send("media.previous")}
+            >
+              <Icon name="previous" size={18} />
+            </button>
+            <button
+              class="btn icon-only"
+              class:hit={flash === "media.play"}
+              disabled={!ready}
+              title="Play"
+              onclick={() => send("media.play")}
+            >
+              <Icon name="play" size={18} />
+            </button>
+            <button
+              class="btn icon-only"
+              class:hit={flash === "media.pause"}
+              disabled={!ready}
+              title="Pause"
+              onclick={() => send("media.pause")}
+            >
+              <Icon name="pause" size={18} />
+            </button>
+            <button
+              class="btn icon-only"
+              class:hit={flash === "media.next"}
+              disabled={!ready}
+              title="Next"
+              onclick={() => send("media.next")}
+            >
+              <Icon name="next" size={18} />
+            </button>
+          </div>
+        </section>
+        <section>
+          <h2>Volume</h2>
+          <div class="strip">
+            <button
+              class="btn icon-only"
+              class:hit={flash === "audio.volumeDown"}
+              disabled={!ready}
+              title="Volume down"
+              onclick={() => send("audio.volumeDown")}
+            >
+              <Icon name="volumeDown" size={18} />
+            </button>
+            <button
+              class="btn icon-only"
+              class:hit={flash === "audio.volumeUp"}
+              disabled={!ready}
+              title="Volume up"
+              onclick={() => send("audio.volumeUp")}
+            >
+              <Icon name="volumeUp" size={18} />
+            </button>
+            <button class="btn" disabled={!ready} onclick={() => send("audio.mute")}>
+              <Icon name="mute" size={17} /> Mute
+            </button>
+            <button class="btn" disabled={!ready} onclick={() => send("audio.unmute")}>Unmute</button>
+          </div>
+          <p class="fine">Works when the console controls TV or receiver volume.</p>
+        </section>
+      </div>
+
+      {#if passthrough}
+        <dl class="hints" aria-label="Keyboard shortcuts">
+          {#each KEY_HINTS as [key, does] (key)}
+            <div>
+              <dt><kbd>{key}</kbd></dt>
+              <dd>{does}</dd>
+            </div>
+          {/each}
+        </dl>
+      {/if}
+    {:else}
+      {#if !enabled}
+        <p class="muted">Turn on remote features on the console to see installed games.</p>
+      {:else if appsLoading && !appsLoaded}
+        <div class="bar">
+          <div class="spinner"></div>
+          <span class="muted">Loading installed games…</span>
+        </div>
+      {:else if appsError && !appsLoaded}
+        <div class="bar">
+          <span class="error-text">Couldn't load installed games.</span>
+          <button class="btn" onclick={loadApps}>Try again</button>
+        </div>
+      {:else if !apps.length}
+        <div class="bar">
+          <button class="btn icon-only" title="Refresh" disabled={appsLoading} onclick={loadApps}>
+            <Icon name="refresh" size={17} />
+          </button>
+          <span class="muted">No installed games reported.</span>
+        </div>
+      {:else}
+        <div class="bar">
+          <button class="btn icon-only" title="Refresh" disabled={appsLoading} onclick={loadApps}>
+            <Icon name="refresh" size={17} />
+          </button>
+          <span class="muted">Sorted by last used</span>
+        </div>
+        <ul class="apps">
+          {#each apps as item (item.productId ?? item.titleId ?? item.name)}
+            <li>
+              <div class="app-icon">
+                <Cover
+                  src={installedArt(item, games.items)}
+                  placeholder="games"
+                />
+              </div>
+              <div class="text">
+                <strong>{item.name}</strong>
+                <span class="sub">{appMeta(item)}</span>
+              </div>
+              <button
+                class="btn"
+                title={awake ? undefined : "Turn on the console to launch"}
+                disabled={!awake || !item.productId || !!busy}
+                onclick={() => launch(item)}
+              >
+                <Icon name="play" size={15} /> Launch
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+  </div>
+</article>
+
+<style>
+  .remote {
+    padding-bottom: 40px;
+  }
+  .head {
+    padding: 16px var(--gutter) 0;
+  }
+  .back {
+    margin-left: -12px;
+    margin-bottom: 8px;
+  }
+  .title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 28px;
+    font-weight: 600;
+  }
+  .sub {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .state {
+    font-weight: 600;
+  }
+  .state.on {
+    color: var(--green-bright);
+  }
+  .state.standby {
+    color: var(--gold);
+  }
+  .power {
+    display: flex;
+    gap: 8px;
+  }
+  .notice {
+    display: flex;
+    gap: 12px;
+    margin: 20px var(--gutter) 0;
+    padding: 12px 16px;
+    border-radius: var(--radius);
+    background: var(--raised);
+    border-left: 4px solid var(--gold);
+  }
+  .notice.error {
+    border-left-color: var(--danger);
+  }
+  .notice p {
+    margin: 2px 0 0;
+    color: var(--muted);
+  }
+  .tabs {
+    margin: 20px var(--gutter) 0;
+  }
+  .panel {
+    padding: 20px var(--gutter) 0;
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .error-text {
+    color: var(--danger);
+  }
+  .pad {
+    display: grid;
+    grid-template-columns: auto auto auto;
+    justify-content: space-between;
+    align-items: center;
+    max-width: 760px;
+    padding: 32px 40px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    outline: 3px solid transparent;
+  }
+  .pad.live {
+    outline-color: var(--green);
+  }
+  .pad.disabled {
+    opacity: 0.5;
+  }
+  .dpad,
+  .face {
+    display: grid;
+    grid-template-columns: repeat(3, 56px);
+    grid-template-rows: repeat(3, 56px);
+    gap: 6px;
+  }
+  .dpad {
+    grid-template-areas:
+      ". up ."
+      "left . right"
+      ". down .";
+  }
+  .face {
+    grid-template-areas:
+      ". y ."
+      "x . b"
+      ". a .";
+  }
+  .dir,
+  .face-btn,
+  .round,
+  .small {
+    border: 0;
+    display: grid;
+    place-items: center;
+    background: var(--raised);
+    color: var(--text);
+    transition: background 0.08s;
+  }
+  .dir {
+    border-radius: var(--radius);
+  }
+  .dir.up {
+    grid-area: up;
+  }
+  .dir.down {
+    grid-area: down;
+  }
+  .dir.left {
+    grid-area: left;
+  }
+  .dir.right {
+    grid-area: right;
+  }
+  .turn {
+    display: grid;
+  }
+  .face-btn {
+    border-radius: 50%;
+    font-size: 20px;
+    font-weight: 700;
+  }
+  .face-btn.a {
+    grid-area: a;
+    color: #5dc21e;
+  }
+  .face-btn.b {
+    grid-area: b;
+    color: #f04a4a;
+  }
+  .face-btn.x {
+    grid-area: x;
+    color: #3c8de8;
+  }
+  .face-btn.y {
+    grid-area: y;
+    color: #f5bd1e;
+  }
+  .dir:hover:not(:disabled),
+  .face-btn:hover:not(:disabled),
+  .round:hover:not(:disabled),
+  .small:hover:not(:disabled) {
+    background: var(--hover);
+  }
+  .hit,
+  .dir:active:not(:disabled),
+  .face-btn:active:not(:disabled) {
+    background: var(--green) !important;
+    color: #fff !important;
+  }
+  .center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+  .round {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+  }
+  .pair {
+    display: flex;
+    gap: 20px;
+  }
+  .small {
+    width: 44px;
+    height: 32px;
+    border-radius: 16px;
+  }
+  .strips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 40px;
+    margin-top: 24px;
+  }
+  .strips h2 {
+    margin: 0 0 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .strip {
+    display: flex;
+    gap: 6px;
+  }
+  .fine {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--faint);
+  }
+  .hints {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 20px;
+    margin: 24px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .hints div {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .hints dd {
+    margin: 0;
+  }
+  kbd {
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: var(--raised);
+    font: inherit;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .apps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-width: 900px;
+  }
+  .apps li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px 8px 8px;
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+  .app-icon {
+    position: relative;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--raised);
+    color: var(--muted);
+  }
+  .text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .text strong {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .muted {
+    color: var(--muted);
+  }
+</style>

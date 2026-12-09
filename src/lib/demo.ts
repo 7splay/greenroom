@@ -3,18 +3,16 @@
  * without signing in. Never used in release builds.
  */
 import type { InvokeArgs } from "@tauri-apps/api/core";
-import type { Achievement, Capture, Console, Game, Profile, Settings } from "./api";
+import type { Achievement, Capture, Console, Game, InstalledApp, PageCursor, Profile, Settings } from "./api";
 
 const HUES = [118, 200, 28, 280, 350, 170, 45, 220, 90, 320, 10, 250];
 
 function art(label: string, hue: number, width: number, height: number): string {
   const square = width === height;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-<stop offset="0" stop-color="hsl(${hue} 60% 38%)"/><stop offset="1" stop-color="hsl(${(hue + 40) % 360} 55% 12%)"/></linearGradient></defs>
-<rect width="100%" height="100%" fill="url(#g)"/>
-<circle cx="${width * 0.78}" cy="${height * 0.22}" r="${Math.min(width, height) * 0.32}" fill="hsl(${hue} 70% 60% / .18)"/>
-<text x="50%" y="${square ? height * 0.66 : height * 0.82}" text-anchor="middle" font-family="sans-serif" font-weight="800" font-size="${Math.round(square ? width / 2.2 : width / 9)}" fill="#fff">${label}</text>
+<rect width="100%" height="100%" fill="hsl(${hue} 30% 22%)"/>
+<rect y="${height * 0.62}" width="100%" height="${height * 0.38}" fill="hsl(${hue} 30% 16%)"/>
+<text x="50%" y="${square ? height * 0.66 : height * 0.82}" text-anchor="middle" font-family="Segoe UI, sans-serif" font-weight="600" font-size="${Math.round(square ? width / 2.2 : width / 9)}" fill="#fff">${label}</text>
 </svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
@@ -69,7 +67,7 @@ const GAMES: Game[] = NAMES.map(([name, platforms, pass], i) => {
 
 const PLAYTIME = Object.fromEntries(GAMES.map((g, i) => [g.titleId, ((i * 7919) % 9000) + 45]));
 
-const CAPTURES: Capture[] = Array.from({ length: 10 }, (_, i) => {
+let CAPTURES: Capture[] = Array.from({ length: 64 }, (_, i) => {
   const game = GAMES[i % 5]!;
   const clip = i % 3 !== 0;
   const hue = HUES[(i + 3) % HUES.length] ?? 120;
@@ -79,31 +77,60 @@ const CAPTURES: Capture[] = Array.from({ length: 10 }, (_, i) => {
     kind: clip ? "clip" : "screenshot",
     titleId: game.titleId,
     titleName: game.name,
-    date: new Date(now - i * day * 2.3).toISOString(),
+    date: new Date(now - i * day * 1.3).toISOString(),
     durationSeconds: clip ? 30 + i * 4 : null,
     width: 1920,
     height: 1080,
     thumbnail: art(game.name.split(" ")[0] ?? "", hue, 480, 270),
     media: clip ? null : art(game.name, hue, 1920, 1080),
     mediaExpiry: null,
+    state: i === 0 ? "PendingUpload" : null,
+    restricted: false,
+    views: i % 4 === 0 ? 12 + i : 0,
+    likes: i % 8 === 0 ? 2 : 0,
+    device: i % 2 ? "Xbox Series X|S" : "Xbox One",
   };
 });
+const DEMO_PAGE = 16;
 
-const ACHIEVEMENTS: Achievement[] = Array.from({ length: 12 }, (_, i) => ({
+const ROMAN = [
+  "",
+  " II",
+  " III",
+  " IV",
+  " V",
+  " VI",
+  " VII",
+  " VIII",
+  " IX",
+  " X",
+  " XI",
+  " XII",
+  " XIII",
+  " XIV",
+];
+const ACHIEVEMENTS: Achievement[] = Array.from({ length: 78 }, (_, i) => ({
   id: String(i + 1),
   name:
     ["First Steps", "Speed Demon", "Collector", "Night Owl", "Untouchable", "Completionist"][i % 6]! +
-    (i > 5 ? " II" : ""),
-  description: "Do something memorable in the game.",
+    ROMAN[Math.floor(i / 6)]!,
+  description: [
+    "Finish the prologue.",
+    "Win a race without hitting a wall.",
+    "Find every hidden collectible in a region.",
+    "Play for an hour after midnight.",
+    "Clear a boss fight without taking damage.",
+    "Complete every side quest.",
+  ][i % 6]!,
   lockedDescription: "Keep playing to find out.",
-  unlocked: i < 7,
-  isSecret: i === 10,
+  unlocked: i < 41,
+  isSecret: i === 50 || i === 61,
   gamerscore: [10, 20, 50, 15, 100, 30][i % 6]!,
-  unlockDate: i < 7 ? new Date(now - i * day * 9).toISOString() : null,
+  unlockDate: i < 41 ? new Date(now - i * day * 3).toISOString() : null,
   icon: art("★", HUES[i % HUES.length] ?? 120, 120, 120),
   rarity: { category: i % 4 === 0 ? "Rare" : "Common", percentage: [62.4, 31, 8.1, 3.6][i % 4]! },
-  progressCurrent: i === 9 ? "3" : null,
-  progressTarget: i === 9 ? "10" : null,
+  progressCurrent: i === 45 ? "3" : null,
+  progressTarget: i === 45 ? "10" : null,
 }));
 
 const CONSOLES: Console[] = [
@@ -111,12 +138,33 @@ const CONSOLES: Console[] = [
     id: "DEMO1",
     name: "Living room",
     model: "Xbox Series X",
-    powerState: "ConnectedStandby",
+    powerState: "On",
     streamingEnabled: true,
     remoteManagementEnabled: true,
-    storage: [{ name: "Internal", isDefault: true, freeBytes: 312e9, totalBytes: 802e9 }],
+    storage: [
+      { name: "Internal", isDefault: true, freeBytes: 312e9, totalBytes: 802e9 },
+      { name: "Expansion Card", isDefault: false, freeBytes: 640e9, totalBytes: 920e9 },
+    ],
+  },
+  {
+    id: "DEMO2",
+    name: "Bedroom",
+    model: "Xbox One S",
+    powerState: "Off",
+    streamingEnabled: false,
+    remoteManagementEnabled: false,
+    storage: [{ name: "Internal", isDefault: true, freeBytes: 120e9, totalBytes: 365e9 }],
   },
 ];
+
+const APPS: InstalledApp[] = GAMES.slice(0, 8).map((g, i) => ({
+  productId: `9NDEMO${i}`,
+  titleId: g.titleId,
+  name: g.name,
+  isGame: true,
+  sizeBytes: (20 + i * 11) * 1e9,
+  lastActive: g.lastPlayed,
+}));
 
 const PROFILE: Profile = { gamertag: "GreenroomDemo", gamerscore: 48210, gamerpic: art("G", 118, 128, 128) };
 
@@ -134,13 +182,33 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
   const respond = (value: unknown, ms?: number) => wait(value, ms) as Promise<T>;
   switch (command) {
     case "restore":
+      // Long enough to see the loading screen.
+      return respond({ xuid: "2533274800000000", gamertag: "GreenroomDemo" }, 1200);
     case "sign_in":
     case "account":
       return respond({ xuid: "2533274800000000", gamertag: "GreenroomDemo" });
     case "profile":
       return respond(PROFILE);
-    case "list_captures":
-      return respond({ items: CAPTURES, failures: [] });
+    case "capture_page": {
+      const kind = args.kind as Capture["kind"];
+      const skip = (args.cursor as PageCursor | null)?.skip ?? 0;
+      const all = CAPTURES.filter((c) => c.kind === kind);
+      const items = all.slice(skip, skip + DEMO_PAGE);
+      const next = skip + DEMO_PAGE < all.length ? { continuation: null, skip: skip + DEMO_PAGE } : null;
+      return respond({ items, next });
+    }
+    case "delete_captures": {
+      const ids = (args.captures as Capture[]).map((c) => c.id);
+      CAPTURES = CAPTURES.filter((c) => !ids.includes(c.id));
+      return respond({ deleted: ids, failed: [] }, 500);
+    }
+    case "remote_command":
+    case "launch_app":
+      return respond({ opId: "demo-op" }, 120);
+    case "remote_status":
+      return respond({ state: "succeeded", message: null });
+    case "installed_apps":
+      return respond(APPS);
     case "fresh_capture":
       return respond(args.capture);
     case "list_games":

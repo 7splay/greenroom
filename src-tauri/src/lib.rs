@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod config;
 pub mod downloads;
+pub mod webkit_cache;
 pub mod xbox;
 
 use commands::AppState;
@@ -28,8 +29,13 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             log::init(dir.clone());
-            log::start_run(&app.package_info().version.to_string());
-            app.manage(AppState::new(XboxService::new(Store::new(dir))));
+            let version = app.package_info().version.to_string();
+            log::start_run(&version);
+            let store = Store::new(dir);
+            let cache_dir = app.path().app_cache_dir().ok();
+            let extra: Vec<&std::path::Path> = cache_dir.iter().map(std::path::PathBuf::as_path).collect();
+            webkit_cache::clear_on_upgrade(&store, &version, &extra);
+            app.manage(AppState::new(XboxService::new(store)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -39,7 +45,8 @@ pub fn run() {
             commands::sign_out,
             commands::profile,
             commands::log_ui,
-            commands::list_captures,
+            commands::capture_page,
+            commands::delete_captures,
             commands::fresh_capture,
             commands::download_capture,
             commands::reveal_path,
@@ -48,6 +55,10 @@ pub fn run() {
             commands::title_detail,
             commands::achievements,
             commands::list_consoles,
+            commands::remote_command,
+            commands::remote_status,
+            commands::installed_apps,
+            commands::launch_app,
             commands::settings,
             commands::choose_download_directory,
             commands::reset_download_directory,

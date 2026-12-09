@@ -2,10 +2,11 @@
 
 use crate::config::{Config, CONFIG_FILE};
 use crate::downloads;
-use crate::xbox::captures::{Capture, CaptureKind};
+use crate::xbox::captures::{Capture, CaptureChunk, CaptureKind, PageCursor};
 use crate::xbox::consoles::Console;
 use crate::xbox::games::{Achievement, Game, TitleDetail};
 use crate::xbox::profile::Profile;
+use crate::xbox::remote::{CommandSent, InstalledApp, OperationStatus};
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
 use std::path::PathBuf;
@@ -138,27 +139,59 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<()> {
     state.service.sign_out().await
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureList {
-    pub items: Vec<Capture>,
-    /// Per-kind failures; the other kind may still have loaded.
-    pub failures: Vec<String>,
+/// One page of clips or screenshots; pass the returned `next` to load more.
+#[tauri::command]
+pub async fn capture_page(
+    state: State<'_, AppState>,
+    kind: CaptureKind,
+    cursor: Option<PageCursor>,
+) -> Result<CaptureChunk> {
+    state
+        .service
+        .capture_page(kind, &cursor.unwrap_or_default())
+        .await
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFailure {
+    pub id: String,
+    pub message: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteOutcome {
+    pub deleted: Vec<String>,
+    pub failed: Vec<DeleteFailure>,
+}
+
+/// Deletes captures one by one. The UI only calls this after the user confirmed.
 #[tauri::command]
-pub async fn list_captures(state: State<'_, AppState>) -> Result<CaptureList> {
-    let mut items = Vec::new();
-    let mut failures = Vec::new();
-    for kind in CaptureKind::ALL {
-        match state.service.captures(kind).await {
-            Ok(found) => items.extend(found),
+pub async fn delete_captures(state: State<'_, AppState>, captures: Vec<Capture>) -> Result<DeleteOutcome> {
+    if captures.len() > 200 {
+        return Err(Error::msg("Delete at most 200 captures at a time."));
+    }
+    let mut outcome = DeleteOutcome {
+        deleted: Vec::new(),
+        failed: Vec::new(),
+    };
+    for capture in captures {
+        match state.service.delete_capture(&capture).await {
+            Ok(()) => outcome.deleted.push(capture.id),
             Err(error @ (Error::SignInRequired(_) | Error::Canceled)) => return Err(error),
-            Err(error) => failures.push(format!("{}: {error}", kind.label())),
+            Err(error) => outcome.failed.push(DeleteFailure {
+                id: capture.id,
+                message: error.to_string(),
+            }),
         }
     }
-    items.sort_by(|a, b| b.date.cmp(&a.date));
-    Ok(CaptureList { items, failures })
+    log::write(format!(
+        "delete captures: deleted={} failed={}",
+        outcome.deleted.len(),
+        outcome.failed.len()
+    ));
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -326,4 +359,36 @@ pub fn copy_redacted_log(app: AppHandle) -> Result<usize> {
         .write_text(text.clone())
         .map_err(|_| Error::msg("Could not copy the log."))?;
     Ok(text.lines().count())
+}
+
+#[tauri::command]
+pub async fn remote_command(
+    state: State<'_, AppState>,
+    device_id: String,
+    action: String,
+) -> Result<CommandSent> {
+    state.service.remote_command(&device_id, &action).await
+}
+
+#[tauri::command]
+pub async fn remote_status(
+    state: State<'_, AppState>,
+    device_id: String,
+    op_id: String,
+) -> Result<OperationStatus> {
+    state.service.op_status(&device_id, &op_id).await
+}
+
+#[tauri::command]
+pub async fn installed_apps(state: State<'_, AppState>, device_id: String) -> Result<Vec<InstalledApp>> {
+    state.service.installed_apps(&device_id).await
+}
+
+#[tauri::command]
+pub async fn launch_app(
+    state: State<'_, AppState>,
+    device_id: String,
+    product_id: String,
+) -> Result<CommandSent> {
+    state.service.launch_app(&device_id, &product_id).await
 }

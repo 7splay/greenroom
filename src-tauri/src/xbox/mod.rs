@@ -8,6 +8,7 @@ pub mod http;
 pub mod images;
 pub mod log;
 pub mod profile;
+pub mod remote;
 pub mod service;
 pub mod signing;
 pub mod storage;

@@ -14,6 +14,11 @@ const capture = (mediaExpiry: string | null): Capture => ({
   thumbnail: null,
   media: "https://x.invalid/a.mp4",
   mediaExpiry,
+  state: null,
+  restricted: false,
+  views: null,
+  likes: null,
+  device: null,
 });
 
 describe("mediaExpired", () => {

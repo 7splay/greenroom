@@ -1,4 +1,5 @@
-//! Consoles linked to the account (xccs device list, contract 4). Read-only.
+//! Consoles linked to the account (xccs device list, contract 4, `skillplatform: RemoteManagement`;
+//! xbox-webapi-python `SmartglassProvider.get_console_list`).
 
 use super::error::Result;
 use super::http::decode;
@@ -7,7 +8,7 @@ use super::service::{ApiCall, XboxService};
 use super::xal::{int, lenient, many, text};
 use serde::{Deserialize, Serialize};
 
-const XCCS_HEADERS: [(&str, &str); 1] = [("skillplatform", "RemoteManagement")];
+pub(crate) const XCCS_HEADERS: [(&str, &str); 1] = [("skillplatform", "RemoteManagement")];
 
 #[derive(Deserialize, Default)]
 struct DeviceList {

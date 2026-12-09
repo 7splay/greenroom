@@ -151,6 +151,15 @@ pub fn check(response: &Response, service: &str) -> Result<()> {
         if let Some(code) = map.get("XErr").and_then(Value::as_i64) {
             return Err(Error::Message(xal::describe_xerr(code)));
         }
+        // xccs (consoles, remote) explains failures in status.errorCode.
+        if let Some(code) = map
+            .get("status")
+            .and_then(|s| s.get("errorCode"))
+            .and_then(Value::as_str)
+            .filter(|c| !c.eq_ignore_ascii_case("OK"))
+        {
+            return Err(Error::Message(super::remote::describe_xccs(code)));
+        }
     }
     let status = response.status;
     Err(Error::Message(match status {
@@ -195,6 +204,16 @@ mod tests {
             headers: vec![],
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn check_maps_xccs_status() {
+        let err = check(
+            &response(403, r#"{"status":{"errorCode":"RemoteManagementDisabled"}}"#),
+            "xccs",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Remote features are off"));
     }
 
     #[test]
