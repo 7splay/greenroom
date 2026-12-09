@@ -1,5 +1,6 @@
 //! Tauri commands: thin wrappers around [`XboxService`].
 
+use crate::xbox::captures::{Capture, CaptureKind};
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
 use std::sync::{Arc, Mutex};
@@ -111,4 +112,27 @@ pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
 #[tauri::command]
 pub async fn sign_out(state: State<'_, AppState>) -> Result<()> {
     state.service.sign_out().await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureList {
+    pub items: Vec<Capture>,
+    /// Per-kind failures; the other kind may still have loaded.
+    pub failures: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn list_captures(state: State<'_, AppState>) -> Result<CaptureList> {
+    let mut items = Vec::new();
+    let mut failures = Vec::new();
+    for kind in CaptureKind::ALL {
+        match state.service.captures(kind).await {
+            Ok(found) => items.extend(found),
+            Err(error @ (Error::SignInRequired(_) | Error::Canceled)) => return Err(error),
+            Err(error) => failures.push(format!("{}: {error}", kind.label())),
+        }
+    }
+    items.sort_by(|a, b| b.date.cmp(&a.date));
+    Ok(CaptureList { items, failures })
 }
