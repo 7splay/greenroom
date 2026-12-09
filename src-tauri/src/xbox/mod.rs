@@ -3,3 +3,4 @@
 pub mod log;
 pub mod signing;
 pub mod storage;
+pub mod xal;
