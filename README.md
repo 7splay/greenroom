@@ -7,20 +7,24 @@
 <p align="center">The unofficial Xbox app for Mac, Linux and Steam Deck.</p>
 
 Greenroom brings the parts of the Xbox app you use between sessions to the desktops Microsoft
-doesn't ship it for: your captures, your game history with playtime and achievements, and your
-consoles. It's a small native app built with [Tauri](https://tauri.app) (Rust) and Svelte.
+doesn't ship it for: your captures, your game history with playtime and achievements, and a remote
+for your consoles. It's a small native app built with [Tauri](https://tauri.app) (Rust) and Svelte.
 
 ## Features
 
 - **Sign in with your Xbox account** in a private login window. Greenroom stays signed in and
   renews your session silently.
-- **Captures**: browse your uploaded clips and screenshots, play them, download them, copy a
-  temporary share link or show the file in its folder.
+- **Captures**: browse your uploaded clips and screenshots page by page, play them, download
+  them, copy a temporary share link, show the file in its folder, or delete them from Xbox (one
+  or many at once, always after a confirmation).
 - **Games**: your full title history with cover art, time played, gamerscore and completion.
   Sort, filter, search, and switch between grid and list.
-- **Game pages**: achievements with rarity, unlock dates and progress (secrets stay hidden until
-  you ask), plus that game's captures.
+- **Game pages**: Overview, Achievements and Captures tabs. Achievements show rarity, unlock dates
+  and progress, with filters, sorting and search (secrets stay hidden until you ask).
 - **Consoles**: the consoles on your account with power state and storage.
+- **Remote**: turn a console on, off or restart it, press D-pad, A/B/X/Y, View, Menu and the Xbox
+  button, control media and volume, and launch installed games. Use your keyboard or controller as
+  the remote. Needs "Remote features" turned on on the console.
 - **Made for the couch and the desk**: works at 1280×800 (Steam Deck) with full controller and
   keyboard navigation.
 - **Private by default**: your sign-in lives in files only your user can read. The local debug log
@@ -63,7 +67,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and per-OS setup.
 
 ## Remote Play
 
-Greenroom doesn't stream games. If you want Remote Play or cloud gaming on your Mac or Linux
+Greenroom's remote sends button presses; it doesn't stream games. If you want Remote Play or cloud gaming on your Mac or Linux
 machine, try [Greenlight](https://github.com/unknownskl/greenlight). It's great and pairs well
 with Greenroom.
 

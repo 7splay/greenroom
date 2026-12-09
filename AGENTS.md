@@ -5,8 +5,9 @@ Guidance for anyone (human or tool) changing this repo. Read it before you start
 ## What this is
 
 Greenroom is an unofficial Xbox companion app for macOS, Linux and Steam Deck: Tauri v2 with a
-Rust core and a Svelte 5 + TypeScript UI. It signs in with Xbox SISU and reads captures, game
-history, achievements and consoles from Xbox Live.
+Rust core and a Svelte 5 + TypeScript UI. It signs in with Xbox SISU, reads captures, game
+history, achievements and consoles from Xbox Live, deletes captures, and sends remote-control
+commands to consoles (SmartGlass cloud API, xccs.xboxlive.com).
 
 ## Layout
 
@@ -24,11 +25,13 @@ src-tauri/src/
     storage.rs      0600 JSON files in the app-data dir
     log.rs          rotating, redacted debug.log
     captures.rs games.rs consoles.rs profile.rs images.rs   one module per Xbox service
+    remote.rs       xccs commands (power, buttons, media, volume, launch), opStatus, installed games
+  webkit_cache.rs   clear WebKit disk cache folders after an app version upgrade
 src/
   App.svelte        shell, routing, keyboard and gamepad handling
   lib/              api bindings, stores (*.svelte.ts), pure helpers (+ *.test.ts), demo data
   components/       reusable UI
-  pages/            one component per section (+ GameDetail)
+  pages/            one component per section (+ GameDetail, Remote)
 ```
 
 ## Commands
@@ -59,10 +62,19 @@ All of these must pass before a commit; CI runs them on every push and pull requ
   tolerant helpers in `xal.rs` (`text`, `int`, `lenient`, `many`) so one odd field never fails a
   whole page.
 - New Xbox endpoints go through `XboxService::api` with a descriptive `step` name; add a parse
-  test with a trimmed real-shaped response.
+  test with a trimmed real-shaped response. Never invent endpoints. Console install/uninstall is
+  not in xbox-webapi-python's SmartglassProvider — research a real source before adding it.
+- Lists are games-first: title history and the remote installed list hide non-game apps
+  (Spotify, YouTube, and similar).
 - Frontend: Svelte 5 runes, TypeScript strict. Keep logic in `src/lib` as pure, tested functions;
   components stay presentational. Every clickable control gets `cursor: pointer` and must work
   with keyboard, D-pad and the A/B buttons. Check layouts at 1280×800.
+- Look: flat, Xbox-like. Solid dark surfaces, Xbox green (`--green`) only for accents and focus,
+  small radii, hierarchy from weight and spacing. No gradients, glows, blur or shadows.
+- Long lists are paged or tabbed (`LoadMore`, "Show more"), never one endless scroll.
+- Anything destructive (deleting captures, turning a console off) asks first through
+  `app.confirm`, with Cancel focused. Request builders for writes get unit tests; don't test them
+  against a live account from tooling.
 - UI text is concise, plain English. Error messages say what failed and what to do.
 - Add new commands to `generate_handler!` in `lib.rs`, to `api.ts`, and to `demo.ts`.
 
