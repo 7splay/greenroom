@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest an idea for Greenroom.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: The problem or use case, in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How could Greenroom help?
+      description: What you'd like to see. Mockups welcome.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds or other apps you use today.

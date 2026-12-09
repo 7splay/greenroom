@@ -1,0 +1,55 @@
+name: Bug report
+description: Something doesn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please don't paste tokens, cookies or an unredacted log.
+        Settings › Diagnostics › **Copy Redacted Log** gives you a log that's safe to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Games
+        2. …
+  - type: input
+    id: version
+    attributes:
+      label: Greenroom version
+      description: Shown in Settings › About.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple silicon)
+        - macOS (Intel)
+        - Steam Deck
+        - Linux (AppImage)
+        - Linux (deb)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS version
+      placeholder: macOS 15.2, SteamOS 3.6, Ubuntu 24.04…
+  - type: textarea
+    id: log
+    attributes:
+      label: Redacted log
+      description: Paste the output of Copy Redacted Log, if relevant.
+      render: text

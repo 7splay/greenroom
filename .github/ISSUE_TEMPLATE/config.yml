@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/7splay/greenroom/security/advisories/new
+    about: Report security issues privately, please.
+  - name: Remote Play and cloud gaming
+    url: https://github.com/unknownskl/greenlight
+    about: Greenroom doesn't stream games. Greenlight does.
