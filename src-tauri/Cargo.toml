@@ -30,6 +30,8 @@ reqwest = { version = "0.13.5", features = ["json", "form", "gzip"] }
 serde_path_to_error = "0.1.20"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["sync", "time", "macros", "rt"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-opener = "2"
 
 [profile.release]
 codegen-units = 1

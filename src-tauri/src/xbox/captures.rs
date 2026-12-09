@@ -89,7 +89,7 @@ pub struct CapturePage {
 }
 
 /// What the UI gets for each capture.
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Capture {
     pub id: String,
@@ -237,6 +237,34 @@ impl XboxService {
         }
         all.sort_by(|a, b| b.date.cmp(&a.date));
         Ok(all)
+    }
+}
+
+impl Capture {
+    /// Signed media links expire; treat links within a minute of expiry as expired.
+    pub fn media_expired(&self) -> bool {
+        self.media_expiry
+            .as_deref()
+            .and_then(parse_date)
+            .is_some_and(|e| e <= chrono::Utc::now() + chrono::Duration::seconds(60))
+    }
+}
+
+impl XboxService {
+    /// Same capture with a fresh media link when the current one has expired.
+    pub async fn fresh_capture(&self, capture: &Capture) -> Result<Capture> {
+        if !capture.media_expired() && capture.media.is_some() {
+            return Ok(capture.clone());
+        }
+        log::write(format!(
+            "media link expired for {}; refetching list",
+            capture.kind.endpoint()
+        ));
+        self.captures(capture.kind)
+            .await?
+            .into_iter()
+            .find(|c| c.id == capture.id)
+            .ok_or_else(|| super::Error::msg("This capture is no longer in Xbox cloud storage."))
     }
 }
 

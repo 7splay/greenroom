@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import CaptureCard from "../components/CaptureCard.svelte";
+  import CaptureViewer from "../components/CaptureViewer.svelte";
   import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
   import type { Capture, CaptureKind } from "../lib/api";
@@ -19,7 +20,9 @@
     ),
   );
 
-  let { onopen = () => {} }: { onopen?: (item: Capture) => void } = $props();
+  let { ongame }: { ongame?: (item: Capture) => void } = $props();
+  let open = $state<Capture | null>(null);
+  const onopen = (item: Capture) => (open = item);
 
   onMount(() => {
     captures.ensure();
@@ -69,6 +72,19 @@
       <CaptureCard {item} {onopen} />
     {/each}
   </div>
+{/if}
+
+{#if open}
+  <CaptureViewer
+    item={open}
+    onclose={() => (open = null)}
+    ongame={ongame
+      ? (item) => {
+          open = null;
+          ongame(item);
+        }
+      : undefined}
+  />
 {/if}
 
 <style>

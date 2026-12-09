@@ -1,26 +1,44 @@
 //! Tauri commands: thin wrappers around [`XboxService`].
 
+use crate::config::{Config, CONFIG_FILE};
+use crate::downloads;
 use crate::xbox::captures::{Capture, CaptureKind};
 use crate::xbox::profile::Profile;
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 
 const LOGIN_LABEL: &str = "login";
 
 pub struct AppState {
     pub service: Arc<XboxService>,
+    pub config: Mutex<Config>,
     login: Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
 impl AppState {
     pub fn new(service: XboxService) -> Self {
+        let config = Config::load(service.store());
         Self {
             service: Arc::new(service),
+            config: Mutex::new(config),
             login: Mutex::new(None),
         }
+    }
+
+    pub fn config(&self) -> Config {
+        self.config.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    pub fn save_config(&self, config: Config) -> Result<()> {
+        self.service.store().save(CONFIG_FILE, &config)?;
+        if let Ok(mut slot) = self.config.lock() {
+            *slot = config;
+        }
+        Ok(())
     }
 }
 
@@ -147,4 +165,40 @@ pub async fn profile(state: State<'_, AppState>) -> Result<Profile> {
 #[tauri::command]
 pub fn log_ui(line: String) {
     log::write(format!("ui: {}", line.chars().take(400).collect::<String>()));
+}
+
+/// Capture with a valid media link (refetched when the old one expired).
+#[tauri::command]
+pub async fn fresh_capture(state: State<'_, AppState>, capture: Capture) -> Result<Capture> {
+    state.service.fresh_capture(&capture).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Downloaded {
+    pub path: String,
+    pub capture: Capture,
+}
+
+#[tauri::command]
+pub async fn download_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    capture: Capture,
+) -> Result<Downloaded> {
+    let fresh = state.service.fresh_capture(&capture).await?;
+    let dir = state.config().download_dir(app.path().download_dir().ok());
+    let path = downloads::download(state.service.http().client(), &fresh, &dir).await?;
+    Ok(Downloaded {
+        path: path.to_string_lossy().into_owned(),
+        capture: fresh,
+    })
+}
+
+/// Shows a downloaded file in Finder or the Linux file manager.
+#[tauri::command]
+pub fn reveal_path(app: AppHandle, path: String) -> Result<()> {
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|_| Error::msg("Could not open the folder."))
 }

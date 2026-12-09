@@ -39,5 +39,16 @@ export const api = {
   signOut: () => invoke<void>("sign_out"),
   profile: () => invoke<Profile>("profile"),
   listCaptures: () => invoke<CaptureList>("list_captures"),
+  freshCapture: (capture: Capture) => invoke<Capture>("fresh_capture", { capture }),
+  downloadCapture: (capture: Capture) =>
+    invoke<{ path: string; capture: Capture }>("download_capture", { capture }),
+  reveal: (path: string) => invoke<void>("reveal_path", { path }),
   log: (line: string) => invoke<void>("log_ui", { line }).catch(() => undefined),
 };
+
+/** Signed links are treated as expired a minute early. */
+export function mediaExpired(capture: Capture, now: Date = new Date()): boolean {
+  if (!capture.mediaExpiry) return false;
+  const expiry = new Date(capture.mediaExpiry).getTime();
+  return !Number.isNaN(expiry) && expiry <= now.getTime() + 60_000;
+}
