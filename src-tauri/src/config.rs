@@ -11,6 +11,8 @@ pub const CONFIG_FILE: &str = "config.json";
 pub struct Config {
     /// Where downloads go; the system Downloads folder when unset.
     pub download_directory: Option<String>,
+    /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
+    pub ui_version: Option<String>,
 }
 
 impl Config {
