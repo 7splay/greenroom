@@ -17,6 +17,7 @@ Include what you found, how to reproduce it and the version you tested. You'll g
 - Your Microsoft and Xbox Live tokens, a per-device signing key, settings and keyboard bindings, as JSON files readable only by your user (mode 0600) in the app-data directory:
   - macOS: `~/Library/Application Support/io.github.7splay.Greenroom/`
   - Linux: `~/.local/share/io.github.7splay.Greenroom/`
+  - Windows: `%APPDATA%\io.github.7splay.Greenroom\`
 - A rotating debug log (`debug.log`, at most two files of 256 KB) in the same directory, with tokens, codes, signatures, cookies and refresh tokens redacted.
 
 Greenroom doesn't use the system keychain, grants no Tauri IPC capabilities to the login or Remote Play windows, clears webview browsing data on sign-out, and only connects to Microsoft and Xbox Live services.

@@ -39,6 +39,7 @@ body:
         - Steam Deck
         - Linux (AppImage)
         - Linux (deb)
+        - Windows
         - Built from source
     validations:
       required: true

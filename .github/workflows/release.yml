@@ -36,6 +36,9 @@ jobs:
           - name: Linux
             platform: ubuntu-22.04
             args: --bundles appimage,deb
+          - name: Windows
+            platform: windows-latest
+            args: --bundles nsis
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7

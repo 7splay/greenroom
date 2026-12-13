@@ -50,4 +50,4 @@ cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 ## Releases
 
-[release-please](https://github.com/googleapis/release-please) opens a release PR from the commit history. Merging it tags the version, and the release workflow attaches the macOS and Linux builds to a draft release.
+[release-please](https://github.com/googleapis/release-please) opens a release PR from the commit history. Merging it tags the version, and the release workflow attaches the macOS, Linux and Windows builds to a draft release.

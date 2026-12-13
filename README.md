@@ -32,8 +32,9 @@ Download the latest build from [Releases](https://github.com/7splay/greenroom/re
 | macOS (Apple + Intel) | `Greenroom_<version>_universal.dmg`  |
 | Linux, Steam Deck     | `Greenroom_<version>_amd64.AppImage` |
 | Debian, Ubuntu        | `Greenroom_<version>_amd64.deb`      |
+| Windows               | `Greenroom_<version>_x64-setup.exe`  |
 
-Builds aren't signed yet. On macOS, right-click the app and choose **Open** the first time. On Steam Deck, switch to Desktop Mode, make the AppImage executable and add it to Steam as a non-Steam game. A Flatpak is planned.
+Builds aren't signed yet. On macOS, right-click the app and choose **Open** the first time. On Windows, SmartScreen may warn; choose **More info** then **Run anyway**. On Steam Deck, switch to Desktop Mode, make the AppImage executable and add it to Steam as a non-Steam game. A Flatpak is planned.
 
 Clip playback on Linux needs the GStreamer H.264 plugins (`gst-libav` / `gstreamer1.0-libav`, `gst-plugins-good`). Downloads work without them.
 
