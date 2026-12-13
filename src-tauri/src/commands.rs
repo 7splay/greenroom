@@ -246,6 +246,29 @@ pub async fn list_games(state: State<'_, AppState>) -> Result<Vec<Game>> {
     state.service.games().await
 }
 
+fn parse_game_pass_tier(tier: &str) -> Result<crate::xbox::gamepass::GamePassTier> {
+    crate::xbox::gamepass::GamePassTier::parse(tier)
+        .ok_or_else(|| Error::msg("Unknown Game Pass tier. Use essential, premium, or ultimate."))
+}
+
+/// Product ids for one Game Pass tier (fast SIGLS count; no product art yet).
+#[tauri::command]
+pub async fn game_pass_ids(state: State<'_, AppState>, tier: String) -> Result<Vec<String>> {
+    state.service.game_pass_ids(parse_game_pass_tier(&tier)?).await
+}
+
+/// Hydrate a page of Game Pass product ids into library rows.
+#[tauri::command]
+pub async fn game_pass_products(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<Game>> {
+    state.service.game_pass_products(&ids).await
+}
+
+/// Microsoft Store search — returns installable games (product id) for any title name.
+#[tauri::command]
+pub async fn search_store(state: State<'_, AppState>, query: String) -> Result<Vec<Game>> {
+    state.service.search_store(&query).await
+}
+
 /// Minutes played per title id; titles without stats are missing from the map.
 #[tauri::command]
 pub async fn playtime(

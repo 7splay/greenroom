@@ -52,7 +52,7 @@
   let installing = $state<string | null>(null);
   let closed = false;
 
-  const productId = $derived(detail?.productId ?? null);
+  const productId = $derived(detail?.productId ?? game.productId ?? null);
   // Consoles with remote features on; installs are queued even while they sleep.
   const targets = $derived(consoles.filter((c) => c.remoteManagementEnabled));
   const installTargets = $derived(targets.filter((c) => !installedOn.has(c.id)));

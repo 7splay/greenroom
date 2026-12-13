@@ -62,8 +62,48 @@ const GAMES: Game[] = NAMES.map(([name, platforms, pass], i) => {
     hasAchievements: true,
     progress: current / total,
     completion: current === total ? "completed" : current > 0 ? "inProgress" : "notStarted",
+    productId: `9NDEMO${i}`,
   };
 });
+
+/** Extra Game Pass-only titles that aren't in the played history. */
+const GAME_PASS: Game[] = [
+  ...GAMES.filter((g) => g.isGamePass),
+  {
+    titleId: "GP9001",
+    name: "Clockwork Guardians",
+    isGame: true,
+    cover: art("Clockwork", 160, 360, 540),
+    square: art("C", 160, 160, 160),
+    hero: art("", 160, 1600, 600),
+    logo: null,
+    platforms: ["Xbox Series", "PC"],
+    isGamePass: true,
+    lastPlayed: null,
+    achievements: { current: 0, total: 0, currentGamerscore: 0, totalGamerscore: 0 },
+    hasAchievements: false,
+    progress: 0,
+    completion: "none",
+    productId: "9NGPASS1",
+  },
+  {
+    titleId: "GP9002",
+    name: "Neon Drift Rally",
+    isGame: true,
+    cover: art("Neon Drift", 45, 360, 540),
+    square: art("N", 45, 160, 160),
+    hero: art("", 45, 1600, 600),
+    logo: null,
+    platforms: ["Xbox Series", "Xbox One"],
+    isGamePass: true,
+    lastPlayed: null,
+    achievements: { current: 0, total: 0, currentGamerscore: 0, totalGamerscore: 0 },
+    hasAchievements: false,
+    progress: 0,
+    completion: "none",
+    productId: "9NGPASS2",
+  },
+];
 
 const PLAYTIME = Object.fromEntries(GAMES.map((g, i) => [g.titleId, ((i * 7919) % 9000) + 45]));
 
@@ -229,6 +269,32 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       return respond(args.capture);
     case "list_games":
       return respond(GAMES);
+    case "game_pass_ids": {
+      const tier = String(args.tier ?? "ultimate");
+      const slice =
+        tier === "essential" ? GAME_PASS.slice(0, 4) : tier === "premium" ? GAME_PASS.slice(0, 8) : GAME_PASS;
+      return respond(
+        slice.map((g) => g.productId).filter((id): id is string => !!id),
+        120,
+      );
+    }
+    case "game_pass_products": {
+      const ids = new Set((args.ids as string[] | undefined) ?? []);
+      return respond(
+        GAME_PASS.filter((g) => g.productId && ids.has(g.productId)),
+        200,
+      );
+    }
+    case "search_store": {
+      const q = String(args.query ?? "")
+        .trim()
+        .toLowerCase();
+      const hits = [...GAMES, ...GAME_PASS]
+        .filter((g) => !q || g.name.toLowerCase().includes(q))
+        .slice(0, 12)
+        .map((g) => ({ ...g, productId: g.productId ?? `9SEARCH${g.titleId}` }));
+      return respond(hits, 200);
+    }
     case "playtime":
       return respond(PLAYTIME);
     case "title_detail":

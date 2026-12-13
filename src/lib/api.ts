@@ -77,6 +77,8 @@ export type Game = {
   hasAchievements: boolean;
   progress: number;
   completion: Completion;
+  /** Store product id when known (Game Pass catalog / installed list); used to install. */
+  productId?: string | null;
 };
 export type TitleDetail = {
   description: string | null;
@@ -157,6 +159,9 @@ export const api = {
     invoke<{ path: string; capture: Capture }>("download_capture", { capture }),
   reveal: (path: string) => invoke<void>("reveal_path", { path }),
   listGames: () => invoke<Game[]>("list_games"),
+  gamePassIds: (tier: "essential" | "premium" | "ultimate") => invoke<string[]>("game_pass_ids", { tier }),
+  gamePassProducts: (ids: string[]) => invoke<Game[]>("game_pass_products", { ids }),
+  searchStore: (query: string) => invoke<Game[]>("search_store", { query }),
   playtime: (titleIds: string[]) => invoke<Record<string, number>>("playtime", { titleIds }),
   titleDetail: (titleId: string) => invoke<TitleDetail | null>("title_detail", { titleId }),
   achievements: (titleId: string) => invoke<Achievement[]>("achievements", { titleId }),

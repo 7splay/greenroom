@@ -1,8 +1,20 @@
-import type { Game } from "./api";
+import type { Game, InstalledApp } from "./api";
 
 export type GameSort = "lastPlayed" | "timePlayed" | "name" | "completion" | "achievements";
 export type StatusFilter = "all" | "completed" | "inProgress" | "notStarted";
+/** Game Pass subscription tiers; each is its own independent filter chip. */
+export type GamePassTier = "essential" | "premium" | "ultimate";
+
 export const PLATFORMS = ["Xbox Series", "Xbox One", "Xbox 360", "PC", "Mobile"] as const;
+
+/** Independent library sources. Combinations use AND (intersection), not OR. */
+export type LibrarySources = {
+  played: boolean;
+  installed: boolean;
+  gamePassEssential: boolean;
+  gamePassPremium: boolean;
+  gamePassUltimate: boolean;
+};
 
 export type GameQuery = {
   search: string;
@@ -10,7 +22,15 @@ export type GameQuery = {
   platform: string; // "all" or one of PLATFORMS
   status: StatusFilter;
   onlyAchievements: boolean;
-  onlyGamePass: boolean;
+  sources: LibrarySources;
+};
+
+export const DEFAULT_SOURCES: LibrarySources = {
+  played: true,
+  installed: false,
+  gamePassEssential: false,
+  gamePassPremium: false,
+  gamePassUltimate: false,
 };
 
 export const DEFAULT_QUERY: GameQuery = {
@@ -19,8 +39,16 @@ export const DEFAULT_QUERY: GameQuery = {
   platform: "all",
   status: "all",
   onlyAchievements: false,
-  onlyGamePass: false,
+  sources: { ...DEFAULT_SOURCES },
 };
+
+export const SOURCE_CHIPS: Array<{ key: keyof LibrarySources; label: string }> = [
+  { key: "played", label: "Played" },
+  { key: "installed", label: "Installed" },
+  { key: "gamePassEssential", label: "Game Pass Essential" },
+  { key: "gamePassPremium", label: "Game Pass Premium" },
+  { key: "gamePassUltimate", label: "Game Pass Ultimate" },
+];
 
 const time = (iso: string | null) => (iso ? new Date(iso).getTime() || 0 : 0);
 const byName = (a: Game, b: Game) => a.name.localeCompare(b.name, "en", { sensitivity: "base" });
@@ -33,8 +61,7 @@ export function filterGames(games: Game[], query: GameQuery, playtime: Record<st
       (!needle || g.name.toLowerCase().includes(needle)) &&
       (query.platform === "all" || g.platforms.includes(query.platform)) &&
       (query.status === "all" || g.completion === query.status) &&
-      (!query.onlyAchievements || g.hasAchievements) &&
-      (!query.onlyGamePass || g.isGamePass === true),
+      (!query.onlyAchievements || g.hasAchievements),
   );
   const minutes = (g: Game) => playtime[g.titleId] ?? -1;
   const compare: Record<GameSort, (a: Game, b: Game) => number> = {
@@ -51,14 +78,63 @@ export function filterGames(games: Game[], query: GameQuery, playtime: Record<st
   return list.sort(compare[query.sort]);
 }
 
+/** True when any non-default source or secondary filter is active. */
 export function isFiltered(query: GameQuery): boolean {
+  const sources = query.sources;
+  const sourcesChanged =
+    !sources.played ||
+    sources.installed ||
+    sources.gamePassEssential ||
+    sources.gamePassPremium ||
+    sources.gamePassUltimate;
   return (
     query.search.trim() !== "" ||
     query.platform !== "all" ||
     query.status !== "all" ||
     query.onlyAchievements ||
-    query.onlyGamePass
+    sourcesChanged
   );
+}
+
+export function sourceCount(sources: LibrarySources): number {
+  return SOURCE_CHIPS.reduce((n, { key }) => n + (sources[key] ? 1 : 0), 0);
+}
+
+const GAME_PASS_KEYS: ReadonlyArray<keyof LibrarySources> = [
+  "gamePassEssential",
+  "gamePassPremium",
+  "gamePassUltimate",
+];
+
+/** Ensures at most one Game Pass tier is active (higher tiers include lower) and >= 1 source is on. */
+export function normalizeSources(sources: LibrarySources): LibrarySources {
+  const next = { ...sources };
+  if (next.gamePassUltimate) {
+    next.gamePassPremium = false;
+    next.gamePassEssential = false;
+  } else if (next.gamePassPremium) {
+    next.gamePassEssential = false;
+  }
+  return sourceCount(next) === 0 ? { ...DEFAULT_SOURCES } : next;
+}
+
+/**
+ * Toggle one library source.
+ * Game Pass tiers are mutually exclusive (switching tiers replaces the previous one).
+ * Keeps at least one source on so the page never goes blank by accident.
+ */
+export function toggleSource(sources: LibrarySources, key: keyof LibrarySources): LibrarySources {
+  const isTier = GAME_PASS_KEYS.includes(key);
+  const next = { ...sources };
+  if (isTier) {
+    const turningOn = !sources[key];
+    for (const tierKey of GAME_PASS_KEYS) next[tierKey] = false;
+    if (turningOn) next[key] = true;
+  } else {
+    next[key] = !sources[key];
+  }
+  if (sourceCount(next) === 0) return sources;
+  return next;
 }
 
 export function summarize(games: Game[], playtime: Record<string, number>) {
@@ -67,4 +143,241 @@ export function summarize(games: Game[], playtime: Record<string, number>) {
     gamerscore: games.reduce((sum, g) => sum + g.achievements.currentGamerscore, 0),
     minutes: games.reduce((sum, g) => sum + (playtime[g.titleId] ?? 0), 0),
   };
+}
+
+const EMPTY_ACHIEVEMENTS = {
+  current: 0,
+  total: 0,
+  currentGamerscore: 0,
+  totalGamerscore: 0,
+};
+
+function newerDate(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  return time(b) > time(a) ? b : a;
+}
+
+/** Prefer the candidate that already has play/achievement data when merging sources. */
+function preferGame(a: Game, b: Game): Game {
+  const score = (g: Game) =>
+    Number(g.hasAchievements) * 4 +
+    Number(!!g.lastPlayed) * 2 +
+    Number(!!(g.cover || g.square)) +
+    Number(!!g.productId);
+  const better = score(b) > score(a) ? b : a;
+  const other = better === a ? b : a;
+  return {
+    ...better,
+    productId: better.productId ?? other.productId,
+    lastPlayed: newerDate(better.lastPlayed, other.lastPlayed),
+    isGamePass:
+      better.isGamePass === true || other.isGamePass === true
+        ? true
+        : (better.isGamePass ?? other.isGamePass),
+    cover: better.cover ?? other.cover,
+    square: better.square ?? other.square,
+    hero: better.hero ?? other.hero,
+    logo: better.logo ?? other.logo,
+  };
+}
+
+type LibraryBucket = {
+  games: Game[];
+  /** Full Game Pass SIGLS product ids when known — membership uses these, not only hydrated rows. */
+  productIds?: string[];
+};
+
+function dedupeGames(games: Game[]): Game[] {
+  const byTitle = new Map<string, Game>();
+  const byProduct = new Map<string, Game>();
+  for (const game of games) {
+    if (!game.isGame) continue;
+    const titleKey = game.titleId.toLowerCase();
+    const productKey = game.productId?.trim().toLowerCase() || "";
+    const existing = (productKey ? byProduct.get(productKey) : undefined) ?? byTitle.get(titleKey);
+    const merged = existing ? preferGame(existing, game) : game;
+    if (existing && existing.titleId.toLowerCase() !== merged.titleId.toLowerCase()) {
+      byTitle.delete(existing.titleId.toLowerCase());
+    }
+    if (existing?.productId) {
+      const oldProduct = existing.productId.trim().toLowerCase();
+      if (oldProduct && oldProduct !== productKey) byProduct.delete(oldProduct);
+    }
+    byTitle.set(merged.titleId.toLowerCase(), merged);
+    const product = merged.productId?.trim().toLowerCase();
+    if (product) byProduct.set(product, merged);
+  }
+  return [...byTitle.values()];
+}
+
+function catalogKeys(games: Game[], productIds?: string[]): Set<string> {
+  const keys = new Set<string>();
+  for (const game of games) {
+    if (!game.isGame) continue;
+    keys.add(`t:${game.titleId.toLowerCase()}`);
+    const product = game.productId?.trim().toLowerCase();
+    if (product) keys.add(`p:${product}`);
+  }
+  for (const id of productIds ?? []) {
+    const product = id.trim().toLowerCase();
+    if (product) keys.add(`p:${product}`);
+  }
+  return keys;
+}
+
+function gameKeys(game: Game): string[] {
+  const keys = [`t:${game.titleId.toLowerCase()}`];
+  const product = game.productId?.trim().toLowerCase();
+  if (product) keys.push(`p:${product}`);
+  return keys;
+}
+
+function inCatalog(game: Game, keys: Set<string>): boolean {
+  return gameKeys(game).some((key) => keys.has(key));
+}
+
+function findMatch(game: Game, list: Game[]): Game | undefined {
+  const title = game.titleId.toLowerCase();
+  const product = game.productId?.trim().toLowerCase();
+  return list.find((other) => {
+    if (!other.isGame) return false;
+    if (other.titleId.toLowerCase() === title) return true;
+    const otherProduct = other.productId?.trim().toLowerCase();
+    return !!product && !!otherProduct && product === otherProduct;
+  });
+}
+
+/**
+ * Intersection (AND) of every selected library source.
+ * A game must match each selected chip. Game Pass membership uses SIGLS product ids when
+ * loaded, so Played ∩ Game Pass works before every catalog row is hydrated; title-id matches
+ * appear as product details load for history rows that lack a product id.
+ */
+export function mergeLibrary(
+  sources: LibrarySources,
+  buckets: {
+    played: Game[];
+    installed: Game[];
+    essential: Game[];
+    premium: Game[];
+    ultimate: Game[];
+  },
+  catalogIds: {
+    essential?: string[];
+    premium?: string[];
+    ultimate?: string[];
+  } = {},
+): Game[] {
+  const selected: LibraryBucket[] = [];
+  if (sources.played) selected.push({ games: buckets.played });
+  if (sources.installed) selected.push({ games: buckets.installed });
+  if (sources.gamePassEssential) {
+    selected.push({ games: buckets.essential, productIds: catalogIds.essential });
+  }
+  if (sources.gamePassPremium) {
+    selected.push({ games: buckets.premium, productIds: catalogIds.premium });
+  }
+  if (sources.gamePassUltimate) {
+    selected.push({ games: buckets.ultimate, productIds: catalogIds.ultimate });
+  }
+  if (!selected.length) return [];
+
+  let result = dedupeGames(selected[0]!.games);
+  for (let i = 1; i < selected.length; i++) {
+    const bucket = selected[i]!;
+    const keys = catalogKeys(bucket.games, bucket.productIds);
+    // Empty key set (tier still loading) → nothing can match yet.
+    if (!keys.size) return [];
+    result = result
+      .filter((game) => inCatalog(game, keys))
+      .map((game) => {
+        const match = findMatch(game, bucket.games);
+        if (match) return preferGame(game, match);
+        // Matched a Game Pass id before that product was hydrated.
+        if (bucket.productIds?.length) return { ...game, isGamePass: true };
+        return game;
+      });
+  }
+  return result;
+}
+
+/**
+ * Builds a library row for a console-installed title, preferring art and stats from title history
+ * when the same game is already known.
+ */
+export function gameFromInstalled(item: InstalledApp, library: Game[]): Game | null {
+  if (!item.isGame) return null;
+  const byId = item.titleId ? library.find((g) => g.titleId === item.titleId) : undefined;
+  const byProduct = item.productId ? library.find((g) => g.productId === item.productId) : undefined;
+  const byName = library.find((g) => g.name.localeCompare(item.name, "en", { sensitivity: "base" }) === 0);
+  const known = byId ?? byProduct ?? byName;
+  if (known) {
+    return {
+      ...known,
+      productId: known.productId ?? item.productId,
+      // Use titlehub's lastTimePlayed; xccs installedApps.lastActiveTime is often a stale sentinel (~2019).
+      lastPlayed: known.lastPlayed,
+    };
+  }
+  const titleId = item.titleId?.trim() || item.productId?.trim();
+  if (!titleId) return null;
+  return {
+    titleId,
+    name: item.name,
+    isGame: true,
+    cover: null,
+    square: null,
+    hero: null,
+    logo: null,
+    platforms: [],
+    isGamePass: null,
+    lastPlayed: null,
+    achievements: EMPTY_ACHIEVEMENTS,
+    hasAchievements: false,
+    progress: 0,
+    completion: "none",
+    productId: item.productId,
+  };
+}
+
+/** Dedupes installed rows across consoles (same title or product id). */
+export function mergeInstalledGames(apps: InstalledApp[], library: Game[]): Game[] {
+  return mergeLibrary(
+    {
+      played: false,
+      installed: true,
+      gamePassEssential: false,
+      gamePassPremium: false,
+      gamePassUltimate: false,
+    },
+    {
+      played: [],
+      installed: apps.map((item) => gameFromInstalled(item, library)).filter((g): g is Game => g != null),
+      essential: [],
+      premium: [],
+      ultimate: [],
+    },
+  );
+}
+
+/**
+ * With AND filters the visible library is the intersection; "available" is that count.
+ * Optional pending Game Pass ids are ignored here — membership already uses full SIGLS ids.
+ */
+export function availableLibraryCount(loaded: Game[], _pendingIds: string[] = []): number {
+  return loaded.length;
+}
+
+export function tierFromSource(key: keyof LibrarySources): GamePassTier | null {
+  switch (key) {
+    case "gamePassEssential":
+      return "essential";
+    case "gamePassPremium":
+      return "premium";
+    case "gamePassUltimate":
+      return "ultimate";
+    default:
+      return null;
+  }
 }

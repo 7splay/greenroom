@@ -3,6 +3,7 @@
 pub mod captures;
 pub mod consoles;
 pub mod error;
+pub mod gamepass;
 pub mod games;
 pub mod http;
 pub mod images;

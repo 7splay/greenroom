@@ -82,6 +82,8 @@ pub struct RawTitle {
     title_history: Option<History>,
     #[serde(default, deserialize_with = "lenient")]
     achievement: Option<TitleProgress>,
+    #[serde(default, deserialize_with = "text")]
+    product_id: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -117,6 +119,8 @@ pub struct Game {
     pub has_achievements: bool,
     pub progress: f64,
     pub completion: &'static str,
+    /// Store product id (bigId) when known up front; used to install without a titlehub detail round-trip.
+    pub product_id: Option<String>,
 }
 
 impl RawTitle {
@@ -213,6 +217,7 @@ impl RawTitle {
             progress: ratio,
             completion,
             title_id,
+            product_id: self.product_id.filter(|p| super::remote::valid_product_id(p)),
         })
     }
 }
@@ -483,6 +488,21 @@ fn numeric(id: &str) -> bool {
 }
 
 impl XboxService {
+    /// Product ids for one Game Pass tier (SIGLS). No Xbox Live auth required.
+    pub async fn game_pass_ids(&self, tier: super::gamepass::GamePassTier) -> Result<Vec<String>> {
+        super::gamepass::game_pass_ids(self.http(), tier).await
+    }
+
+    /// Hydrate a page of Game Pass product ids via Display Catalog.
+    pub async fn game_pass_products(&self, ids: &[String]) -> Result<Vec<Game>> {
+        super::gamepass::game_pass_products(self.http(), ids).await
+    }
+
+    /// Microsoft Store name search (any Xbox game, not just owned / Game Pass).
+    pub async fn search_store(&self, query: &str) -> Result<Vec<Game>> {
+        super::gamepass::search_store(self.http(), query).await
+    }
+
     pub async fn games(&self) -> Result<Vec<Game>> {
         let data = self
             .api(ApiCall {
@@ -491,7 +511,7 @@ impl XboxService {
                 version: "2",
                 url: &|s| {
                     format!(
-                        "https://titlehub.xboxlive.com/users/xuid({})/titles/titlehistory/decoration/achievement,image,scid,gamepass?maxItems=1000",
+                        "https://titlehub.xboxlive.com/users/xuid({})/titles/titlehistory/decoration/achievement,image,scid,gamepass,productId?maxItems=1000",
                         s.xuid
                     )
                 },
@@ -513,10 +533,11 @@ impl XboxService {
             .count();
         let games = unique_games(page.titles);
         log::write(format!(
-            "titlehub: titles={} games={} withCover={} withScid={with_scid} gamePassFlag={flags} devices={devices:?}",
+            "titlehub: titles={} games={} withCover={} withProductId={} withScid={with_scid} gamePassFlag={flags} devices={devices:?}",
             games.len(),
             games.iter().filter(|g| g.is_game).count(),
-            games.iter().filter(|g| g.cover.is_some()).count()
+            games.iter().filter(|g| g.cover.is_some()).count(),
+            games.iter().filter(|g| g.product_id.is_some()).count()
         ));
         Ok(games)
     }
@@ -675,7 +696,7 @@ mod tests {
     use super::*;
 
     const TITLES: &str = r#"{"titles":[
-      {"titleId":"1","name":"Halo","type":"Game","displayImage":"http://store-images.s-microsoft.com/image/d","serviceConfigId":"scid","devices":["PC","XboxSeries","XboxOne","Win32"],"gamePass":{"isGamePass":true},
+      {"titleId":"1","name":"Halo","type":"Game","productId":"9PP5G1F0C2B6","displayImage":"http://store-images.s-microsoft.com/image/d","serviceConfigId":"scid","devices":["PC","XboxSeries","XboxOne","Win32"],"gamePass":{"isGamePass":true},
        "images":[{"type":"BoxArt","url":"http://store-images.s-microsoft.com/image/box"},{"type":"Poster","url":"http://store-images.s-microsoft.com/image/poster"},{"type":"SuperHeroArt","url":"http://store-images.s-microsoft.com/image/hero"}],
        "titleHistory":{"lastTimePlayed":"2026-11-01T10:00:00.0000000Z"},
        "achievement":{"currentAchievements":10,"totalAchievements":10,"currentGamerscore":1000,"totalGamerscore":1000,"progressPercentage":100}},
@@ -703,6 +724,7 @@ mod tests {
         );
         assert_eq!(halo.platforms, vec!["PC", "Xbox Series", "Xbox One"]);
         assert_eq!(halo.is_game_pass, Some(true));
+        assert_eq!(halo.product_id.as_deref(), Some("9PP5G1F0C2B6"));
         assert_eq!(halo.completion, "completed");
         assert!(halo.last_played.is_some());
         assert!(!games[1].is_game);

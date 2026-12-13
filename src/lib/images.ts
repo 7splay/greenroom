@@ -16,7 +16,9 @@ export function warmImages(
   const timeoutMs = opts.timeoutMs ?? 1200;
   if (typeof Image === "undefined") return Promise.resolve();
 
-  const pending = [...new Set(urls.filter((u): u is string => !!u))].slice(0, limit).filter((u) => !warmedImages.has(u));
+  const pending = [...new Set(urls.filter((u): u is string => !!u))]
+    .slice(0, limit)
+    .filter((u) => !warmedImages.has(u));
   if (!pending.length) return Promise.resolve();
 
   const load = Promise.all(
