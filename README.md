@@ -37,17 +37,60 @@ Builds aren't signed yet. On macOS, right-click the app and choose **Open** the 
 
 Clip playback on Linux needs the GStreamer H.264 plugins (`gst-libav` / `gstreamer1.0-libav`, `gst-plugins-good`). Downloads work without them.
 
-## Build from source
+## Build and run from source
 
-You need [Rust](https://rustup.rs) 1.92 or newer, Node.js 22 or newer, and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your system.
+Install [Rust](https://rustup.rs) 1.92 or newer, [Node.js](https://nodejs.org) 22 or newer, and the OS dependencies below:
+
+### macOS
 
 ```sh
+xcode-select --install
+```
+
+### Linux
+
+**Debian, Ubuntu, SteamOS dev containers:**
+
+```sh
+sudo apt update && sudo apt install -y \
+  libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+  libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+  gstreamer1.0-plugins-good gstreamer1.0-libav
+```
+
+**Fedora:**
+
+```sh
+sudo dnf install -y \
+  webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel \
+  librsvg2-devel libxdo-devel gstreamer1-plugins-good gstreamer1-libav
+```
+
+**Arch Linux / SteamOS:**
+
+```sh
+sudo pacman -S --needed \
+  webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module \
+  libappindicator-gtk3 librsvg xdotool gst-plugins-good gst-libav
+```
+
+_(The GStreamer plugins are only needed for clip playback.)_
+
+### Windows
+
+Install [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++) and [WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (preinstalled on Windows 11 and most Windows 10 systems).
+
+### Clone, run and build
+
+```sh
+git clone https://github.com/7splay/greenroom.git
+cd greenroom
 npm ci
-npm run tauri dev      # run in development
+npm run tauri dev      # run the app in development
 npm run tauri build    # build an installer into src-tauri/target/release/bundle
 ```
 
-`npm run dev:demo` starts the UI with sample data, so you can work on it without signing in. See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and per-OS setup.
+`npm run dev:demo` starts the UI in your browser with sample data, so you can work on it without signing in. See [CONTRIBUTING.md](CONTRIBUTING.md) for lint, test and PR conventions.
 
 ## Disclaimer
 
