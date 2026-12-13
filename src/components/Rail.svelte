@@ -78,12 +78,17 @@
   }
   .label {
     opacity: 0;
-    transition: opacity 0.12s;
+    max-width: 0;
+    overflow: hidden;
+    transition:
+      opacity 0.12s,
+      max-width 0.16s ease-out;
     white-space: nowrap;
   }
   .rail:hover .label,
   .rail:has(:focus-visible) .label {
     opacity: 1;
+    max-width: 14rem;
   }
   .brand,
   .profile {
@@ -155,13 +160,20 @@
     height: 48px;
     display: flex;
     align-items: center;
-    gap: 18px;
-    padding: 0 25px;
+    justify-content: center;
+    gap: 0;
+    padding: 0;
     border: 0;
     background: transparent;
     color: var(--muted);
     font-weight: 600;
     font-size: 14px;
+  }
+  .rail:hover li button,
+  .rail:has(:focus-visible) li button {
+    justify-content: flex-start;
+    gap: 18px;
+    padding: 0 25px;
   }
   li button:hover {
     background: var(--raised);
