@@ -2,6 +2,8 @@
 
 use crate::config::{Config, CONFIG_FILE};
 use crate::downloads;
+use crate::keymap::{KeymapData, KEYMAP_FILE};
+use crate::stream;
 use crate::xbox::captures::{Capture, CaptureChunk, CaptureKind, PageCursor};
 use crate::xbox::consoles::Console;
 use crate::xbox::games::{Achievement, Game, TitleDetail};
@@ -22,15 +24,18 @@ const LOGIN_LABEL: &str = "login";
 pub struct AppState {
     pub service: Arc<XboxService>,
     pub config: Mutex<Config>,
+    pub keymap: Mutex<KeymapData>,
     login: Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
 impl AppState {
     pub fn new(service: XboxService) -> Self {
         let config = Config::load(service.store());
+        let keymap = KeymapData::load(service.store());
         Self {
             service: Arc::new(service),
             config: Mutex::new(config),
+            keymap: Mutex::new(keymap),
             login: Mutex::new(None),
         }
     }
@@ -45,6 +50,19 @@ impl AppState {
             *slot = config;
         }
         Ok(())
+    }
+
+    pub fn keymap(&self) -> KeymapData {
+        self.keymap.lock().map(|k| k.clone()).unwrap_or_default()
+    }
+
+    pub fn save_keymap(&self, keymap: KeymapData) -> Result<KeymapData> {
+        let clean = keymap.sanitize();
+        self.service.store().save(KEYMAP_FILE, &clean)?;
+        if let Ok(mut slot) = self.keymap.lock() {
+            *slot = clean.clone();
+        }
+        Ok(clean)
     }
 }
 
@@ -65,8 +83,10 @@ fn is_redirect(url: &url::Url) -> bool {
     url.scheme().eq_ignore_ascii_case(xal::REDIRECT_SCHEME)
 }
 
-/// Opens the Microsoft login page in its own window with a non-persistent data store and waits for
+/// Opens the Microsoft login page in its own window (with no Tauri capabilities) and waits for
 /// the `ms-xal-…://auth` redirect, which is intercepted before the webview tries to load it.
+/// Shares the app's persistent webview store so Remote Play reuses the Microsoft session; signing
+/// out clears webview browsing data.
 #[tauri::command]
 pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Account> {
     log::write("sign-in started");
@@ -85,7 +105,6 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
     let window = WebviewWindowBuilder::new(&app, LOGIN_LABEL, WebviewUrl::External(url.clone()))
         .title("Sign in with Microsoft")
         .inner_size(480.0, 720.0)
-        .incognito(true)
         .on_navigation(move |target| {
             if is_redirect(target) {
                 deliver_login(&handle, Ok(target.to_string()));
@@ -135,7 +154,15 @@ pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
 }
 
 #[tauri::command]
-pub async fn sign_out(state: State<'_, AppState>) -> Result<()> {
+pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("stream-") {
+            let _ = window.close();
+        }
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.clear_all_browsing_data();
+    }
     state.service.sign_out().await
 }
 
@@ -432,4 +459,26 @@ pub async fn install_app(
     product_id: String,
 ) -> Result<CommandSent> {
     state.service.install_app(&device_id, &product_id).await
+}
+
+#[tauri::command]
+pub fn get_keymap(state: State<'_, AppState>) -> KeymapData {
+    state.keymap()
+}
+
+#[tauri::command]
+pub fn save_keymap(app: AppHandle, state: State<'_, AppState>, keymap: KeymapData) -> Result<KeymapData> {
+    let saved = state.save_keymap(keymap)?;
+    stream::update_open_windows_keymap(&app, &saved.bindings);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn open_stream_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    console_id: String,
+    name: String,
+) -> Result<()> {
+    stream::open_or_focus(&app, &state, &console_id, &name)
 }

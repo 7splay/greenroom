@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
+  import ControlsEditor from "../components/ControlsEditor.svelte";
   import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
   import { api, type Settings } from "../lib/api";
@@ -48,6 +49,10 @@
       .settings()
       .then((s) => (settings = s))
       .catch((error) => app.fail(error));
+    if (app.focusSection === "controls") {
+      app.focusSection = null;
+      void tick().then(() => document.getElementById("controls")?.scrollIntoView({ behavior: "smooth" }));
+    }
   });
 </script>
 
@@ -97,6 +102,11 @@
         </button>
       {/if}
     </div>
+  </section>
+
+  <section id="controls">
+    <h2>Controls</h2>
+    <ControlsEditor />
   </section>
 
   <section>

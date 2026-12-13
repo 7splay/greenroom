@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod config;
 pub mod downloads;
+pub mod keymap;
+pub mod stream;
 pub mod webkit_cache;
 pub mod xbox;
 
@@ -58,6 +60,9 @@ pub fn run() {
             commands::title_detail,
             commands::achievements,
             commands::list_consoles,
+            commands::open_stream_window,
+            commands::get_keymap,
+            commands::save_keymap,
             commands::remote_command,
             commands::remote_status,
             commands::installed_apps,

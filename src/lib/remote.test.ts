@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { Game, InstalledApp } from "./api";
+import { defaultBindings } from "./keymap";
 import {
   installedArt,
+  installedLastPlayed,
   installPrompt,
   manageBlocked,
   mapInput,
   pollOperation,
+  remoteHints,
+  streamBlocked,
   uninstallPrompt,
 } from "./remote";
 
@@ -71,19 +75,57 @@ describe("installedArt", () => {
     };
     expect(installedArt(unknown, library)).toBeNull();
   });
+
+  it("uses titlehub lastPlayed and ignores stale xccs lastActive", () => {
+    const withDates = [
+      game({ titleId: "10", name: "Halo", lastPlayed: "2026-12-10T00:00:00Z" }),
+      game({ titleId: "20", name: "Forza", lastPlayed: null }),
+    ];
+    const halo: InstalledApp = {
+      productId: "9A",
+      titleId: "10",
+      name: "Halo",
+      isGame: true,
+      sizeBytes: null,
+      lastActive: "2019-01-01T00:00:00Z",
+      instanceId: null,
+    };
+    const forza: InstalledApp = {
+      productId: "9B",
+      titleId: "20",
+      name: "Forza",
+      isGame: true,
+      sizeBytes: null,
+      lastActive: "2019-01-01T00:00:00Z",
+      instanceId: null,
+    };
+    expect(installedLastPlayed(halo, withDates)).toBe("2026-12-10T00:00:00Z");
+    expect(installedLastPlayed(forza, withDates)).toBeNull();
+  });
 });
 
 describe("mapInput", () => {
-  it("maps keys to console buttons", () => {
-    expect(mapInput({ source: "key", key: "ArrowLeft" })).toEqual({ action: "key.Left" });
-    expect(mapInput({ source: "key", key: "Enter" })).toEqual({ action: "key.A" });
-    expect(mapInput({ source: "key", key: "Backspace" })).toEqual({ action: "key.B" });
-    expect(mapInput({ source: "key", key: "X" })).toEqual({ action: "key.X" });
-    expect(mapInput({ source: "key", key: "=" })).toEqual({ action: "audio.volumeUp" });
+  it("maps physical key codes to console buttons and ignores key repeat", () => {
+    expect(mapInput({ source: "key", code: "ArrowLeft", key: "ArrowLeft" })).toEqual({
+      action: "key.Left",
+    });
+    expect(mapInput({ source: "key", code: "KeyW", key: "w" })).toEqual({ action: "key.Up" });
+    expect(mapInput({ source: "key", code: "Space", key: " " })).toEqual({ action: "key.A" });
+    expect(mapInput({ source: "key", code: "KeyB", key: "b" })).toEqual({ action: "key.B" });
+    expect(mapInput({ source: "key", code: "KeyX", key: "x" })).toEqual({ action: "key.X" });
+    expect(mapInput({ source: "key", code: "KeyN", key: "n" })).toEqual({ action: "key.Nexus" });
+    expect(mapInput({ source: "key", code: "Space", key: " ", repeat: true })).toEqual({ ignore: true });
+    // Streaming-only bindings do not send remote InjectKey commands.
+    expect(mapInput({ source: "key", code: "ShiftLeft", key: "Shift" })).toBeNull();
+    expect(mapInput({ source: "key", code: "BracketLeft", key: "[" })).toBeNull();
+    // Respects custom bindings.
+    const custom = { ...defaultBindings(), a: "KeyQ" };
+    expect(mapInput({ source: "key", code: "KeyQ", key: "q" }, custom)).toEqual({ action: "key.A" });
+    expect(mapInput({ source: "key", code: "Space", key: " " }, custom)).toBeNull();
   });
 
   it("always lets Escape and LB stop passthrough", () => {
-    expect(mapInput({ source: "key", key: "Escape" })).toEqual({ exit: true });
+    expect(mapInput({ source: "key", code: "Escape", key: "Escape" })).toEqual({ exit: true });
     expect(mapInput({ source: "pad", action: { press: "lb" } })).toEqual({ exit: true });
   });
 
@@ -91,16 +133,32 @@ describe("mapInput", () => {
     expect(mapInput({ source: "pad", action: { move: "up" } })).toEqual({ action: "key.Up" });
     expect(mapInput({ source: "pad", action: { press: "guide" } })).toEqual({ action: "key.Nexus" });
     expect(mapInput({ source: "pad", action: { press: "start" } })).toEqual({ action: "key.Menu" });
-    expect(mapInput({ source: "key", key: "F5" })).toBeNull();
+    expect(mapInput({ source: "key", code: "F5", key: "F5" })).toBeNull();
   });
 });
 
-describe("manageBlocked", () => {
+describe("remoteHints", () => {
+  it("builds hints from live bindings", () => {
+    const custom = { ...defaultBindings(), a: "KeyE", nexus: null };
+    const hints = remoteHints(custom);
+    expect(hints).toContainEqual(["E", "A"]);
+    expect(hints.some(([, label]) => label === "Xbox button")).toBe(false);
+    expect(hints[hints.length - 1]).toEqual(["Esc / LB", "Stop"]);
+  });
+});
+
+describe("manageBlocked and streamBlocked", () => {
   it("allows on and standby, blocks off and disabled remote features", () => {
     expect(manageBlocked({ powerState: "On", remoteManagementEnabled: true })).toBeNull();
     expect(manageBlocked({ powerState: "ConnectedStandby", remoteManagementEnabled: true })).toBeNull();
     expect(manageBlocked({ powerState: "Off", remoteManagementEnabled: true })).toMatch(/Sleep/);
     expect(manageBlocked({ powerState: "On", remoteManagementEnabled: false })).toMatch(/remote features/);
+
+    expect(streamBlocked({ powerState: "On", remoteManagementEnabled: true })).toBeNull();
+    expect(streamBlocked({ powerState: "ConnectedStandby", remoteManagementEnabled: true })).toBeNull();
+    expect(streamBlocked({ powerState: "Off", remoteManagementEnabled: true })).toMatch(/Sleep/);
+    expect(streamBlocked({ powerState: null, remoteManagementEnabled: true })).toMatch(/standby/);
+    expect(streamBlocked({ powerState: "On", remoteManagementEnabled: false })).toMatch(/remote features/);
   });
 });
 

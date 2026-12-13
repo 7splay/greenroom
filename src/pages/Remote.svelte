@@ -13,13 +13,17 @@
   } from "../lib/api";
   import { formatBytes, powerLabel, relativeTime } from "../lib/format";
   import { games } from "../lib/games.svelte";
+  import { formatKeyCode, formatShortKeyCode, type ControlAction } from "../lib/keymap";
+  import { keymap } from "../lib/keymap.svelte";
   import {
     installedArt,
-    KEY_HINTS,
+    installedLastPlayed,
     manageBlocked,
     mapInput,
     pollOperation,
     POWER_ACTIONS,
+    remoteHints,
+    streamBlocked,
     uninstallPrompt,
     type PowerAction,
   } from "../lib/remote";
@@ -54,6 +58,11 @@
   const enabled = $derived(device.remoteManagementEnabled);
   const ready = $derived(enabled && awake);
   const blocked = $derived(manageBlocked(device));
+  const streamBlock = $derived(streamBlocked(device));
+  const hints = $derived(remoteHints(keymap.bindings));
+  const key = (action: ControlAction) => formatShortKeyCode(keymap.bindings[action]);
+  const toggleKey = $derived(formatKeyCode(keymap.bindings.toggle));
+  const badgeKey = $derived(keymap.bindings.badge ? formatKeyCode(keymap.bindings.badge) : null);
 
   let lastSent = 0;
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
@@ -121,6 +130,8 @@
 
   async function loadApps() {
     if (appsLoading) return;
+    // Load title history so installed rows get cover art and real lastPlayed timestamps.
+    games.ensurePlayed();
     appsLoading = true;
     appsError = "";
     try {
@@ -194,8 +205,9 @@
   $effect(() => {
     if (!passthrough) return;
     app.inputCapture = (input) => {
-      const mapped = mapInput(input);
+      const mapped = mapInput(input, keymap.bindings);
       if (!mapped) return false;
+      if ("ignore" in mapped) return true;
       if ("exit" in mapped) passthrough = false;
       else void send(mapped.action);
       return true;
@@ -234,23 +246,28 @@
     };
   });
 
-  const appMeta = (item: InstalledApp) =>
-    [formatBytes(item.sizeBytes), item.lastActive ? relativeTime(item.lastActive) : null]
-      .filter(Boolean)
-      .join(" · ");
+  const appMeta = (item: InstalledApp) => {
+    const played = installedLastPlayed(item, games.items);
+    return [formatBytes(item.sizeBytes), played ? relativeTime(played) : null].filter(Boolean).join(" · ");
+  };
 
-  const FACE: Array<{ key: "Y" | "X" | "B" | "A"; area: string }> = [
-    { key: "Y", area: "y" },
-    { key: "X", area: "x" },
-    { key: "B", area: "b" },
-    { key: "A", area: "a" },
+  const FACE: Array<{ key: "Y" | "X" | "B" | "A"; action: ControlAction; area: string }> = [
+    { key: "Y", action: "y", area: "y" },
+    { key: "X", action: "x", area: "x" },
+    { key: "B", action: "b", area: "b" },
+    { key: "A", action: "a", area: "a" },
   ];
   // The chevron icon points down; each button turns it.
-  const DPAD: Array<{ key: "Up" | "Down" | "Left" | "Right"; area: string; turn: number }> = [
-    { key: "Up", area: "up", turn: 180 },
-    { key: "Left", area: "left", turn: 90 },
-    { key: "Right", area: "right", turn: -90 },
-    { key: "Down", area: "down", turn: 0 },
+  const DPAD: Array<{
+    key: "Up" | "Down" | "Left" | "Right";
+    action: ControlAction;
+    area: string;
+    turn: number;
+  }> = [
+    { key: "Up", action: "dpadUp", area: "up", turn: 180 },
+    { key: "Left", action: "dpadLeft", area: "left", turn: 90 },
+    { key: "Right", action: "dpadRight", area: "right", turn: -90 },
+    { key: "Down", action: "dpadDown", area: "down", turn: 0 },
   ];
 </script>
 
@@ -324,6 +341,14 @@
     {#if tab === "remote"}
       <div class="bar">
         <button
+          class="btn primary"
+          title={streamBlock ?? "Open Remote Play in a new window"}
+          disabled={!!streamBlock}
+          onclick={() => api.openStreamWindow(device.id, device.name).catch((e) => app.fail(e))}
+        >
+          <Icon name="play" size={16} /> Start Remote Play
+        </button>
+        <button
           class="btn"
           class:primary={passthrough}
           aria-pressed={passthrough}
@@ -333,72 +358,154 @@
           <Icon name="gamepad" size={18} />
           {passthrough ? "Controlling console · Esc or LB to stop" : "Use keyboard & controller"}
         </button>
+        <button
+          class="btn"
+          onclick={() => {
+            passthrough = false;
+            app.openControls();
+          }}
+        >
+          <Icon name="settings" size={16} /> Controls
+        </button>
         {#if lastError}<span class="error-text" role="alert">{lastError}</span>{/if}
       </div>
+      <p class="stream-hint">
+        In Remote Play, press <kbd>{toggleKey}</kbd> to toggle the keyboard controller{#if badgeKey}
+          and <kbd>{badgeKey}</kbd> to hide its badge{/if}. Every button below shows its current key.
+      </p>
 
       <div class="pad" class:live={passthrough} class:disabled={!ready} aria-disabled={!ready}>
-        <div class="dpad" role="group" aria-label="D-pad">
-          {#each DPAD as { key, area, turn } (key)}
-            <button
-              class="dir {area}"
-              class:hit={flash === `key.${key}`}
-              disabled={!ready}
-              aria-label={key}
-              onclick={() => send(`key.${key}`)}
-            >
-              <span class="turn" style:transform={`rotate(${turn}deg)`}>
-                <Icon name="chevron" size={22} stroke={2.4} />
-              </span>
-            </button>
-          {/each}
+        <div class="shoulders" aria-disabled="true" title="Bumpers and triggers are streaming only">
+          <div class="shoulder-pair">
+            <div class="shoulder-cap trigger">
+              <span class="btn-id">LT</span>
+              <kbd class="key-badge">{key("lt") || "—"}</kbd>
+            </div>
+            <div class="shoulder-cap bumper">
+              <span class="btn-id">LB</span>
+              <kbd class="key-badge">{key("lb") || "—"}</kbd>
+            </div>
+          </div>
+          <span class="stream-only-label">Bumpers &amp; triggers · Streaming only</span>
+          <div class="shoulder-pair">
+            <div class="shoulder-cap bumper">
+              <span class="btn-id">RB</span>
+              <kbd class="key-badge">{key("rb") || "—"}</kbd>
+            </div>
+            <div class="shoulder-cap trigger">
+              <span class="btn-id">RT</span>
+              <kbd class="key-badge">{key("rt") || "—"}</kbd>
+            </div>
+          </div>
         </div>
 
-        <div class="center">
-          <button
-            class="round"
-            class:hit={flash === "key.Nexus"}
-            disabled={!ready}
-            title="Xbox button"
-            onclick={() => send("key.Nexus")}
-          >
-            <Icon name="gamepad" size={24} />
-          </button>
-          <div class="pair">
-            <button
-              class="small"
-              class:hit={flash === "key.View"}
-              disabled={!ready}
-              title="View"
-              onclick={() => send("key.View")}
+        <div class="pad-main">
+          <div class="left-col">
+            <div
+              class="stick-block"
+              aria-disabled="true"
+              title="Left stick (streaming only; its keys drive D-pad here)"
             >
-              <Icon name="view" size={18} />
+              <div class="stick-well">
+                <span class="stick-dir up">{key("lsUp") || "—"}</span>
+                <span class="stick-dir left">{key("lsLeft") || "—"}</span>
+                <div class="stick-cap">
+                  <span>LS</span>
+                  {#if key("lsClick")}<span class="stick-click">{key("lsClick")}</span>{/if}
+                </div>
+                <span class="stick-dir right">{key("lsRight") || "—"}</span>
+                <span class="stick-dir down">{key("lsDown") || "—"}</span>
+              </div>
+              <span class="stream-only-label">Streaming · drives D-pad here</span>
+            </div>
+
+            <div class="dpad" role="group" aria-label="D-pad">
+              {#each DPAD as { key: dirKey, action, area, turn } (dirKey)}
+                <button
+                  class="dir {area}"
+                  class:hit={flash === `key.${dirKey}`}
+                  disabled={!ready}
+                  aria-label={dirKey}
+                  title={`${dirKey}${key(action) ? ` (${key(action)})` : ""}`}
+                  onclick={() => send(`key.${dirKey}`)}
+                >
+                  <span class="turn" style:transform={`rotate(${turn}deg)`}>
+                    <Icon name="chevron" size={18} stroke={2.4} />
+                  </span>
+                  {#if key(action)}<span class="cap-key">{key(action)}</span>{/if}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="center">
+            <button
+              class="round"
+              class:hit={flash === "key.Nexus"}
+              disabled={!ready}
+              title={`Xbox button${key("nexus") ? ` (${key("nexus")})` : ""}`}
+              onclick={() => send("key.Nexus")}
+            >
+              <Icon name="gamepad" size={24} />
+              {#if key("nexus")}<span class="cap-key">{key("nexus")}</span>{/if}
             </button>
-            <button
-              class="small"
-              class:hit={flash === "key.Menu"}
-              disabled={!ready}
-              title="Menu"
-              onclick={() => send("key.Menu")}
-            >
-              <Icon name="menu" size={18} />
+            <div class="pair">
+              <button
+                class="small"
+                class:hit={flash === "key.View"}
+                disabled={!ready}
+                title={`View${key("view") ? ` (${key("view")})` : ""}`}
+                onclick={() => send("key.View")}
+              >
+                <Icon name="view" size={15} />
+                {#if key("view")}<span class="cap-key">{key("view")}</span>{/if}
+              </button>
+              <button
+                class="small"
+                class:hit={flash === "key.Menu"}
+                disabled={!ready}
+                title={`Menu${key("menu") ? ` (${key("menu")})` : ""}`}
+                onclick={() => send("key.Menu")}
+              >
+                <Icon name="menu" size={15} />
+                {#if key("menu")}<span class="cap-key">{key("menu")}</span>{/if}
+              </button>
+            </div>
+            <button class="btn ghost" disabled={!ready} onclick={() => send("shell.home")}>
+              <Icon name="home" size={16} /> Home
             </button>
           </div>
-          <button class="btn ghost" disabled={!ready} onclick={() => send("shell.home")}>
-            <Icon name="home" size={16} /> Home
-          </button>
-        </div>
 
-        <div class="face" role="group" aria-label="Buttons">
-          {#each FACE as { key, area } (key)}
-            <button
-              class="face-btn {area}"
-              class:hit={flash === `key.${key}`}
-              disabled={!ready}
-              onclick={() => send(`key.${key}`)}
-            >
-              {key}
-            </button>
-          {/each}
+          <div class="right-col">
+            <div class="face" role="group" aria-label="Buttons">
+              {#each FACE as { key: faceKey, action, area } (faceKey)}
+                <button
+                  class="face-btn {area}"
+                  class:hit={flash === `key.${faceKey}`}
+                  disabled={!ready}
+                  title={`${faceKey}${key(action) ? ` (${key(action)})` : ""}`}
+                  onclick={() => send(`key.${faceKey}`)}
+                >
+                  <span class="face-letter">{faceKey}</span>
+                  {#if key(action)}<span class="cap-key">{key(action)}</span>{/if}
+                </button>
+              {/each}
+            </div>
+
+            <div class="stick-block" aria-disabled="true" title="Right stick is streaming only">
+              <div class="stick-well">
+                <span class="stick-dir up">{key("rsUp") || "—"}</span>
+                <span class="stick-dir left">{key("rsLeft") || "—"}</span>
+                <div class="stick-cap">
+                  <span>RS</span>
+                  {#if key("rsClick")}<span class="stick-click">{key("rsClick")}</span>{/if}
+                </div>
+                <span class="stick-dir right">{key("rsRight") || "—"}</span>
+                <span class="stick-dir down">{key("rsDown") || "—"}</span>
+              </div>
+              <span class="stream-only-label">Streaming only</span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -476,7 +583,7 @@
 
       {#if passthrough}
         <dl class="hints" aria-label="Keyboard shortcuts">
-          {#each KEY_HINTS as [key, does] (key)}
+          {#each hints as [key, does] (`${key}:${does}`)}
             <div>
               <dt><kbd>{key}</kbd></dt>
               <dd>{does}</dd>
@@ -629,35 +736,158 @@
   }
   .bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
-    margin-bottom: 16px;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .stream-hint {
+    margin: 0 0 16px;
+    font-size: 13px;
+    color: var(--muted);
   }
   .error-text {
     color: var(--danger);
   }
   .pad {
-    display: grid;
-    grid-template-columns: auto auto auto;
-    justify-content: space-between;
-    align-items: center;
-    max-width: 760px;
-    padding: 32px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    max-width: 820px;
+    padding: 20px 28px 28px;
     border-radius: var(--radius);
     background: var(--surface);
+    border: 1px solid var(--line);
     outline: 3px solid transparent;
+  }
+  .shoulders {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .shoulder-pair {
+    display: flex;
+    gap: 8px;
+  }
+  .shoulder-cap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: var(--radius);
+    background: var(--raised);
+    border: 1px solid var(--line-strong);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .shoulder-cap.trigger {
+    border-top-width: 2px;
+  }
+  .btn-id {
+    color: var(--muted);
+  }
+  .key-badge {
+    padding: 1px 5px;
+    font-size: 11px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  .stream-only-label {
+    font-size: 11px;
+    color: var(--faint);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    text-align: center;
+  }
+  .pad-main {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 20px;
+  }
+  .left-col,
+  .right-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+  }
+  .stick-block {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .stick-well {
+    position: relative;
+    width: 124px;
+    height: 124px;
+    border-radius: 50%;
+    background: var(--raised);
+    border: 2px solid var(--line-strong);
+    display: grid;
+    place-items: center;
+  }
+  .stick-dir {
+    position: absolute;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+    line-height: 1;
+  }
+  .stick-dir.up {
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+  .stick-dir.down {
+    bottom: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+  .stick-dir.left {
+    left: 9px;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+  .stick-dir.right {
+    right: 9px;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+  .stick-cap {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    background: var(--surface);
+    border: 2px solid var(--line-strong);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .stick-click {
+    font-size: 10px;
+    color: var(--text);
   }
   .pad.live {
     outline-color: var(--green);
   }
   .pad.disabled {
-    opacity: 0.5;
+    opacity: 0.6;
   }
   .dpad,
   .face {
     display: grid;
-    grid-template-columns: repeat(3, 56px);
-    grid-template-rows: repeat(3, 56px);
+    grid-template-columns: repeat(3, 58px);
+    grid-template-rows: repeat(3, 58px);
     gap: 6px;
   }
   .dpad {
@@ -677,11 +907,25 @@
   .round,
   .small {
     border: 0;
-    display: grid;
-    place-items: center;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
     background: var(--raised);
     color: var(--text);
     transition: background 0.08s;
+  }
+  .cap-key {
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+    color: var(--muted);
+    max-width: 50px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .dir {
     border-radius: var(--radius);
@@ -703,8 +947,12 @@
   }
   .face-btn {
     border-radius: 50%;
-    font-size: 20px;
+    gap: 1px;
+  }
+  .face-letter {
+    font-size: 18px;
     font-weight: 700;
+    line-height: 1;
   }
   .face-btn.a {
     grid-area: a;
@@ -734,6 +982,9 @@
     background: var(--green) !important;
     color: #fff !important;
   }
+  .hit .cap-key {
+    color: #fff;
+  }
   .center {
     display: flex;
     flex-direction: column;
@@ -741,17 +992,17 @@
     gap: 14px;
   }
   .round {
-    width: 64px;
-    height: 64px;
+    width: 68px;
+    height: 68px;
     border-radius: 50%;
   }
   .pair {
     display: flex;
-    gap: 20px;
+    gap: 16px;
   }
   .small {
-    width: 44px;
-    height: 32px;
+    width: 52px;
+    height: 40px;
     border-radius: 16px;
   }
   .strips {

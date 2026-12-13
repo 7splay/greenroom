@@ -2,9 +2,30 @@
 
 use crate::xbox::storage::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const CONFIG_FILE: &str = "config.json";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub width: f64,
+    pub height: f64,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+impl Default for WindowBounds {
+    fn default() -> Self {
+        Self {
+            width: 1280.0,
+            height: 800.0,
+            x: None,
+            y: None,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -13,6 +34,10 @@ pub struct Config {
     pub download_directory: Option<String>,
     /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
     pub ui_version: Option<String>,
+    /// Default size/position remembered for Remote Play windows.
+    pub stream_window: Option<WindowBounds>,
+    /// Per-console size/position remembered for Remote Play windows.
+    pub stream_windows: BTreeMap<String, WindowBounds>,
 }
 
 impl Config {
@@ -32,5 +57,25 @@ impl Config {
             .map(PathBuf::from)
             .or(fallback)
             .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn stream_bounds(&self, console_id: &str) -> WindowBounds {
+        self.stream_windows
+            .get(console_id)
+            .copied()
+            .or(self.stream_window)
+            .filter(|b| b.width.is_finite() && b.height.is_finite() && b.width >= 480.0 && b.height >= 360.0)
+            .map(|b| WindowBounds {
+                width: b.width,
+                height: b.height,
+                x: b.x.filter(|v| v.is_finite()),
+                y: b.y.filter(|v| v.is_finite()),
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_stream_bounds(&mut self, console_id: &str, bounds: WindowBounds) {
+        self.stream_window = Some(bounds);
+        self.stream_windows.insert(console_id.to_string(), bounds);
     }
 }

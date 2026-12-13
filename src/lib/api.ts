@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { demoInvoke } from "./demo";
+import type { KeymapData } from "./keymap";
 
 /** `npm run dev:demo` swaps every command for sample data. */
 const invoke: typeof tauriInvoke = import.meta.env.VITE_DEMO === "1" ? demoInvoke : tauriInvoke;
@@ -166,6 +167,10 @@ export const api = {
   titleDetail: (titleId: string) => invoke<TitleDetail | null>("title_detail", { titleId }),
   achievements: (titleId: string) => invoke<Achievement[]>("achievements", { titleId }),
   listConsoles: () => invoke<Console[]>("list_consoles"),
+  openStreamWindow: (consoleId: string, name: string) =>
+    invoke<void>("open_stream_window", { consoleId, name }),
+  getKeymap: () => invoke<KeymapData>("get_keymap"),
+  saveKeymap: (keymap: KeymapData) => invoke<KeymapData>("save_keymap", { keymap }),
   settings: () => invoke<Settings>("settings"),
   chooseDownloadDirectory: () => invoke<Settings | null>("choose_download_directory"),
   resetDownloadDirectory: () => invoke<Settings>("reset_download_directory"),

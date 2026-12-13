@@ -10,7 +10,8 @@ export type ConfirmRequest = {
   resolve: (ok: boolean) => void;
 };
 export type CapturedInput =
-  { source: "key"; key: string } | { source: "pad"; action: import("./gamepad").PadAction };
+  | { source: "key"; code: string; key: string; repeat?: boolean }
+  | { source: "pad"; action: import("./gamepad").PadAction };
 export type Banner = { id: number; kind: "success" | "error"; text: string };
 
 const SECTION_KEY = "greenroom.section";
@@ -27,6 +28,7 @@ class AppState {
   profile = $state<Profile | null>(null);
   signingIn = $state(false);
   section = $state<Section>(savedSection());
+  focusSection = $state<string | null>(null);
   banners = $state<Banner[]>([]);
   private nextBanner = 1;
   private backHandlers: Array<() => boolean> = [];
@@ -88,6 +90,11 @@ class AppState {
   go(section: Section) {
     this.section = section;
     globalThis.localStorage?.setItem(SECTION_KEY, section);
+  }
+
+  openControls() {
+    this.focusSection = "controls";
+    this.go("settings");
   }
 
   /** Success banners fade after 3 s. */

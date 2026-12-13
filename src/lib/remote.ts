@@ -1,52 +1,63 @@
 import type { Console, Game, InstalledApp, OperationStatus, RemoteAction } from "./api";
-import { formatBytes } from "./format";
+import { formatBytes, powerLabel } from "./format";
 import type { PadAction } from "./gamepad";
+import { defaultBindings, formatKeyCode, resolveRemoteAction, type KeyBindings } from "./keymap";
 import type { CapturedInput } from "./state.svelte";
+
+function findInstalledGame(item: InstalledApp, library: Game[]): Game | undefined {
+  return library.find(
+    (g) =>
+      (item.titleId != null && g.titleId === item.titleId) ||
+      (item.productId != null && g.productId === item.productId) ||
+      g.name.localeCompare(item.name, "en", { sensitivity: "base" }) === 0,
+  );
+}
 
 /**
  * Square art for an installed title from the games library.
  * xccs installedApps has no images; title history is the verified source we already have.
  */
 export function installedArt(item: InstalledApp, library: Game[]): string | null {
-  const match = library.find(
-    (g) => (item.titleId != null && g.titleId === item.titleId) || g.name === item.name,
-  );
+  const match = findInstalledGame(item, library);
   return match?.square ?? match?.cover ?? null;
 }
 
-/** Keyboard shortcuts while the remote has input passthrough on. */
-export const KEY_MAP: Record<string, RemoteAction> = {
-  ArrowUp: "key.Up",
-  ArrowDown: "key.Down",
-  ArrowLeft: "key.Left",
-  ArrowRight: "key.Right",
-  Enter: "key.A",
-  " ": "key.A",
-  Backspace: "key.B",
-  x: "key.X",
-  y: "key.Y",
-  v: "key.View",
-  m: "key.Menu",
-  g: "key.Nexus",
-  h: "shell.home",
-  p: "media.play",
-  "[": "media.previous",
-  "]": "media.next",
-  "-": "audio.volumeDown",
-  "=": "audio.volumeUp",
-  "+": "audio.volumeUp",
-};
+/**
+ * Last-played timestamp for an installed title from title history.
+ * Deliberately ignores xccs installedApps.lastActiveTime, which Xbox often reports as a stale sentinel (~2019).
+ */
+export function installedLastPlayed(item: InstalledApp, library: Game[]): string | null {
+  return findInstalledGame(item, library)?.lastPlayed ?? null;
+}
 
-export const KEY_HINTS: Array<[string, string]> = [
-  ["Arrows", "D-pad"],
-  ["Enter", "A"],
-  ["Backspace", "B"],
-  ["X / Y", "X / Y"],
-  ["V / M", "View / Menu"],
-  ["G", "Xbox button"],
-  ["- / =", "Volume"],
-  ["Esc / LB", "Stop"],
-];
+/** Builds live keyboard hint pairs for the console remote from the active keymap. */
+export function remoteHints(bindings: KeyBindings): Array<[string, string]> {
+  const hints: Array<[string, string]> = [];
+  const dpad = [bindings.dpadUp, bindings.dpadLeft, bindings.dpadDown, bindings.dpadRight]
+    .filter((c): c is string => !!c)
+    .map(formatKeyCode);
+  if (dpad.length) hints.push([dpad.join(" "), "D-pad"]);
+
+  const ls = [bindings.lsUp, bindings.lsLeft, bindings.lsDown, bindings.lsRight]
+    .filter((c): c is string => !!c)
+    .map(formatKeyCode);
+  if (ls.length) hints.push([ls.join(" "), "D-pad (stick)"]);
+
+  for (const [id, label] of [
+    ["a", "A"],
+    ["b", "B"],
+    ["x", "X"],
+    ["y", "Y"],
+    ["view", "View"],
+    ["menu", "Menu"],
+    ["nexus", "Xbox button"],
+  ] as const) {
+    const code = bindings[id];
+    if (code) hints.push([formatKeyCode(code), label]);
+  }
+  hints.push(["Esc / LB", "Stop"]);
+  return hints;
+}
 
 const PAD_MAP: Record<string, RemoteAction> = {
   a: "key.A",
@@ -63,23 +74,36 @@ const PAD_MAP: Record<string, RemoteAction> = {
   right: "key.Right",
 };
 
-export type Mapped = { action: RemoteAction } | { exit: true } | null;
+export type Mapped = { action: RemoteAction } | { exit: true } | { ignore: true } | null;
 
 /**
- * Maps captured input to a console command. Escape and LB stop passthrough so the
- * app can always be taken back; anything unmapped is left for the app.
+ * Maps captured input to a console command using the active keymap.
+ * Escape and LB stop passthrough so the app can always be taken back;
+ * key repeats on mapped keys are ignored so one hold doesn't spam network calls.
  */
-export function mapInput(input: CapturedInput): Mapped {
+export function mapInput(input: CapturedInput, bindings: KeyBindings = defaultBindings()): Mapped {
   if (input.source === "key") {
-    if (input.key === "Escape") return { exit: true };
-    const action = KEY_MAP[input.key] ?? KEY_MAP[input.key.toLowerCase()];
-    return action ? { action } : null;
+    if (input.code === "Escape" || input.key === "Escape") return { exit: true };
+    const action = resolveRemoteAction(bindings, input.code);
+    if (!action) return null;
+    return input.repeat ? { ignore: true } : { action };
   }
   const pad: PadAction = input.action;
   const name = "press" in pad ? pad.press : pad.move;
   if (name === "lb") return { exit: true };
   const action = PAD_MAP[name];
   return action ? { action } : null;
+}
+
+/** Why Remote Play streaming can't start on this console, or null when enabled. */
+export function streamBlocked(
+  device: Pick<Console, "powerState" | "remoteManagementEnabled">,
+): string | null {
+  if (!device.remoteManagementEnabled) return "Turn on remote features on the console first.";
+  const power = powerLabel(device.powerState);
+  if (power === "Off") return "The console is off. Use Sleep mode to stream remotely.";
+  if (power !== "On" && power !== "Standby") return "The console must be on or in standby to stream.";
+  return null;
 }
 
 export const POWER_ACTIONS = {

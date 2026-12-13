@@ -5,6 +5,7 @@
   import Logo from "./components/Logo.svelte";
   import Rail from "./components/Rail.svelte";
   import { watchGamepads } from "./lib/gamepad";
+  import { keymap } from "./lib/keymap.svelte";
   import { isTextField, moveFocus, type Direction } from "./lib/nav";
   import { app, SECTIONS } from "./lib/state.svelte";
   import { games } from "./lib/games.svelte";
@@ -13,6 +14,12 @@
   import Games from "./pages/Games.svelte";
   import Settings from "./pages/Settings.svelte";
   import SignIn from "./pages/SignIn.svelte";
+  import StreamDemo from "./pages/StreamDemo.svelte";
+
+  const params = new URLSearchParams(globalThis.location?.search ?? "");
+  const streamDemoMode = params.get("streamDemo") === "1";
+  const streamDemoName = params.get("name") || "Xbox";
+  let inlineStreamDemo = $state<{ consoleId: string; name: string } | null>(null);
 
   const ARROWS: Record<string, Direction> = {
     ArrowUp: "up",
@@ -27,10 +34,25 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    if (streamDemoMode || inlineStreamDemo) return;
     const mod = event.metaKey || event.ctrlKey;
     const field = isTextField(event.target);
-    if (app.inputCapture && !app.confirmation && !mod && !field && event.key !== "Escape") {
-      if (app.inputCapture({ source: "key", key: event.key })) {
+    if (
+      app.inputCapture &&
+      !app.confirmation &&
+      !mod &&
+      !field &&
+      event.key !== "Escape" &&
+      event.code !== "Escape"
+    ) {
+      if (
+        app.inputCapture({
+          source: "key",
+          code: event.code,
+          key: event.key,
+          repeat: event.repeat,
+        })
+      ) {
         event.preventDefault();
         return;
       }
@@ -66,8 +88,15 @@
   }
 
   onMount(() => {
+    if (streamDemoMode) return;
     void app.restore();
-    return watchGamepads((action) => {
+    void keymap.load();
+    const onStreamDemo = (event: Event) => {
+      const detail = (event as CustomEvent<{ consoleId: string; name: string }>).detail;
+      if (detail) inlineStreamDemo = detail;
+    };
+    window.addEventListener("greenroom:stream-demo", onStreamDemo);
+    const unwatch = watchGamepads((action) => {
       if (!app.confirmation && app.inputCapture?.({ source: "pad", action })) return;
       if ("move" in action) {
         moveFocus(action.move);
@@ -93,38 +122,48 @@
           break;
       }
     });
+    return () => {
+      window.removeEventListener("greenroom:stream-demo", onStreamDemo);
+      unwatch();
+    };
   });
 </script>
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="shell" class:signed-out={!app.account}>
-  {#if app.account}
-    <Rail />
-  {/if}
-  <main>
-    <Banners />
-    {#if !app.ready}
-      <div class="loading">
-        <Logo size={56} />
-        <div class="spinner"></div>
-      </div>
-    {:else if !app.account}
-      <SignIn />
-    {:else if app.section === "captures"}
-      <Captures ongame={(c) => games.openFromCapture(c.titleId, c.titleName)} />
-    {:else if app.section === "games"}
-      <Games />
-    {:else if app.section === "consoles"}
-      <Consoles />
-    {:else}
-      <Settings />
+{#if streamDemoMode}
+  <StreamDemo consoleName={streamDemoName} />
+{:else if inlineStreamDemo}
+  <StreamDemo consoleName={inlineStreamDemo.name} onclose={() => (inlineStreamDemo = null)} />
+{:else}
+  <div class="shell" class:signed-out={!app.account}>
+    {#if app.account}
+      <Rail />
     {/if}
-  </main>
-</div>
+    <main>
+      <Banners />
+      {#if !app.ready}
+        <div class="loading">
+          <Logo size={56} />
+          <div class="spinner"></div>
+        </div>
+      {:else if !app.account}
+        <SignIn />
+      {:else if app.section === "captures"}
+        <Captures ongame={(c) => games.openFromCapture(c.titleId, c.titleName)} />
+      {:else if app.section === "games"}
+        <Games />
+      {:else if app.section === "consoles"}
+        <Consoles />
+      {:else}
+        <Settings />
+      {/if}
+    </main>
+  </div>
 
-{#if app.confirmation}
-  {#key app.confirmation}<ConfirmDialog request={app.confirmation} />{/key}
+  {#if app.confirmation}
+    {#key app.confirmation}<ConfirmDialog request={app.confirmation} />{/key}
+  {/if}
 {/if}
 
 <style>

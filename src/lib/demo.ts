@@ -4,6 +4,7 @@
  */
 import type { InvokeArgs } from "@tauri-apps/api/core";
 import type { Achievement, Capture, Console, Game, InstalledApp, PageCursor, Profile, Settings } from "./api";
+import { defaultKeymap, parseKeymap } from "./keymap";
 
 const HUES = [118, 200, 28, 280, 350, 170, 45, 220, 90, 320, 10, 250];
 
@@ -311,6 +312,40 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       return respond(ACHIEVEMENTS);
     case "list_consoles":
       return respond(CONSOLES);
+    case "get_keymap": {
+      try {
+        const raw = globalThis.localStorage?.getItem("greenroom.keymap");
+        return respond(raw ? parseKeymap(JSON.parse(raw)) : defaultKeymap(), 0);
+      } catch {
+        return respond(defaultKeymap(), 0);
+      }
+    }
+    case "save_keymap": {
+      const parsed = parseKeymap(args.keymap);
+      try {
+        globalThis.localStorage?.setItem("greenroom.keymap", JSON.stringify(parsed));
+      } catch {
+        // Ignore storage errors in demo mode.
+      }
+      return respond(parsed, 0);
+    }
+    case "open_stream_window": {
+      const consoleId = String(args.consoleId ?? "");
+      const name = String(args.name ?? "Xbox");
+      const url = new URL(globalThis.location.href);
+      url.search = `?streamDemo=1&consoleId=${encodeURIComponent(consoleId)}&name=${encodeURIComponent(name)}`;
+      url.hash = "";
+      // Open synchronously inside the click stack so browsers don't block the popup.
+      const popup = globalThis.open?.(
+        url.toString(),
+        `greenroom-stream-${consoleId}`,
+        "width=1280,height=800,resizable=yes",
+      );
+      if (!popup) {
+        globalThis.dispatchEvent(new CustomEvent("greenroom:stream-demo", { detail: { consoleId, name } }));
+      }
+      return Promise.resolve(undefined as T);
+    }
     case "settings":
     case "choose_download_directory":
     case "reset_download_directory":
