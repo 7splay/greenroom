@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { Game, InstalledApp } from "./api";
+import type { Game, InstalledApp, InstallEvent } from "./api";
 import { defaultBindings } from "./keymap";
 import {
+  activeInstalls,
+  cancelInstallPrompt,
+  findActiveInstallForGame,
+  installButtonText,
   installedArt,
   installedLastPlayed,
   installPrompt,
+  installStatusText,
   manageBlocked,
   mapInput,
   pollOperation,
@@ -195,5 +200,134 @@ describe("pollOperation", () => {
     calls = 0;
     expect((await pollOperation(check, { stopped: () => true, sleep })).state).toBe("pending");
     expect(calls).toBe(0);
+  });
+});
+
+const installEvent = (partial: Partial<InstallEvent> & Pick<InstallEvent, "name">): InstallEvent => ({
+  eventType: "InstallStarted",
+  eventTime: "2026-12-13T04:00:00Z",
+  productId: "9N1",
+  instanceId: "{S}#{U}",
+  titleId: "1",
+  totalBytes: 50e9,
+  streamedBytes: 25e9,
+  readyToPlayBytes: null,
+  transferState: "Downloading",
+  progress: 0.5,
+  ...partial,
+});
+
+describe("activeInstalls and installStatusText", () => {
+  it("keeps latest active installs and hides completed or uninstalled entries", () => {
+    const events: InstallEvent[] = [
+      installEvent({ name: "Halo", productId: "9A", eventTime: "2026-12-13T03:00:00Z", progress: 0.2 }),
+      installEvent({ name: "Halo", productId: "9A", eventTime: "2026-12-13T04:00:00Z", progress: 0.6 }),
+      installEvent({
+        name: "Forza",
+        productId: "9B",
+        eventTime: "2026-12-13T03:00:00Z",
+        transferState: "Downloading",
+      }),
+      installEvent({
+        name: "Forza",
+        productId: "9B",
+        eventTime: "2026-12-13T04:05:00Z",
+        transferState: "Completed",
+        progress: 1,
+      }),
+      installEvent({
+        name: "Old",
+        productId: "9C",
+        eventType: "UninstallCompleted",
+        transferState: null,
+        progress: null,
+      }),
+    ];
+    const active = activeInstalls(events);
+    expect(active).toHaveLength(1);
+    expect(active[0]?.name).toBe("Halo");
+    expect(active[0]?.progress).toBe(0.6);
+  });
+
+  it("formats downloading, ready-to-start, and queued states cleanly", () => {
+    expect(
+      installStatusText(
+        installEvent({
+          name: "Halo",
+          totalBytes: 50e9,
+          streamedBytes: 25e9,
+          progress: 0.5,
+          transferState: "Downloading",
+        }),
+      ),
+    ).toBe("Downloading · 50% · 25.0 GB / 50.0 GB");
+
+    expect(
+      installStatusText(
+        installEvent({
+          name: "Halo",
+          totalBytes: 50e9,
+          streamedBytes: 20e9,
+          readyToPlayBytes: 15e9,
+          progress: 0.4,
+          transferState: "Downloading",
+        }),
+      ),
+    ).toBe("Ready to start · 40% · 20.0 GB / 50.0 GB");
+
+    expect(
+      installStatusText(
+        installEvent({
+          name: "Starfield",
+          totalBytes: null,
+          streamedBytes: null,
+          progress: null,
+          transferState: "Queued",
+        }),
+      ),
+    ).toBe("Queued");
+
+    expect(
+      installButtonText(
+        installEvent({
+          name: "Halo",
+          progress: 0.42,
+          transferState: "Running",
+        }),
+        "Xbox Series S",
+      ),
+    ).toBe("Downloading on Xbox Series S · 42%");
+
+    expect(
+      installButtonText(
+        installEvent({
+          name: "Starfield",
+          progress: null,
+          transferState: "Queued",
+        }),
+        "Xbox Series S",
+      ),
+    ).toBe("Queued on Xbox Series S");
+  });
+
+  it("finds active installs by product id or title id", () => {
+    const events: InstallEvent[] = [
+      installEvent({ name: "Halo", productId: "9NP1", titleId: "2043", progress: 0.25 }),
+      installEvent({
+        name: "Done",
+        productId: "9DONE",
+        titleId: "9999",
+        eventType: "InstallCompleted",
+        transferState: "Completed",
+      }),
+    ];
+    expect(findActiveInstallForGame(events, "9np1", "0")?.name).toBe("Halo");
+    expect(findActiveInstallForGame(events, null, "2043")?.name).toBe("Halo");
+    expect(findActiveInstallForGame(events, "9DONE", "9999")).toBeNull();
+    expect(cancelInstallPrompt("Halo", "Xbox Series S")).toMatchObject({
+      title: "Cancel Halo download?",
+      action: "Cancel download",
+      danger: true,
+    });
   });
 });

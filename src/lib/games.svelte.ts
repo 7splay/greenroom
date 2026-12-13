@@ -3,21 +3,41 @@ import {
   availableLibraryCount,
   DEFAULT_QUERY,
   DEFAULT_SOURCES,
+  enrichStoreResults,
+  isNumericTitleId,
+  lowestGamePassTier,
   mergeInstalledGames,
   mergeLibrary,
   normalizeSources,
   toggleSource,
+  type GamePassBadge,
   type GamePassTier,
   type GameQuery,
   type LibrarySources,
+  type StoreFilter,
+  type StorePlatform,
 } from "./games";
 import { GAMES_ART_PRELOAD, warmImages } from "./images";
 import { app } from "./state.svelte";
 
 const QUERY_KEY = "greenroom.games.query";
 const LAYOUT_KEY = "greenroom.games.layout";
+const STORE_FILTER_KEY = "greenroom.games.storeFilter";
+const STORE_PLATFORM_KEY = "greenroom.games.storePlatform";
 /** How many Game Pass products to hydrate per page (Display Catalog). */
 export const GAME_PASS_PAGE = 40;
+
+function savedStoreFilter(): StoreFilter {
+  const raw = globalThis.localStorage?.getItem(STORE_FILTER_KEY);
+  return raw === "games" || raw === "gamesAndDlc" || raw === "all" || raw === "addons" ? raw : "gamesAndDlc";
+}
+
+function savedStorePlatform(): StorePlatform {
+  const raw = globalThis.localStorage?.getItem(STORE_PLATFORM_KEY);
+  return raw === "xbox" || raw === "Xbox Series" || raw === "Xbox One" || raw === "PC" || raw === "all"
+    ? raw
+    : "xbox";
+}
 
 type TierState = {
   ids: string[];
@@ -73,20 +93,26 @@ class GameStore {
   storeLoading = $state(false);
   storeFailed = $state(false);
   storeQuery = $state("");
+  storeFilter = $state<StoreFilter>(savedStoreFilter());
+  storePlatform = $state<StorePlatform>(savedStorePlatform());
   query = $state<GameQuery>(savedQuery());
   layout = $state<"grid" | "list">(globalThis.localStorage?.getItem(LAYOUT_KEY) === "list" ? "list" : "grid");
   openId = $state<string | null>(null);
   private epoch = 0;
+  private catalogEpoch = 0;
   private playtimeRun = 0;
+  private playtimeRequested = new Set<string>();
   private storeRun = 0;
   private pendingOpen: { titleId: string | null; name: string } | null = null;
 
   constructor() {
     app.onSignOut(() => {
       this.epoch++;
+      this.catalogEpoch++;
       this.items = [];
       this.installedApps = [];
       this.playtime = {};
+      this.playtimeRequested.clear();
       this.loaded = false;
       this.loading = false;
       this.failed = false;
@@ -107,6 +133,19 @@ class GameStore {
 
   get searchingStore(): boolean {
     return this.query.search.trim().length > 0;
+  }
+
+  /** Drops cached Game Pass lists and Store search hits (e.g. after changing Store region). */
+  resetCatalog() {
+    this.catalogEpoch++;
+    this.storeRun++;
+    this.essentialState = emptyTier();
+    this.premiumState = emptyTier();
+    this.ultimateState = emptyTier();
+    this.storeResults = [];
+    this.storeLoading = false;
+    this.storeFailed = false;
+    this.storeQuery = "";
   }
 
   private tierState(tier: GamePassTier): TierState {
@@ -137,6 +176,70 @@ class GameStore {
   get installed(): Game[] {
     return mergeInstalledGames(this.installedApps, this.items);
   }
+  /** Store search hits reactively enriched with played history (playtime, achievements, lastPlayed). */
+  get storeItems(): Game[] {
+    return enrichStoreResults(this.storeResults, this.items);
+  }
+  /** Normalized productId sets per Game Pass tier for lowest-tier badge lookup. */
+  get tierIdSets() {
+    return {
+      essential: new Set(this.essentialState.ids.map((id) => id.trim().toLowerCase())),
+      premium: new Set(this.premiumState.ids.map((id) => id.trim().toLowerCase())),
+      ultimate: new Set(this.ultimateState.ids.map((id) => id.trim().toLowerCase())),
+    };
+  }
+
+  gamePassTier(game: Game): GamePassBadge | null {
+    return lowestGamePassTier(game, this.tierIdSets);
+  }
+
+  setStoreFilter(filter: StoreFilter) {
+    this.storeFilter = filter;
+    globalThis.localStorage?.setItem(STORE_FILTER_KEY, filter);
+  }
+
+  setStorePlatform(platform: StorePlatform) {
+    this.storePlatform = platform;
+    globalThis.localStorage?.setItem(STORE_PLATFORM_KEY, platform);
+  }
+
+  /** Silently fetches SIGLS product id lists for all 3 tiers so badges show the lowest tier. */
+  ensureTierIndex() {
+    for (const tier of ["essential", "premium", "ultimate"] as const) {
+      const state = this.tierState(tier);
+      if (state.loaded || state.loading) continue;
+      const epoch = this.catalogEpoch;
+      this.setTierState(tier, { ...state, loading: true });
+      api
+        .gamePassIds(tier)
+        .then((ids) => {
+          if (epoch !== this.catalogEpoch) return;
+          const latest = this.tierState(tier);
+          this.setTierState(tier, {
+            ...latest,
+            ids,
+            loading: false,
+            loaded: true,
+            failed: false,
+          });
+          if (this.gamePassOnly && latest.next === 0 && ids.length > 0 && !latest.hydrating) {
+            const s = this.query.sources;
+            const selected =
+              (tier === "essential" && s.gamePassEssential) ||
+              (tier === "premium" && s.gamePassPremium) ||
+              (tier === "ultimate" && s.gamePassUltimate);
+            if (selected) void this.hydrateTier(tier, GAME_PASS_PAGE);
+          }
+        })
+        .catch((error) => {
+          if (epoch !== this.catalogEpoch) return;
+          const latest = this.tierState(tier);
+          this.setTierState(tier, { ...latest, loading: false });
+          void api.log(`gamepass tier index ${tier} unavailable: ${errorText(error)}`);
+        });
+    }
+  }
+
   get essential(): Game[] {
     return this.essentialState.items;
   }
@@ -322,11 +425,11 @@ class GameStore {
   async refreshTier(tier: GamePassTier) {
     const current = this.tierState(tier);
     if (current.loading) return;
-    const epoch = this.epoch;
+    const epoch = this.catalogEpoch;
     this.setTierState(tier, { ...emptyTier(), loading: true });
     try {
       const ids = await api.gamePassIds(tier);
-      if (epoch !== this.epoch) return;
+      if (epoch !== this.catalogEpoch) return;
       this.setTierState(tier, {
         ids,
         items: [],
@@ -342,7 +445,7 @@ class GameStore {
         await this.hydrateTier(tier, GAME_PASS_PAGE);
       }
     } catch (error) {
-      if (epoch === this.epoch) {
+      if (epoch === this.catalogEpoch) {
         this.setTierState(tier, { ...emptyTier(), failed: true });
         app.fail(error);
       }
@@ -352,18 +455,18 @@ class GameStore {
   async hydrateTier(tier: GamePassTier, count = GAME_PASS_PAGE): Promise<number> {
     const state = this.tierState(tier);
     if (!state.loaded || state.hydrating || state.next >= state.ids.length) return 0;
-    const epoch = this.epoch;
+    const epoch = this.catalogEpoch;
     const slice = state.ids.slice(state.next, state.next + count);
     if (!slice.length) return 0;
     this.setTierState(tier, { ...state, hydrating: true });
     try {
       const games = await api.gamePassProducts(slice);
-      if (epoch !== this.epoch) return 0;
+      if (epoch !== this.catalogEpoch) return 0;
       await warmImages(
         games.map((g) => g.cover ?? g.square),
         { limit: GAMES_ART_PRELOAD },
       );
-      if (epoch !== this.epoch) return 0;
+      if (epoch !== this.catalogEpoch) return 0;
       const latest = this.tierState(tier);
       const known = new Set(
         latest.items.flatMap((g) =>
@@ -383,14 +486,14 @@ class GameStore {
       });
       return added.length;
     } catch (error) {
-      if (epoch === this.epoch) app.fail(error);
+      if (epoch === this.catalogEpoch) app.fail(error);
       return 0;
     } finally {
       const latest = this.tierState(tier);
       if (latest.hydrating) {
         this.setTierState(tier, {
           ...latest,
-          next: epoch === this.epoch ? Math.max(latest.next, state.next + slice.length) : latest.next,
+          next: epoch === this.catalogEpoch ? Math.max(latest.next, state.next + slice.length) : latest.next,
           hydrating: false,
         });
       }
@@ -460,10 +563,12 @@ class GameStore {
     const run = ++this.playtimeRun;
     const epoch = this.epoch;
     const current = () => run === this.playtimeRun && epoch === this.epoch;
+    const ids = games.map((g) => g.titleId).filter(isNumericTitleId);
+    for (const id of ids) this.playtimeRequested.add(id);
     this.playtimeLoading = true;
     try {
-      const minutes = await api.playtime(games.map((g) => g.titleId));
-      if (current()) this.playtime = minutes;
+      const minutes = await api.playtime(ids);
+      if (current()) this.playtime = { ...this.playtime, ...minutes };
     } catch (error) {
       void api.log(`playtime unavailable: ${errorText(error)}`);
     } finally {
@@ -471,8 +576,27 @@ class GameStore {
     }
   }
 
+  /** Fetches playtime for numeric XboxTitleIds (e.g. from Store search) not yet queried. */
+  private async loadMissingPlaytime(games: Game[]) {
+    const epoch = this.epoch;
+    const missing = games
+      .map((g) => g.titleId)
+      .filter((id) => isNumericTitleId(id) && !(id in this.playtime) && !this.playtimeRequested.has(id));
+    if (!missing.length) return;
+    for (const id of missing) this.playtimeRequested.add(id);
+    try {
+      const minutes = await api.playtime(missing);
+      if (epoch === this.epoch && Object.keys(minutes).length) {
+        this.playtime = { ...this.playtime, ...minutes };
+      }
+    } catch (error) {
+      void api.log(`search playtime unavailable: ${errorText(error)}`);
+    }
+  }
+
   ensure() {
     void this.ensureSources();
+    this.ensureTierIndex();
   }
 
   /** Ensures title history is loaded (for cover art and real lastPlayed in Installed / Remote views). */
@@ -532,16 +656,21 @@ class GameStore {
 
   private async runStoreSearch(needle: string, run: number) {
     const epoch = this.epoch;
+    // Load title history so searched games inherit playtime, achievements, and lastPlayed.
+    this.ensurePlayed();
+    this.ensureTierIndex();
     try {
       const hits = await api.searchStore(needle);
       if (run !== this.storeRun || epoch !== this.epoch) return;
+      const enriched = enrichStoreResults(hits, this.items);
       await warmImages(
-        hits.map((g) => g.cover ?? g.square),
+        enriched.map((g) => g.cover ?? g.square),
         { limit: GAMES_ART_PRELOAD },
       );
       if (run !== this.storeRun || epoch !== this.epoch) return;
       this.storeResults = hits;
       this.storeQuery = needle;
+      void this.loadMissingPlaytime(enriched);
     } catch (error) {
       if (run === this.storeRun && epoch === this.epoch) {
         this.storeFailed = true;
@@ -556,7 +685,7 @@ class GameStore {
   get(titleId: string | null): Game | undefined {
     if (!titleId) return undefined;
     return (
-      this.storeResults.find((g) => g.titleId === titleId) ??
+      this.storeItems.find((g) => g.titleId === titleId) ??
       this.libraryItems.find((g) => g.titleId === titleId) ??
       this.items.find((g) => g.titleId === titleId)
     );

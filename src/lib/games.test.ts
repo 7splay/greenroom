@@ -3,9 +3,14 @@ import type { Game, InstalledApp } from "./api";
 import {
   DEFAULT_QUERY,
   DEFAULT_SOURCES,
+  enrichStoreResults,
   filterGames,
+  filterStoreGames,
   gameFromInstalled,
+  gamePassBadgeLabel,
+  gamePassFullLabel,
   isFiltered,
+  lowestGamePassTier,
   mergeInstalledGames,
   mergeLibrary,
   normalizeSources,
@@ -244,5 +249,113 @@ describe("summaries", () => {
     expect(isFiltered(DEFAULT_QUERY)).toBe(false);
     expect(isFiltered({ ...DEFAULT_QUERY, search: "x" })).toBe(true);
     expect(isFiltered({ ...DEFAULT_QUERY, sources: { ...DEFAULT_SOURCES, installed: true } })).toBe(true);
+  });
+});
+
+describe("enrichStoreResults", () => {
+  it("merges played history by titleId, productId, or name fallback and dedupes SKUs", () => {
+    const played = [
+      game("2043073184", "Halo Infinite", {
+        productId: "9PP5G1F0C2B6",
+        hasAchievements: true,
+        achievements: { current: 20, total: 100, currentGamerscore: 250, totalGamerscore: 1000 },
+        lastPlayed: "2026-12-10T00:00:00Z",
+        cover: "https://example.invalid/played-cover.png",
+        hero: "https://example.invalid/played-hero.png",
+      }),
+      game("1144039928", "Halo: The Master Chief Collection", {
+        hasAchievements: true,
+        lastPlayed: "2026-11-01T00:00:00Z",
+      }),
+    ];
+    const results = [
+      // Campaign SKU without XboxTitleId (matches by name fallback)
+      game("9NP1P1WFS0LB", "Halo Infinite", {
+        productId: "9NP1P1WFS0LB",
+        cover: "https://example.invalid/campaign-poster.png",
+        hero: "https://example.invalid/campaign-hero.png",
+      }),
+      // Base SKU with XboxTitleId (direct match — should win dedupe over Campaign name match)
+      game("2043073184", "Halo Infinite", {
+        productId: "9PP5G1F0C2B6",
+        cover: "https://example.invalid/base-poster.png",
+        hero: "https://example.invalid/base-hero.png",
+      }),
+      // MCC bundle without XboxTitleId (matches played MCC by name fallback)
+      game("9MT8PTGVHX2P", "Halo: The Master Chief Collection", {
+        productId: "9MT8PTGVHX2P",
+        cover: "https://example.invalid/mcc-poster.png",
+        hero: "https://example.invalid/mcc-hero.png",
+      }),
+      // Distinct remake with a different numeric XboxTitleId must NOT merge by name
+      game("999999", "Halo Infinite", {
+        productId: "9NREMAKE",
+        hasAchievements: false,
+        cover: "https://example.invalid/remake-poster.png",
+        hero: "https://example.invalid/remake-hero.png",
+      }),
+    ];
+
+    const enriched = enrichStoreResults(results, played);
+    expect(enriched).toHaveLength(3);
+    expect(enriched[0]?.titleId).toBe("2043073184");
+    expect(enriched[0]?.productId).toBe("9PP5G1F0C2B6");
+    expect(enriched[0]?.hasAchievements).toBe(true);
+    expect(enriched[0]?.lastPlayed).toBe("2026-12-10T00:00:00Z");
+    expect(enriched[0]?.cover).toBe("https://example.invalid/base-poster.png");
+    expect(enriched[1]?.titleId).toBe("1144039928");
+    expect(enriched[1]?.productId).toBe("9MT8PTGVHX2P");
+    expect(enriched[1]?.lastPlayed).toBe("2026-11-01T00:00:00Z");
+    expect(enriched[2]?.titleId).toBe("999999");
+    expect(enriched[2]?.hasAchievements).toBe(false);
+  });
+});
+
+describe("filterStoreGames", () => {
+  const hits = [
+    game("1", "THE FINALS", { storeKind: "game", platforms: ["Xbox Series"] }),
+    game("2", "Phantom Liberty", { storeKind: "dlc", platforms: ["Xbox Series"] }),
+    game("3", "THE FINALS +2400 Coins", { storeKind: "consumable", platforms: ["Xbox Series"] }),
+    game("4", "Minecraft", { storeKind: "game", platforms: ["Xbox Series", "Xbox One", "PC"] }),
+    game("5", "GTA V Enhanced (PC)", { storeKind: "game", platforms: ["PC"] }),
+  ];
+
+  it("filters by games, gamesAndDlc, addons, and all", () => {
+    expect(filterStoreGames(hits, "games", "all").map((g) => g.titleId)).toEqual(["1", "4", "5"]);
+    expect(filterStoreGames(hits, "gamesAndDlc", "all").map((g) => g.titleId)).toEqual(["1", "2", "4", "5"]);
+    expect(filterStoreGames(hits, "addons", "all").map((g) => g.titleId)).toEqual(["2", "3"]);
+    expect(filterStoreGames(hits, "all", "all").map((g) => g.titleId)).toEqual(["1", "2", "3", "4", "5"]);
+  });
+
+  it("filters by store platform (defaults to Xbox consoles, excluding PC-only)", () => {
+    expect(filterStoreGames(hits, "games").map((g) => g.titleId)).toEqual(["1", "4"]);
+    expect(filterStoreGames(hits, "games", "Xbox Series").map((g) => g.titleId)).toEqual(["1", "4"]);
+    expect(filterStoreGames(hits, "games", "Xbox One").map((g) => g.titleId)).toEqual(["4"]);
+    expect(filterStoreGames(hits, "games", "PC").map((g) => g.titleId)).toEqual(["4", "5"]);
+  });
+});
+
+describe("lowestGamePassTier", () => {
+  const sets = {
+    essential: new Set(["9ess"]),
+    premium: new Set(["9ess", "9prem"]),
+    ultimate: new Set(["9ess", "9prem", "9ult"]),
+  };
+
+  it("returns the lowest subscription tier containing the game", () => {
+    expect(lowestGamePassTier(game("1", "A", { productId: "9ESS" }), sets)).toBe("essential");
+    expect(lowestGamePassTier(game("2", "B", { productId: "9PREM" }), sets)).toBe("premium");
+    expect(lowestGamePassTier(game("3", "C", { productId: "9ULT" }), sets)).toBe("ultimate");
+    expect(lowestGamePassTier(game("4", "D", { productId: "9NONE", isGamePass: true }), sets)).toBe(
+      "gamePass",
+    );
+    expect(lowestGamePassTier(game("5", "E", { productId: "9NONE", isGamePass: false }), sets)).toBeNull();
+    expect(gamePassBadgeLabel("essential")).toBe("Essential");
+    expect(gamePassBadgeLabel("premium")).toBe("Premium");
+    expect(gamePassBadgeLabel("ultimate")).toBe("Ultimate");
+    expect(gamePassBadgeLabel("gamePass")).toBe("Game Pass");
+    expect(gamePassFullLabel("essential")).toBe("Game Pass Essential");
+    expect(gamePassFullLabel("premium")).toBe("Game Pass Premium");
+    expect(gamePassFullLabel("ultimate")).toBe("Game Pass Ultimate");
   });
 });

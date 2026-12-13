@@ -1,17 +1,27 @@
 <script lang="ts">
   import type { Game } from "../lib/api";
   import { formatPlaytime, relativeTime } from "../lib/format";
+  import { gamePassFullLabel, type GamePassBadge } from "../lib/games";
   import Cover from "./Cover.svelte";
 
-  let { game, minutes, onopen }: { game: Game; minutes: number | undefined; onopen: (game: Game) => void } =
-    $props();
+  let {
+    game,
+    minutes,
+    gpTier = null,
+    onopen,
+  }: {
+    game: Game;
+    minutes: number | undefined;
+    gpTier?: GamePassBadge | null;
+    onopen: (game: Game) => void;
+  } = $props();
 </script>
 
 <button class="row" data-title-id={game.titleId} onclick={() => onopen(game)}>
   <span class="art"><Cover src={game.square} placeholder="games" /></span>
   <span class="name">
     <strong>{game.name}</strong>
-    <small>{game.platforms.join(" · ")}{game.isGamePass ? " · Game Pass" : ""}</small>
+    <small>{game.platforms.join(" · ")}{gpTier ? ` · ${gamePassFullLabel(gpTier)}` : ""}</small>
   </span>
   <span class="time">{formatPlaytime(minutes) ?? "—"}</span>
   <span class="gs">

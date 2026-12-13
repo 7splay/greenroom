@@ -4,6 +4,9 @@ export type GameSort = "lastPlayed" | "timePlayed" | "name" | "completion" | "ac
 export type StatusFilter = "all" | "completed" | "inProgress" | "notStarted";
 /** Game Pass subscription tiers; each is its own independent filter chip. */
 export type GamePassTier = "essential" | "premium" | "ultimate";
+export type GamePassBadge = GamePassTier | "gamePass";
+export type StoreFilter = "gamesAndDlc" | "games" | "all" | "addons";
+export type StorePlatform = "xbox" | "Xbox Series" | "Xbox One" | "PC" | "all";
 
 export const PLATFORMS = ["Xbox Series", "Xbox One", "Xbox 360", "PC", "Mobile"] as const;
 
@@ -379,5 +382,137 @@ export function tierFromSource(key: keyof LibrarySources): GamePassTier | null {
       return "ultimate";
     default:
       return null;
+  }
+}
+
+export function isNumericTitleId(id: string): boolean {
+  return /^\d+$/.test(id.trim());
+}
+
+/**
+ * Enriches Microsoft Store search hits with play history (numeric XboxTitleId for playtime,
+ * achievements, lastPlayed, and fallback art) while keeping the Store result's productId and
+ * high-resolution hydrated Display Catalog artwork.
+ */
+export function enrichStoreResults(results: Game[], played: Game[]): Game[] {
+  const out: Array<{ game: Game; direct: boolean }> = [];
+  const indexByTitle = new Map<string, number>();
+
+  for (const hit of results) {
+    if (!hit.isGame) continue;
+    const hitTitle = hit.titleId.trim().toLowerCase();
+    const hitProduct = hit.productId?.trim().toLowerCase() ?? "";
+    const byTitle = played.find((g) => g.isGame && g.titleId.trim().toLowerCase() === hitTitle);
+    const byProduct =
+      !byTitle && hitProduct
+        ? played.find((g) => g.isGame && g.productId?.trim().toLowerCase() === hitProduct)
+        : undefined;
+    // Only fall back to exact name matching when the Store SKU lacks a numeric XboxTitleId
+    // (e.g. bundles like Halo MCC whose Display Catalog AlternateIds omit XboxTitleId).
+    const byName =
+      !byTitle && !byProduct && !isNumericTitleId(hit.titleId)
+        ? played.find((g) => g.isGame && g.name.localeCompare(hit.name, "en", { sensitivity: "base" }) === 0)
+        : undefined;
+    const known = byTitle ?? byProduct ?? byName;
+    const direct = !!(byTitle || byProduct);
+
+    const hydrated = !!hit.hero;
+    const merged: Game = known
+      ? {
+          ...known,
+          name: hit.name,
+          productId: hit.productId ?? known.productId,
+          isGamePass:
+            known.isGamePass === true || hit.isGamePass === true
+              ? true
+              : (known.isGamePass ?? hit.isGamePass),
+          cover: hydrated ? (hit.cover ?? known.cover) : (known.cover ?? hit.cover),
+          square: hydrated ? (hit.square ?? known.square) : (known.square ?? hit.square),
+          hero: hit.hero ?? known.hero,
+          logo: hydrated ? (hit.logo ?? known.logo) : (known.logo ?? hit.logo),
+          platforms: [...new Set([...known.platforms, ...hit.platforms])],
+          storePrice: hit.storePrice ?? known.storePrice,
+          storeKind: hit.storeKind ?? known.storeKind,
+        }
+      : hit;
+
+    const key = merged.titleId.trim().toLowerCase();
+    const existingIndex = indexByTitle.get(key);
+    if (existingIndex === undefined) {
+      indexByTitle.set(key, out.length);
+      out.push({ game: merged, direct });
+    } else if (direct && !out[existingIndex]!.direct) {
+      out[existingIndex] = { game: merged, direct };
+    }
+  }
+
+  return out.map((entry) => entry.game);
+}
+
+/** Filters Microsoft Store search results by item category and platform. */
+export function filterStoreGames(
+  games: Game[],
+  filter: StoreFilter,
+  platform: StorePlatform = "xbox",
+): Game[] {
+  const byKind = (() => {
+    switch (filter) {
+      case "all":
+        return games;
+      case "games":
+        return games.filter((g) => !g.storeKind || g.storeKind === "game");
+      case "gamesAndDlc":
+        return games.filter((g) => g.storeKind !== "consumable");
+      case "addons":
+        return games.filter((g) => g.storeKind === "dlc" || g.storeKind === "consumable");
+    }
+  })();
+  if (platform === "all") return byKind;
+  if (platform === "xbox") {
+    return byKind.filter((g) => !g.platforms.length || g.platforms.some((p) => p.startsWith("Xbox")));
+  }
+  return byKind.filter((g) => g.platforms.includes(platform));
+}
+
+export type GamePassTierSets = {
+  essential: ReadonlySet<string>;
+  premium: ReadonlySet<string>;
+  ultimate: ReadonlySet<string>;
+};
+
+/** Lowest Game Pass tier that includes `game`, or `"gamePass"` fallback when tier lists lack its id. */
+export function lowestGamePassTier(game: Game, sets: GamePassTierSets): GamePassBadge | null {
+  const pid = game.productId?.trim().toLowerCase();
+  if (pid) {
+    if (sets.essential.has(pid)) return "essential";
+    if (sets.premium.has(pid)) return "premium";
+    if (sets.ultimate.has(pid)) return "ultimate";
+  }
+  return game.isGamePass ? "gamePass" : null;
+}
+
+export function gamePassBadgeLabel(badge: GamePassBadge): string {
+  switch (badge) {
+    case "essential":
+      return "Essential";
+    case "premium":
+      return "Premium";
+    case "ultimate":
+      return "Ultimate";
+    case "gamePass":
+      return "Game Pass";
+  }
+}
+
+export function gamePassFullLabel(badge: GamePassBadge): string {
+  switch (badge) {
+    case "essential":
+      return "Game Pass Essential";
+    case "premium":
+      return "Game Pass Premium";
+    case "ultimate":
+      return "Game Pass Ultimate";
+    case "gamePass":
+      return "Game Pass";
   }
 }

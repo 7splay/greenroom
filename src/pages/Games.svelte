@@ -10,11 +10,14 @@
   import {
     DEFAULT_QUERY,
     filterGames,
+    filterStoreGames,
     isFiltered,
     PLATFORMS,
     SOURCE_CHIPS,
     summarize,
     type GameSort,
+    type StoreFilter,
+    type StorePlatform,
   } from "../lib/games";
   import { games } from "../lib/games.svelte";
   import { GAMES_ART_PRELOAD, warmImages } from "../lib/images";
@@ -50,23 +53,40 @@
     ["achievements", "Achievements"],
   ];
 
+  const STORE_FILTERS: Array<[StoreFilter, string]> = [
+    ["gamesAndDlc", "Games & DLCs"],
+    ["games", "Games only"],
+    ["all", "All store items"],
+    ["addons", "DLCs & add-ons"],
+  ];
+
+  const STORE_PLATFORMS: Array<[StorePlatform, string]> = [
+    ["xbox", "All Xbox"],
+    ["Xbox Series", "Xbox Series"],
+    ["Xbox One", "Xbox One"],
+    ["PC", "PC"],
+    ["all", "All platforms"],
+  ];
+
   const STEP = GAMES_ART_PRELOAD;
   let limit = $state(STEP);
   const storeMode = $derived(games.searchingStore);
   const library = $derived(games.libraryItems);
   const libraryShown = $derived(filterGames(library, games.query, games.playtime));
-  const shown = $derived(storeMode ? games.storeResults : libraryShown);
-  const visible = $derived(shown.slice(0, limit));
+  const storeShown = $derived(filterStoreGames(games.storeItems, games.storeFilter, games.storePlatform));
+  const storeHidden = $derived(games.storeItems.length - storeShown.length);
+  const shown = $derived(storeMode ? storeShown : libraryShown);
+  const visible = $derived(storeMode ? shown : shown.slice(0, limit));
   const summary = $derived(summarize(shown, games.playtime));
   const filtered = $derived(isFiltered(games.query));
   const catalogLoading = $derived(
-    storeMode ? games.storeLoading && !games.storeResults.length : games.catalogLoading,
+    storeMode ? games.storeLoading && !games.storeItems.length : games.catalogLoading,
   );
   const catalogFailed = $derived(
-    storeMode ? games.storeFailed && !games.storeResults.length : games.catalogFailed,
+    storeMode ? games.storeFailed && !games.storeItems.length : games.catalogFailed,
   );
   const catalogReady = $derived(
-    storeMode ? !games.storeLoading || games.storeResults.length > 0 : games.catalogReady,
+    storeMode ? !games.storeLoading || games.storeItems.length > 0 : games.catalogReady,
   );
   // Game Pass pages only when a Game Pass chip is on — Played alone never pulls the catalog.
   const canShowMore = $derived(!storeMode && (limit < shown.length || games.hasMoreGamePass));
@@ -220,7 +240,30 @@
     </button>
   </PageHeader>
 
-  {#if !storeMode}
+  {#if storeMode}
+    <div class="filters">
+      <label class="field">
+        <Icon name="filter" size={16} />
+        <select
+          class="select"
+          value={games.storeFilter}
+          aria-label="Store item type"
+          onchange={(e) => games.setStoreFilter((e.currentTarget as HTMLSelectElement).value as StoreFilter)}
+        >
+          {#each STORE_FILTERS as [value, label] (value)}<option {value}>{label}</option>{/each}
+        </select>
+      </label>
+      <select
+        class="select"
+        value={games.storePlatform}
+        aria-label="Store platform"
+        onchange={(e) =>
+          games.setStorePlatform((e.currentTarget as HTMLSelectElement).value as StorePlatform)}
+      >
+        {#each STORE_PLATFORMS as [value, label] (value)}<option {value}>{label}</option>{/each}
+      </select>
+    </div>
+  {:else}
     <div class="sources" role="group" aria-label="Library sources">
       {#each SOURCE_CHIPS as chip (chip.key)}
         {@const count = games.sourceCount(chip.key)}
@@ -267,12 +310,15 @@
         <Icon name="games" size={16} />
         {#if storeMode}
           <b>{shown.length}</b> store result{shown.length === 1 ? "" : "s"}
+          {#if storeHidden > 0}<span class="muted"> · {storeHidden} filtered out</span>{/if}
           {#if games.storeLoading}<span class="muted"> · searching…</span>{/if}
-        {:else}
+        {:else if games.availableCount > shown.length}
+          <b>{shown.length}</b> of {games.availableCount.toLocaleString("en-US")} available
+          {#if games.gamePassHydrating}<span class="muted"> · loading…</span>{/if}
+        {:else if visible.length < shown.length}
           <b>{visible.length}</b> of {shown.length}
-          {#if games.availableCount > shown.length}
-            · {games.availableCount.toLocaleString("en-US")} available
-          {/if}
+        {:else}
+          <b>{shown.length}</b>
           {#if games.gamePassHydrating}<span class="muted"> · loading…</span>{/if}
         {/if}
       </span>
@@ -309,8 +355,21 @@
       <Icon name="games" size={40} />
       <h2>{storeMode || filtered ? "No matches" : "No games"}</h2>
       {#if storeMode}
-        <p>Try another name. Open a result to install it on a console.</p>
-        <button class="btn" onclick={clear}>Clear search</button>
+        {#if storeHidden > 0}
+          <p>{storeHidden} item{storeHidden === 1 ? "" : "s"} hidden by the current Store filters.</p>
+          <button
+            class="btn"
+            onclick={() => {
+              games.setStoreFilter("all");
+              games.setStorePlatform("all");
+            }}
+          >
+            Show all store items
+          </button>
+        {:else}
+          <p>Try another name. Open a result to install it on a console.</p>
+          <button class="btn" onclick={clear}>Clear search</button>
+        {/if}
       {:else if filtered}
         <button class="btn" onclick={clear}>Clear filters</button>
       {:else if games.query.sources.installed && !games.query.sources.played}
@@ -320,13 +379,13 @@
   {:else if games.layout === "grid"}
     <div class="grid">
       {#each visible as game (game.titleId)}
-        <GameTile {game} minutes={games.playtime[game.titleId]} {onopen} />
+        <GameTile {game} minutes={games.playtime[game.titleId]} gpTier={games.gamePassTier(game)} {onopen} />
       {/each}
     </div>
   {:else}
     <div class="list">
       {#each visible as game (game.titleId)}
-        <GameRow {game} minutes={games.playtime[game.titleId]} {onopen} />
+        <GameRow {game} minutes={games.playtime[game.titleId]} gpTier={games.gamePassTier(game)} {onopen} />
       {/each}
     </div>
   {/if}
@@ -351,10 +410,10 @@
     background: var(--raised);
     color: var(--muted);
     cursor: text;
-    border-bottom: 2px solid transparent;
   }
   .search:focus-within {
-    border-bottom-color: var(--green);
+    outline: 2px solid var(--green);
+    outline-offset: -2px;
   }
   .search input {
     flex: 1;
@@ -363,6 +422,9 @@
     background: transparent;
     color: var(--text);
     font: inherit;
+  }
+  .search input:focus-visible {
+    outline: none;
   }
   .sources {
     display: flex;

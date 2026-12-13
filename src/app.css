@@ -176,6 +176,22 @@ button {
   background: var(--green);
   color: #fff;
 }
+.chip.gp-essential {
+  background: #242424;
+  color: #dcdcdc;
+  border: 1px solid #3a3a3a;
+  border-left: 3px solid var(--green-bright);
+}
+.chip.gp-premium {
+  background: #163b16;
+  color: #a8eda8;
+  border: 1px solid #2b6b2b;
+}
+.chip.gp-ultimate,
+.chip.gp-gamePass {
+  background: var(--green);
+  color: #fff;
+}
 .chip.gold {
   background: var(--gold);
   color: #1a1400;

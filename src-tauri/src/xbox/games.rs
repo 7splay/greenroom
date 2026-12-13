@@ -101,6 +101,16 @@ pub struct AchievementSummary {
     pub total_gamerscore: i64,
 }
 
+/// Microsoft Store list price for a market (from Display Catalog `OrderManagementData.Price`).
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorePrice {
+    pub currency_code: String,
+    pub list_price: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msrp: Option<f64>,
+}
+
 /// What the UI gets for each title.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +131,12 @@ pub struct Game {
     pub completion: &'static str,
     /// Store product id (bigId) when known up front; used to install without a titlehub detail round-trip.
     pub product_id: Option<String>,
+    /// Purchase price in the configured store market (Store search / Game Pass hydrate only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_price: Option<StorePrice>,
+    /// Store item category: `"game"`, `"dlc"`, or `"consumable"` (Store search / catalog only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_kind: Option<&'static str>,
 }
 
 impl RawTitle {
@@ -191,8 +207,8 @@ impl RawTitle {
                 .as_deref()
                 .is_none_or(|k| k.eq_ignore_ascii_case("game")),
             // Portrait art first; tiles crop whatever comes back to 2:3.
-            cover: self.art(&["Poster", "BoxArt"], 360),
-            square: self.art(&["BoxArt", "FeaturePromotionalSquareArt", "Tile"], 160),
+            cover: self.art(&["Poster", "BrandedKeyArt", "BoxArt"], 480),
+            square: self.art(&["BoxArt", "FeaturePromotionalSquareArt", "Tile"], 240),
             hero: self.art(
                 &[
                     "SuperHeroArt",
@@ -218,6 +234,8 @@ impl RawTitle {
             completion,
             title_id,
             product_id: self.product_id.filter(|p| super::remote::valid_product_id(p)),
+            store_price: None,
+            store_kind: None,
         })
     }
 }
@@ -489,18 +507,22 @@ fn numeric(id: &str) -> bool {
 
 impl XboxService {
     /// Product ids for one Game Pass tier (SIGLS). No Xbox Live auth required.
-    pub async fn game_pass_ids(&self, tier: super::gamepass::GamePassTier) -> Result<Vec<String>> {
-        super::gamepass::game_pass_ids(self.http(), tier).await
+    pub async fn game_pass_ids(
+        &self,
+        tier: super::gamepass::GamePassTier,
+        market: &str,
+    ) -> Result<Vec<String>> {
+        super::gamepass::game_pass_ids(self.http(), tier, market).await
     }
 
     /// Hydrate a page of Game Pass product ids via Display Catalog.
-    pub async fn game_pass_products(&self, ids: &[String]) -> Result<Vec<Game>> {
-        super::gamepass::game_pass_products(self.http(), ids).await
+    pub async fn game_pass_products(&self, ids: &[String], market: &str) -> Result<Vec<Game>> {
+        super::gamepass::game_pass_products(self.http(), ids, market).await
     }
 
     /// Microsoft Store name search (any Xbox game, not just owned / Game Pass).
-    pub async fn search_store(&self, query: &str) -> Result<Vec<Game>> {
-        super::gamepass::search_store(self.http(), query).await
+    pub async fn search_store(&self, query: &str, market: &str) -> Result<Vec<Game>> {
+        super::gamepass::search_store(self.http(), query, market).await
     }
 
     pub async fn games(&self) -> Result<Vec<Game>> {
@@ -712,11 +734,11 @@ mod tests {
         let halo = &games[0];
         assert_eq!(
             halo.cover.as_deref(),
-            Some("https://store-images.s-microsoft.com/image/poster?w=360")
+            Some("https://store-images.s-microsoft.com/image/poster?w=480")
         );
         assert_eq!(
             halo.square.as_deref(),
-            Some("https://store-images.s-microsoft.com/image/box?w=160")
+            Some("https://store-images.s-microsoft.com/image/box?w=240")
         );
         assert_eq!(
             halo.hero.as_deref(),
@@ -736,7 +758,7 @@ mod tests {
         // No Poster: falls back to square BoxArt (the tile crops it to 2:3).
         assert_eq!(
             started.cover.as_deref(),
-            Some("https://store-images.s-microsoft.com/image/sq?w=360")
+            Some("https://store-images.s-microsoft.com/image/sq?w=480")
         );
     }
 

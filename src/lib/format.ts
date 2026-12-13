@@ -1,9 +1,37 @@
+import type { StorePrice } from "./api";
+
 /** Playtime: "45 min", "4.5 h", "124 h"; null when unknown. */
 export function formatPlaytime(minutes: number | null | undefined): string | null {
   if (minutes == null || minutes < 0) return null;
   if (minutes < 60) return `${minutes} min`;
   const hours = minutes / 60;
   return hours < 10 ? `${hours.toFixed(1)} h` : `${Math.round(hours).toLocaleString("en-US")} h`;
+}
+
+/** Microsoft Store price for the configured market; "Free" when list and MSRP are zero. */
+export function formatStorePrice(price: StorePrice | null | undefined): string | null {
+  if (!price) return null;
+  if (price.listPrice === 0 && (!price.msrp || price.msrp === 0)) return "Free";
+  if (!price.currencyCode) return null;
+  const fractionDigits = Number.isInteger(price.listPrice) ? 0 : 2;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: price.currencyCode,
+    maximumFractionDigits: fractionDigits,
+    minimumFractionDigits: fractionDigits,
+  }).format(price.listPrice);
+}
+
+/** Original MSRP when the list price is lower (sale). */
+export function formatStoreMsrp(price: StorePrice | null | undefined): string | null {
+  if (!price?.currencyCode || !price.msrp || price.msrp <= price.listPrice + 0.001) return null;
+  const fractionDigits = Number.isInteger(price.msrp) ? 0 : 2;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: price.currencyCode,
+    maximumFractionDigits: fractionDigits,
+    minimumFractionDigits: fractionDigits,
+  }).format(price.msrp);
 }
 
 /** Clip length: "1:15". */

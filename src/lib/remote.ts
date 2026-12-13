@@ -1,4 +1,4 @@
-import type { Console, Game, InstalledApp, OperationStatus, RemoteAction } from "./api";
+import type { Console, Game, InstalledApp, InstallEvent, OperationStatus, RemoteAction } from "./api";
 import { formatBytes, powerLabel } from "./format";
 import type { PadAction } from "./gamepad";
 import { defaultBindings, formatKeyCode, resolveRemoteAction, type KeyBindings } from "./keymap";
@@ -145,6 +145,16 @@ export function installPrompt(gameName: string, consoleName: string) {
   };
 }
 
+/** Confirmation text for cancelling an active or queued download on a console. */
+export function cancelInstallPrompt(gameName: string, consoleName: string) {
+  return {
+    title: `Cancel ${gameName} download?`,
+    body: `This stops and removes the download from ${consoleName}.`,
+    action: "Cancel download",
+    danger: true,
+  };
+}
+
 type PollOptions = {
   tries?: number;
   delayMs?: number;
@@ -169,4 +179,105 @@ export async function pollOperation(
     if (status.state !== "pending") return status;
   }
   return { state: "pending", message: null };
+}
+
+const FINISHED_STATES = new Set(["completed", "installed", "canceled", "cancelled"]);
+
+function eventTimeMs(value: string | null): number {
+  if (!value) return 0;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Keeps only active install/download events from xccs `installEvents`.
+ * Deduplicates by product/instance using the latest event first so a newer
+ * `Completed` or `UninstallCompleted` entry supersedes an older `InstallStarted`.
+ */
+export function activeInstalls(events: InstallEvent[]): InstallEvent[] {
+  const latest = new Map<string, InstallEvent>();
+  for (const event of events) {
+    const key = (event.productId ?? event.instanceId ?? event.name).trim().toLowerCase();
+    if (!key) continue;
+    const existing = latest.get(key);
+    if (!existing || eventTimeMs(event.eventTime) > eventTimeMs(existing.eventTime)) {
+      latest.set(key, event);
+    }
+  }
+  return [...latest.values()].filter((event) => {
+    const kind = event.eventType.toLowerCase();
+    const state = (event.transferState ?? "").trim().toLowerCase();
+    if (kind.includes("uninstall") || kind.includes("completed")) return false;
+    if (state && FINISHED_STATES.has(state)) return false;
+    return true;
+  });
+}
+
+/** Concise plain-English progress line for an active console download. */
+function installStateLabel(event: InstallEvent): string {
+  const rawState = (event.transferState ?? "").trim();
+  const lower = rawState.toLowerCase();
+  const readyToStart =
+    event.readyToPlayBytes != null &&
+    event.readyToPlayBytes > 0 &&
+    event.streamedBytes != null &&
+    event.streamedBytes >= event.readyToPlayBytes &&
+    (event.totalBytes == null || event.streamedBytes < event.totalBytes);
+
+  const activeTransfer =
+    !lower ||
+    lower === "downloading" ||
+    lower === "installing" ||
+    lower === "running" ||
+    lower === "active" ||
+    lower === "inprogress";
+  if (readyToStart && activeTransfer) {
+    return "Ready to start";
+  }
+  if (lower === "downloading" || lower === "running" || lower === "active" || lower === "inprogress") {
+    return "Downloading";
+  }
+  if (lower === "queued" || lower === "pending") return "Queued";
+  if (lower === "paused") return "Paused";
+  return rawState || "Installing";
+}
+
+export function installStatusText(event: InstallEvent): string {
+  const parts = [installStateLabel(event)];
+  if (event.progress != null && Number.isFinite(event.progress)) {
+    parts.push(`${Math.round(Math.max(0, Math.min(1, event.progress)) * 100)}%`);
+  }
+  if (event.streamedBytes != null && event.totalBytes != null && event.totalBytes > 0) {
+    const done = formatBytes(event.streamedBytes);
+    const total = formatBytes(event.totalBytes);
+    if (done && total) parts.push(`${done} / ${total}`);
+  }
+  return parts.join(" · ");
+}
+
+/** Finds an active console download matching a game's product id or numeric title id. */
+export function findActiveInstallForGame(
+  events: InstallEvent[],
+  productId: string | null,
+  titleId: string,
+): InstallEvent | null {
+  const pid = productId?.trim().toLowerCase() ?? "";
+  const tid = titleId.trim().toLowerCase();
+  return (
+    activeInstalls(events).find((ev) => {
+      const evPid = ev.productId?.trim().toLowerCase() ?? "";
+      const evTid = ev.titleId?.trim().toLowerCase() ?? "";
+      return (!!pid && evPid === pid) || (!!tid && evTid === tid);
+    }) ?? null
+  );
+}
+
+/** Short label for the GameDetail install button while a game is queued or downloading. */
+export function installButtonText(event: InstallEvent, consoleName: string): string {
+  const label = installStateLabel(event);
+  const pct =
+    event.progress != null && Number.isFinite(event.progress)
+      ? ` · ${Math.round(Math.max(0, Math.min(1, event.progress)) * 100)}%`
+      : "";
+  return `${label} on ${consoleName}${pct}`;
 }

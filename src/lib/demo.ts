@@ -3,7 +3,17 @@
  * without signing in. Never used in release builds.
  */
 import type { InvokeArgs } from "@tauri-apps/api/core";
-import type { Achievement, Capture, Console, Game, InstalledApp, PageCursor, Profile, Settings } from "./api";
+import type {
+  Achievement,
+  Capture,
+  Console,
+  Game,
+  InstalledApp,
+  InstallEvent,
+  PageCursor,
+  Profile,
+  Settings,
+} from "./api";
 import { defaultKeymap, parseKeymap } from "./keymap";
 
 const HUES = [118, 200, 28, 280, 350, 170, 45, 220, 90, 320, 10, 250];
@@ -219,11 +229,36 @@ const APPS: InstalledApp[] = GAMES.slice(0, 8).map((g, i) => ({
 
 const PROFILE: Profile = { gamertag: "GreenroomDemo", gamerscore: 48210, gamerpic: art("G", 118, 128, 128) };
 
+const DEMO_INSTALLS: InstallEvent[] = [
+  {
+    eventType: "InstallStarted",
+    eventTime: new Date().toISOString(),
+    productId: "9NGPASS1",
+    instanceId: "{DE000000-0000-0000-0000-000000000001}#INSTALL-1",
+    titleId: "GP9001",
+    name: "Clockwork Guardians",
+    totalBytes: 48e9,
+    streamedBytes: 18e9,
+    readyToPlayBytes: 16e9,
+    transferState: "Downloading",
+    progress: 18 / 48,
+  },
+];
+
+function demoStoreMarket(): string {
+  try {
+    return globalThis.localStorage?.getItem("greenroom.storeMarket") || "US";
+  } catch {
+    return "US";
+  }
+}
+
 const settings: Settings = {
   version: "0.1.0-demo",
   downloadDirectory: "~/Downloads",
   customDownloadDirectory: false,
   dataDirectory: "~/.local/share/io.github.7splay.Greenroom",
+  storeMarket: demoStoreMarket(),
 };
 
 const wait = <T>(value: T, ms = 250) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
@@ -255,8 +290,42 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     }
     case "remote_command":
     case "launch_app":
-    case "install_app":
       return respond({ opId: "demo-op" }, 120);
+    case "install_app": {
+      const pid = String(args.productId ?? "");
+      const match = [...GAMES, ...GAME_PASS].find((g) => g.productId === pid);
+      if (match && !DEMO_INSTALLS.some((e) => e.productId === pid)) {
+        DEMO_INSTALLS.unshift({
+          eventType: "InstallStarted",
+          eventTime: new Date().toISOString(),
+          productId: pid,
+          instanceId: `{DE000000-0000-0000-0000-000000000001}#${pid}`,
+          titleId: match.titleId,
+          name: match.name,
+          totalBytes: 36e9,
+          streamedBytes: 2e9,
+          readyToPlayBytes: 12e9,
+          transferState: "Downloading",
+          progress: 2 / 36,
+        });
+      }
+      return respond({ opId: "demo-op" }, 120);
+    }
+    case "install_events": {
+      // Advance demo downloads slightly on each poll so the progress bar moves live.
+      for (const item of DEMO_INSTALLS) {
+        if (item.totalBytes && item.streamedBytes != null && item.streamedBytes < item.totalBytes) {
+          item.streamedBytes = Math.min(item.totalBytes, item.streamedBytes + 2.5e9);
+          item.progress = item.streamedBytes / item.totalBytes;
+          item.eventTime = new Date().toISOString();
+          if (item.streamedBytes >= item.totalBytes) item.transferState = "Completed";
+        }
+      }
+      return respond(
+        DEMO_INSTALLS.map((e) => ({ ...e })),
+        120,
+      );
+    }
     case "remote_status":
       return respond({ state: "succeeded", message: null });
     case "uninstall_app": {
@@ -293,7 +362,18 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       const hits = [...GAMES, ...GAME_PASS]
         .filter((g) => !q || g.name.toLowerCase().includes(q))
         .slice(0, 12)
-        .map((g) => ({ ...g, productId: g.productId ?? `9SEARCH${g.titleId}` }));
+        .map((g, i) => ({
+          ...g,
+          productId: g.productId ?? `9SEARCH${g.titleId}`,
+          storeKind: (i % 5 === 4 ? "consumable" : i % 4 === 3 ? "dlc" : "game") as
+            "game" | "dlc" | "consumable",
+          storePrice:
+            i % 4 === 0
+              ? { currencyCode: "USD", listPrice: 0, msrp: 0 }
+              : i % 3 === 0
+                ? { currencyCode: "USD", listPrice: 19.99, msrp: 59.99 }
+                : { currencyCode: "USD", listPrice: 14.99, msrp: 14.99 },
+        }));
       return respond(hits, 200);
     }
     case "playtime":
@@ -349,7 +429,26 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     case "settings":
     case "choose_download_directory":
     case "reset_download_directory":
-      return respond(settings);
+      return respond({ ...settings });
+    case "set_store_market": {
+      const market = String(args.market ?? "US")
+        .trim()
+        .toUpperCase();
+      settings.storeMarket = market || "US";
+      try {
+        globalThis.localStorage?.setItem("greenroom.storeMarket", settings.storeMarket);
+      } catch {
+        // Ignore storage errors in demo mode.
+      }
+      return respond({ ...settings }, 80);
+    }
+    case "open_store_page": {
+      const pid = String(args.productId ?? "").trim();
+      if (/^[A-Za-z0-9]{1,32}$/.test(pid)) {
+        globalThis.open?.(`https://www.xbox.com/en-US/games/store/_/${pid}`, "_blank", "noopener,noreferrer");
+      }
+      return respond(undefined, 0);
+    }
     case "copy_redacted_log":
       return respond(0);
     case "sign_out":

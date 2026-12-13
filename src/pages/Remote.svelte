@@ -9,6 +9,7 @@
     isCommandError,
     type Console,
     type InstalledApp,
+    type InstallEvent,
     type RemoteAction,
   } from "../lib/api";
   import { formatBytes, powerLabel, relativeTime } from "../lib/format";
@@ -16,8 +17,11 @@
   import { formatKeyCode, formatShortKeyCode, type ControlAction } from "../lib/keymap";
   import { keymap } from "../lib/keymap.svelte";
   import {
+    activeInstalls,
+    cancelInstallPrompt,
     installedArt,
     installedLastPlayed,
+    installStatusText,
     manageBlocked,
     mapInput,
     pollOperation,
@@ -38,6 +42,7 @@
   let busy = $state<string | null>(null);
   let lastError = $state("");
   let apps = $state<InstalledApp[]>([]);
+  let installs = $state<InstallEvent[]>([]);
   let appsLoading = $state(false);
   let appsLoaded = $state(false);
   let appsError = $state("");
@@ -128,12 +133,26 @@
     return status.state;
   }
 
+  async function loadInstallEvents() {
+    if (!enabled) return;
+    try {
+      const hadActive = installs.length > 0;
+      const events = await api.installEvents(device.id);
+      if (closed) return;
+      installs = activeInstalls(events);
+      if (hadActive && installs.length === 0 && !appsLoading) void loadApps();
+    } catch (error) {
+      void api.log(`install events unavailable: ${errorText(error)}`);
+    }
+  }
+
   async function loadApps() {
     if (appsLoading) return;
     // Load title history so installed rows get cover art and real lastPlayed timestamps.
     games.ensurePlayed();
     appsLoading = true;
     appsError = "";
+    void loadInstallEvents();
     try {
       const list = await api.installedApps(device.id);
       const now = Date.now();
@@ -194,12 +213,45 @@
     }
   }
 
+  async function cancelDownload(ev: InstallEvent) {
+    const instanceId = ev.instanceId;
+    if (!instanceId || busy || blocked) return;
+    if (!(await app.confirm(cancelInstallPrompt(ev.name, device.name)))) return;
+    busy = `cancel:${instanceId}`;
+    removing = instanceId;
+    try {
+      const sent = await api.uninstallApp(device.id, instanceId);
+      const result = sent.opId ? await waitFor(sent.opId, 20) : "pending";
+      if (result === "failed") return;
+      installs = installs.filter((item) => item.instanceId !== instanceId);
+      app.notify(
+        result === "succeeded"
+          ? `Canceled ${ev.name} download on ${device.name}.`
+          : `Cancel sent to ${device.name}.`,
+      );
+      void loadInstallEvents();
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      busy = null;
+      removing = null;
+    }
+  }
+
   $effect(() => {
     // One automatic try; after a failure the user retries from the tab.
     if (tab === "apps" && !appsLoaded && !appsLoading && !appsError && enabled) {
       games.ensure();
       void loadApps();
     }
+  });
+
+  $effect(() => {
+    if (tab !== "apps" || !enabled || !installs.length) return;
+    const timer = setInterval(() => {
+      if (!closed) void loadInstallEvents();
+    }, 5_000);
+    return () => clearInterval(timer);
   });
 
   $effect(() => {
@@ -604,7 +656,7 @@
           <span class="error-text">Couldn't load installed games.</span>
           <button class="btn" onclick={loadApps}>Try again</button>
         </div>
-      {:else if !apps.length}
+      {:else if !apps.length && !installs.length}
         <div class="bar">
           <button class="btn icon-only" title="Refresh" disabled={appsLoading} onclick={loadApps}>
             {#if appsLoading}<div class="spinner small-spin"></div>{:else}<Icon
@@ -624,43 +676,84 @@
           </button>
           <span class="muted">{appsLoading ? "Refreshing…" : "Sorted by last used"}</span>
         </div>
-        <ul class="apps">
-          {#each apps as item (item.productId ?? item.titleId ?? item.name)}
-            <li>
-              <div class="app-icon">
-                <Cover src={installedArt(item, games.items)} placeholder="games" />
-              </div>
-              <div class="text">
-                <strong>{item.name}</strong>
-                <span class="sub">{appMeta(item)}</span>
-              </div>
-              <button
-                class="btn"
-                title={awake ? undefined : "Turn on the console to launch"}
-                disabled={!awake || !item.productId || !!busy}
-                onclick={() => launch(item)}
-              >
-                <Icon name="play" size={15} /> Launch
-              </button>
-              <button
-                class="btn icon-only"
-                title={removing === item.instanceId
-                  ? "Uninstalling…"
-                  : (blocked ??
-                    (item.instanceId ? `Uninstall ${item.name}` : "This game can't be uninstalled remotely"))}
-                aria-label={`Uninstall ${item.name}`}
-                disabled={!!blocked || !item.instanceId || !!busy}
-                aria-busy={removing === item.instanceId}
-                onclick={() => uninstall(item)}
-              >
-                {#if removing === item.instanceId}<div class="spinner small-spin"></div>{:else}<Icon
-                    name="trash"
-                    size={16}
-                  />{/if}
-              </button>
-            </li>
-          {/each}
-        </ul>
+        {#if installs.length}
+          <section class="queue" aria-label="Active downloads">
+            <h2 class="queue-title">Downloading ({installs.length})</h2>
+            <ul class="apps">
+              {#each installs as ev (ev.productId ?? ev.instanceId ?? ev.name)}
+                <li class="queue-row">
+                  <div class="text">
+                    <strong>{ev.name}</strong>
+                    <span class="sub">{installStatusText(ev)}</span>
+                    {#if ev.progress != null}
+                      <div class="progress queue-progress" aria-hidden="true">
+                        <span style:width={`${Math.round(ev.progress * 100)}%`}></span>
+                      </div>
+                    {/if}
+                  </div>
+                  {#if ev.instanceId}
+                    <button
+                      class="btn icon-only"
+                      title={removing === ev.instanceId
+                        ? "Cancelling…"
+                        : (blocked ?? `Cancel ${ev.name} download`)}
+                      aria-label={`Cancel ${ev.name} download`}
+                      disabled={!!busy || !!blocked}
+                      onclick={() => cancelDownload(ev)}
+                    >
+                      {#if removing === ev.instanceId}
+                        <div class="spinner small-spin"></div>
+                      {:else}
+                        <Icon name="close" size={16} />
+                      {/if}
+                    </button>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
+        {#if apps.length}
+          <ul class="apps">
+            {#each apps as item (item.productId ?? item.titleId ?? item.name)}
+              <li>
+                <div class="app-icon">
+                  <Cover src={installedArt(item, games.items)} placeholder="games" />
+                </div>
+                <div class="text">
+                  <strong>{item.name}</strong>
+                  <span class="sub">{appMeta(item)}</span>
+                </div>
+                <button
+                  class="btn"
+                  title={awake ? undefined : "Turn on the console to launch"}
+                  disabled={!awake || !item.productId || !!busy}
+                  onclick={() => launch(item)}
+                >
+                  <Icon name="play" size={15} /> Launch
+                </button>
+                <button
+                  class="btn icon-only"
+                  title={removing === item.instanceId
+                    ? "Uninstalling…"
+                    : (blocked ??
+                      (item.instanceId
+                        ? `Uninstall ${item.name}`
+                        : "This game can't be uninstalled remotely"))}
+                  aria-label={`Uninstall ${item.name}`}
+                  disabled={!!blocked || !item.instanceId || !!busy}
+                  aria-busy={removing === item.instanceId}
+                  onclick={() => uninstall(item)}
+                >
+                  {#if removing === item.instanceId}<div class="spinner small-spin"></div>{:else}<Icon
+                      name="trash"
+                      size={16}
+                    />{/if}
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
       {/if}
     {/if}
   </div>
@@ -1060,6 +1153,24 @@
     flex-direction: column;
     gap: 2px;
     max-width: 900px;
+  }
+  .queue {
+    margin-bottom: 16px;
+  }
+  .queue-title {
+    margin: 0 0 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .queue-row {
+    padding: 10px 14px;
+  }
+  .queue-progress {
+    margin-top: 8px;
+    border-radius: 2px;
   }
   .apps li {
     display: flex;

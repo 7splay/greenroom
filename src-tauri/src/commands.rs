@@ -8,7 +8,7 @@ use crate::xbox::captures::{Capture, CaptureChunk, CaptureKind, PageCursor};
 use crate::xbox::consoles::Console;
 use crate::xbox::games::{Achievement, Game, TitleDetail};
 use crate::xbox::profile::Profile;
-use crate::xbox::remote::{CommandSent, InstalledApp, OperationStatus};
+use crate::xbox::remote::{CommandSent, InstallEvent, InstalledApp, OperationStatus};
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
 use std::path::PathBuf;
@@ -281,19 +281,36 @@ fn parse_game_pass_tier(tier: &str) -> Result<crate::xbox::gamepass::GamePassTie
 /// Product ids for one Game Pass tier (fast SIGLS count; no product art yet).
 #[tauri::command]
 pub async fn game_pass_ids(state: State<'_, AppState>, tier: String) -> Result<Vec<String>> {
-    state.service.game_pass_ids(parse_game_pass_tier(&tier)?).await
+    let market = state.config().store_market();
+    state
+        .service
+        .game_pass_ids(parse_game_pass_tier(&tier)?, market)
+        .await
 }
 
 /// Hydrate a page of Game Pass product ids into library rows.
 #[tauri::command]
 pub async fn game_pass_products(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<Game>> {
-    state.service.game_pass_products(&ids).await
+    let market = state.config().store_market();
+    state.service.game_pass_products(&ids, market).await
 }
 
-/// Microsoft Store search — returns installable games (product id) for any title name.
+/// Microsoft Store search: returns installable games (product id) for any title name.
 #[tauri::command]
 pub async fn search_store(state: State<'_, AppState>, query: String) -> Result<Vec<Game>> {
-    state.service.search_store(&query).await
+    let market = state.config().store_market();
+    state.service.search_store(&query, market).await
+}
+
+/// Opens a product's Microsoft / Xbox Store page in the default browser for the configured market.
+#[tauri::command]
+pub fn open_store_page(app: AppHandle, state: State<'_, AppState>, product_id: String) -> Result<()> {
+    let market = state.config().store_market();
+    let url = crate::xbox::gamepass::store_page_url(&product_id, market)
+        .ok_or_else(|| Error::msg("This game has no Microsoft Store page."))?;
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|_| Error::msg("Could not open the Microsoft Store page."))
 }
 
 /// Minutes played per title id; titles without stats are missing from the map.
@@ -327,6 +344,7 @@ pub struct Settings {
     pub download_directory: String,
     pub custom_download_directory: bool,
     pub data_directory: String,
+    pub store_market: String,
 }
 
 fn settings_of(app: &AppHandle, state: &AppState) -> Settings {
@@ -339,6 +357,7 @@ fn settings_of(app: &AppHandle, state: &AppState) -> Settings {
             .into_owned(),
         custom_download_directory: config.download_directory.is_some(),
         data_directory: state.service.store().dir().to_string_lossy().into_owned(),
+        store_market: config.store_market().to_string(),
     }
 }
 
@@ -380,6 +399,17 @@ pub fn reset_download_directory(app: AppHandle, state: State<'_, AppState>) -> R
     config.download_directory = None;
     state.save_config(config)?;
     log::write("settings: download folder reset");
+    Ok(settings_of(&app, &state))
+}
+
+#[tauri::command]
+pub fn set_store_market(app: AppHandle, state: State<'_, AppState>, market: String) -> Result<Settings> {
+    let valid = crate::xbox::gamepass::valid_market(&market)
+        .ok_or_else(|| Error::msg("Unsupported Store region."))?;
+    let mut config = state.config();
+    config.store_market = Some(valid.to_string());
+    state.save_config(config)?;
+    log::write(format!("settings: store market set to {valid}"));
     Ok(settings_of(&app, &state))
 }
 
@@ -432,6 +462,11 @@ pub async fn remote_status(
 #[tauri::command]
 pub async fn installed_apps(state: State<'_, AppState>, device_id: String) -> Result<Vec<InstalledApp>> {
     state.service.installed_apps(&device_id).await
+}
+
+#[tauri::command]
+pub async fn install_events(state: State<'_, AppState>, device_id: String) -> Result<Vec<InstallEvent>> {
+    state.service.install_events(&device_id).await
 }
 
 #[tauri::command]

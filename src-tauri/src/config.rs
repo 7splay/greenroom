@@ -34,6 +34,8 @@ pub struct Config {
     pub download_directory: Option<String>,
     /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
     pub ui_version: Option<String>,
+    /// Store / Game Pass market code (two-letter ISO code, e.g. "US", "GB", "DE").
+    pub store_market: Option<String>,
     /// Default size/position remembered for Remote Play windows.
     pub stream_window: Option<WindowBounds>,
     /// Per-console size/position remembered for Remote Play windows.
@@ -77,5 +79,27 @@ impl Config {
     pub fn set_stream_bounds(&mut self, console_id: &str, bounds: WindowBounds) {
         self.stream_window = Some(bounds);
         self.stream_windows.insert(console_id.to_string(), bounds);
+    }
+
+    pub fn store_market(&self) -> &'static str {
+        self.store_market
+            .as_deref()
+            .and_then(crate::xbox::gamepass::valid_market)
+            .unwrap_or(crate::xbox::gamepass::DEFAULT_MARKET)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_market_defaults_to_us_and_normalizes_valid_codes() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.store_market(), "US");
+        cfg.store_market = Some("gb".into());
+        assert_eq!(cfg.store_market(), "GB");
+        cfg.store_market = Some("invalid".into());
+        assert_eq!(cfg.store_market(), "US");
     }
 }

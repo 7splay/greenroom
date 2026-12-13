@@ -1,10 +1,13 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import CaptureGrid from "../components/CaptureGrid.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import {
+    achievementDescription,
     arrangeAchievements,
+    isSecretHidden,
     progressText,
     rarityLabel,
     type AchievementFilter,
@@ -17,12 +20,24 @@
     type Achievement,
     type Console,
     type Game,
+    type InstalledApp,
+    type InstallEvent,
     type TitleDetail,
   } from "../lib/api";
   import { captures } from "../lib/captures.svelte";
-  import { formatDate, formatPlaytime, relativeTime } from "../lib/format";
+  import { formatDate, formatPlaytime, formatStoreMsrp, formatStorePrice, relativeTime } from "../lib/format";
+  import { gamePassFullLabel } from "../lib/games";
   import { games } from "../lib/games.svelte";
-  import { installPrompt, manageBlocked, pollOperation } from "../lib/remote";
+  import {
+    cancelInstallPrompt,
+    findActiveInstallForGame,
+    installButtonText,
+    installPrompt,
+    installStatusText,
+    manageBlocked,
+    pollOperation,
+    uninstallPrompt,
+  } from "../lib/remote";
   import { app } from "../lib/state.svelte";
 
   type Tab = "overview" | "achievements" | "captures";
@@ -38,49 +53,99 @@
   let filter = $state<AchievementFilter>("all");
   let sort = $state<AchievementSort>("default");
   let search = $state("");
-  let showSecrets = $state(false);
+  const revealedSecrets = new SvelteSet<string>();
   let limit = $state(PAGE);
   let selecting = $state(false);
   let backButton = $state<HTMLButtonElement>();
   let consoles = $state<Console[]>([]);
   let consolesRequested = false;
-  /** Console ids that already have this game installed. */
-  let installedOn = $state<Set<string>>(new Set());
+  /** Installed entry per console id when this game is already installed there. */
+  let installedOn = $state<Record<string, InstalledApp>>({});
+  /** Active download event per console id for this game. */
+  let activeDownloads = $state<Record<string, InstallEvent>>({});
+  /** Timestamps of local optimistic "Queued" entries while xccs catches up. */
+  const optimisticQueuedAt: Record<string, number> = {};
   let installedAppsLoaded = $state(false);
   let installStateLoading = $state(false);
   let installStateFailed = $state(false);
   let installing = $state<string | null>(null);
+  let removing = $state<string | null>(null);
   let closed = false;
 
   const productId = $derived(detail?.productId ?? game.productId ?? null);
-  // Consoles with remote features on; installs are queued even while they sleep.
+  const canInstallOnConsole = $derived(
+    game.platforms.length === 0 || game.platforms.some((p) => p.startsWith("Xbox")),
+  );
+  // Consoles with remote features on; installs/uninstalls work even while they sleep.
   const targets = $derived(consoles.filter((c) => c.remoteManagementEnabled));
-  const installTargets = $derived(targets.filter((c) => !installedOn.has(c.id)));
+  const hasActiveDownloads = $derived(Object.keys(activeDownloads).length > 0);
+
+  async function refreshInstallStateForTarget(targetId: string, pid: string) {
+    try {
+      const events = await api.installEvents(targetId);
+      if (closed) return;
+      const match = findActiveInstallForGame(events, pid, game.titleId);
+      if (match) {
+        delete optimisticQueuedAt[targetId];
+        activeDownloads = { ...activeDownloads, [targetId]: match };
+        return;
+      }
+      const queuedAt = optimisticQueuedAt[targetId];
+      if (queuedAt != null && Date.now() - queuedAt < 30_000) return;
+      delete optimisticQueuedAt[targetId];
+      if (activeDownloads[targetId]) {
+        const next = { ...activeDownloads };
+        delete next[targetId];
+        activeDownloads = next;
+        // Re-check installed list so a finished download marks this console as installed.
+        const apps = await api.installedApps(targetId).catch(() => null);
+        const found = apps?.find((item) => item.productId?.toLowerCase() === pid.toLowerCase());
+        if (!closed && found) {
+          installedOn = { ...installedOn, [targetId]: found };
+        }
+      }
+    } catch (error) {
+      void api.log(`install events unavailable console=${targetId}: ${errorText(error)}`);
+    }
+  }
 
   $effect(() => {
     // Wait for the detail so "installed" is matched against a real product id, not null.
     const pid = productId;
-    if (!pid || consolesRequested) return;
+    if (!pid || !canInstallOnConsole || consolesRequested) return;
     consolesRequested = true;
     installStateLoading = true;
     api
       .listConsoles()
       .then(async (list) => {
         consoles = list;
-        const checks = await Promise.all(
+        const nextDownloads: Record<string, InstallEvent> = {};
+        const nextInstalled: Record<string, InstalledApp> = {};
+        await Promise.all(
           list
             .filter((c) => c.remoteManagementEnabled)
             .map(async (target) => {
-              try {
-                const apps = await api.installedApps(target.id);
-                return apps.some((item) => item.productId === pid) ? target.id : null;
-              } catch (error) {
-                void api.log(`installed games unavailable console=${target.id}: ${errorText(error)}`);
-                return null;
+              const [apps, events] = await Promise.all([
+                api.installedApps(target.id).catch((error) => {
+                  void api.log(`installed games unavailable console=${target.id}: ${errorText(error)}`);
+                  return null;
+                }),
+                api.installEvents(target.id).catch((error) => {
+                  void api.log(`install events unavailable console=${target.id}: ${errorText(error)}`);
+                  return null;
+                }),
+              ]);
+              if (events) {
+                const match = findActiveInstallForGame(events, pid, game.titleId);
+                if (match) nextDownloads[target.id] = match;
               }
+              const found = apps?.find((item) => item.productId?.toLowerCase() === pid.toLowerCase());
+              if (found) nextInstalled[target.id] = found;
             }),
         );
-        installedOn = new Set(checks.filter((id): id is string => id !== null));
+        if (closed) return;
+        installedOn = nextInstalled;
+        activeDownloads = nextDownloads;
         installedAppsLoaded = true;
       })
       .catch((error) => {
@@ -90,8 +155,19 @@
       .finally(() => (installStateLoading = false));
   });
 
+  $effect(() => {
+    const pid = productId;
+    if (!pid || !hasActiveDownloads) return;
+    const ids = Object.keys(activeDownloads);
+    const timer = setInterval(() => {
+      if (closed) return;
+      for (const id of ids) void refreshInstallStateForTarget(id, pid);
+    }, 5_000);
+    return () => clearInterval(timer);
+  });
+
   async function install(target: Console) {
-    if (!productId || installing || manageBlocked(target)) return;
+    if (!productId || installing || manageBlocked(target) || activeDownloads[target.id]) return;
     if (!(await app.confirm(installPrompt(game.name, target.name)))) return;
     installing = target.id;
     try {
@@ -112,9 +188,27 @@
       if (status.state === "failed") {
         app.fail(status.message ?? `${target.name} couldn't queue the install.`);
       } else {
+        optimisticQueuedAt[target.id] = Date.now();
+        activeDownloads = {
+          ...activeDownloads,
+          [target.id]: {
+            eventType: "InstallStarted",
+            eventTime: new Date().toISOString(),
+            productId,
+            instanceId: null,
+            titleId: game.titleId,
+            name: game.name,
+            totalBytes: null,
+            streamedBytes: null,
+            readyToPlayBytes: null,
+            transferState: "Queued",
+            progress: null,
+          },
+        };
+        void refreshInstallStateForTarget(target.id, productId);
         app.notify(
           status.state === "succeeded"
-            ? `${game.name} is queued on ${target.name}. Check My games & apps › Manage › Queue on the console.`
+            ? `${game.name} is queued on ${target.name}.`
             : `Install sent to ${target.name}.`,
         );
       }
@@ -125,7 +219,73 @@
     }
   }
 
+  async function removeFromConsole(target: Console, instanceId: string, mode: "cancel" | "uninstall") {
+    if (!instanceId || installing || removing || manageBlocked(target)) return;
+    const installed = installedOn[target.id];
+    const prompt =
+      mode === "cancel"
+        ? cancelInstallPrompt(game.name, target.name)
+        : uninstallPrompt({ name: game.name, sizeBytes: installed?.sizeBytes ?? null }, target.name);
+    if (!(await app.confirm(prompt))) return;
+    removing = target.id;
+    try {
+      const sent = await api.uninstallApp(target.id, instanceId);
+      let status = { state: "pending" as "pending" | "succeeded" | "failed", message: null as string | null };
+      if (sent.opId) {
+        const opId = sent.opId;
+        try {
+          status = await pollOperation(() => api.remoteStatus(target.id, opId), {
+            tries: 20,
+            stopped: () => closed,
+          });
+        } catch (error) {
+          if (isCommandError(error) && error.kind !== "message") throw error;
+          void api.log(`uninstall status unavailable: ${errorText(error)}`);
+        }
+      }
+      if (status.state === "failed") {
+        app.fail(
+          status.message ??
+            (mode === "cancel"
+              ? `${target.name} couldn't cancel the download.`
+              : `${target.name} couldn't uninstall ${game.name}.`),
+        );
+      } else {
+        delete optimisticQueuedAt[target.id];
+        if (activeDownloads[target.id]) {
+          const next = { ...activeDownloads };
+          delete next[target.id];
+          activeDownloads = next;
+        }
+        if (installedOn[target.id]) {
+          const next = { ...installedOn };
+          delete next[target.id];
+          installedOn = next;
+        }
+        app.notify(
+          mode === "cancel"
+            ? status.state === "succeeded"
+              ? `Canceled ${game.name} download on ${target.name}.`
+              : `Cancel sent to ${target.name}.`
+            : status.state === "succeeded"
+              ? `Uninstalled ${game.name} from ${target.name}.`
+              : `Uninstall sent to ${target.name}.`,
+        );
+      }
+    } catch (error) {
+      app.fail(error);
+    } finally {
+      removing = null;
+    }
+  }
+
+  function openStore() {
+    if (!productId) return;
+    api.openStorePage(productId).catch(app.fail.bind(app));
+  }
+
   const minutes = $derived(games.playtime[game.titleId]);
+  const gpTier = $derived(games.gamePassTier(game));
   const gameCaptures = $derived(captures.forGame(game.titleId, game.name));
   const arranged = $derived(
     arrangeAchievements(achievements, filter, sort).filter((a) => {
@@ -142,8 +302,13 @@
       .slice(0, 4),
   );
 
+  const lockedSecrets = $derived(achievements.filter((a) => a.isSecret && !a.unlocked));
+  const allSecretsRevealed = $derived(
+    lockedSecrets.length > 0 && lockedSecrets.every((a) => revealedSecrets.has(a.id)),
+  );
+
   $effect(() => {
-    void [filter, sort, search, showSecrets];
+    void [filter, sort, search];
     limit = PAGE;
   });
 
@@ -191,12 +356,25 @@
   });
 
   function hiddenSecret(a: Achievement) {
-    return a.isSecret && !a.unlocked && !showSecrets;
+    return isSecretHidden(a, revealedSecrets);
   }
-  const describe = (a: Achievement) =>
-    hiddenSecret(a)
-      ? "Secret achievement. Keep playing to reveal it."
-      : ((a.unlocked ? a.description : (a.lockedDescription ?? a.description)) ?? "");
+  const describe = (a: Achievement) => achievementDescription(a, hiddenSecret(a));
+
+  function toggleSecret(id: string) {
+    if (revealedSecrets.has(id)) revealedSecrets.delete(id);
+    else revealedSecrets.add(id);
+  }
+
+  function toggleAllSecrets() {
+    if (allSecretsRevealed) {
+      revealedSecrets.clear();
+    } else {
+      for (const a of lockedSecrets) revealedSecrets.add(a.id);
+    }
+  }
+
+  const achievementTotal = $derived(game.achievements.total || achievements.length);
+  const achievementCurrent = $derived(achievements.length ? unlockedCount : game.achievements.current);
 
   const TABS: Array<[Tab, string]> = [
     ["overview", "Overview"],
@@ -228,7 +406,7 @@
         <h1>{game.name}</h1>
         <div class="chips">
           {#each game.platforms as platform (platform)}<span class="chip">{platform}</span>{/each}
-          {#if game.isGamePass}<span class="chip green">Game Pass</span>{/if}
+          {#if gpTier}<span class={`chip gp-${gpTier}`}>{gamePassFullLabel(gpTier)}</span>{/if}
           {#if game.completion === "completed"}<span class="chip gold">Completed</span>{/if}
         </div>
         <dl class="quick">
@@ -247,39 +425,105 @@
           <div>
             <dt>Achievements</dt>
             <dd>
-              {game.hasAchievements ? `${game.achievements.current} / ${game.achievements.total}` : "—"}
+              {game.hasAchievements
+                ? achievementTotal > 0
+                  ? `${achievementCurrent} / ${achievementTotal}`
+                  : `${achievementCurrent}`
+                : "—"}
             </dd>
           </div>
           <div>
             <dt>Last played</dt>
             <dd>{game.lastPlayed ? relativeTime(game.lastPlayed) : "—"}</dd>
           </div>
-        </dl>
-        {#if productId && installStateLoading}
-          <div class="install" aria-label="Checking console install status">
-            <div class="spinner small"></div>
-          </div>
-        {:else if productId && installedAppsLoaded && installTargets.length}
-          <div class="install">
-            {#each installTargets as target (target.id)}
-              <button
-                class="btn"
-                title={manageBlocked(target) ?? undefined}
-                disabled={!!installing || !!manageBlocked(target)}
-                onclick={() => install(target)}
-              >
-                {#if installing === target.id}
-                  <span class="spinner small"></span>
-                {:else}
-                  <Icon name="download" size={16} />
+          {#if game.storePrice}
+            <div>
+              <dt>Store price</dt>
+              <dd>
+                {formatStorePrice(game.storePrice)}
+                {#if formatStoreMsrp(game.storePrice)}
+                  <span class="was">{formatStoreMsrp(game.storePrice)}</span>
                 {/if}
-                Install on {target.name}
-              </button>
-            {/each}
-          </div>
-        {:else if productId && installStateFailed}
+              </dd>
+            </div>
+          {/if}
+        </dl>
+        {#if productId}
           <div class="install">
-            <span class="fine">Install status unavailable</span>
+            <button class="btn" onclick={openStore} title="Open in Microsoft Store">
+              <Icon name="external" size={16} /> Microsoft Store
+            </button>
+            {#if canInstallOnConsole}
+              {#if installStateLoading}
+                <div class="spinner small" aria-label="Checking console install status"></div>
+              {:else if installedAppsLoaded && targets.length}
+                {#each targets as target (target.id)}
+                  {@const active = activeDownloads[target.id]}
+                  {@const installed = installedOn[target.id]}
+                  {#if active}
+                    <div class="install-group">
+                      <span class="install-status" title={installStatusText(active)}>
+                        <Icon name="download" size={16} />
+                        <span>{installButtonText(active, target.name)}</span>
+                        {#if active.progress != null}
+                          <span
+                            class="install-bar"
+                            style:width={`${Math.round(Math.max(0, Math.min(1, active.progress)) * 100)}%`}
+                          ></span>
+                        {/if}
+                      </span>
+                      {#if active.instanceId}
+                        <button
+                          class="btn icon-only"
+                          title={manageBlocked(target) ?? `Cancel download on ${target.name}`}
+                          aria-label={`Cancel download on ${target.name}`}
+                          disabled={!!installing || !!removing || !!manageBlocked(target)}
+                          onclick={() => removeFromConsole(target, active.instanceId!, "cancel")}
+                        >
+                          {#if removing === target.id}
+                            <span class="spinner small"></span>
+                          {:else}
+                            <Icon name="close" size={16} />
+                          {/if}
+                        </button>
+                      {/if}
+                    </div>
+                  {:else if installed}
+                    {#if installed.instanceId}
+                      <button
+                        class="btn"
+                        title={manageBlocked(target) ?? `Uninstall from ${target.name}`}
+                        disabled={!!installing || !!removing || !!manageBlocked(target)}
+                        onclick={() => removeFromConsole(target, installed.instanceId!, "uninstall")}
+                      >
+                        {#if removing === target.id}
+                          <span class="spinner small"></span>
+                        {:else}
+                          <Icon name="trash" size={16} />
+                        {/if}
+                        Uninstall from {target.name}
+                      </button>
+                    {/if}
+                  {:else}
+                    <button
+                      class="btn"
+                      title={manageBlocked(target) ?? undefined}
+                      disabled={!!installing || !!removing || !!manageBlocked(target)}
+                      onclick={() => install(target)}
+                    >
+                      {#if installing === target.id}
+                        <span class="spinner small"></span>
+                      {:else}
+                        <Icon name="download" size={16} />
+                      {/if}
+                      Install on {target.name}
+                    </button>
+                  {/if}
+                {/each}
+              {:else if installStateFailed}
+                <span class="fine">Install status unavailable</span>
+              {/if}
+            {/if}
           </div>
         {/if}
       </div>
@@ -371,10 +615,10 @@
           <Icon name="search" size={16} />
           <input bind:value={search} type="search" placeholder="Find" aria-label="Find achievement" />
         </label>
-        {#if achievements.some((a) => a.isSecret && !a.unlocked)}
-          <button class="btn ghost" aria-pressed={showSecrets} onclick={() => (showSecrets = !showSecrets)}>
+        {#if lockedSecrets.length}
+          <button class="btn ghost" aria-pressed={allSecretsRevealed} onclick={toggleAllSecrets}>
             <Icon name="lock" size={16} />
-            {showSecrets ? "Hide secrets" : "Show secrets"}
+            {allSecretsRevealed ? "Hide secrets" : "Show secrets"}
           </button>
         {/if}
         <span class="total">{arranged.length} shown</span>
@@ -394,32 +638,62 @@
           {#each shown as a (a.id)}
             {@const rarity = rarityLabel(a)}
             {@const progress = progressText(a)}
-            <li class:unlocked={a.unlocked} tabindex="-1">
-              <div class="icon" class:locked={!a.unlocked}>
-                {#if hiddenSecret(a)}
-                  <div class="secret"><Icon name="lock" size={20} /></div>
-                {:else}
-                  <Cover src={a.icon} placeholder="trophy" />
-                {/if}
-              </div>
-              <div class="text">
-                <strong>{hiddenSecret(a) ? "Secret achievement" : a.name}</strong>
-                <p title={describe(a)}>{describe(a)}</p>
-                <span class="sub">
-                  {#if a.unlocked && a.unlockDate}
-                    <span class="ok">
-                      <Icon name="check" size={12} stroke={3} />
-                      {formatDate(a.unlockDate)}
+            {@const secretRow = a.isSecret && !a.unlocked}
+            {@const hidden = hiddenSecret(a)}
+            <li class:unlocked={a.unlocked} class:tappable={secretRow}>
+              {#if secretRow}
+                <button
+                  class="ach-btn"
+                  aria-expanded={!hidden}
+                  title={hidden ? "Reveal secret achievement" : "Hide secret achievement"}
+                  onclick={() => toggleSecret(a.id)}
+                >
+                  <div class="icon locked">
+                    {#if hidden}
+                      <div class="secret"><Icon name="lock" size={20} /></div>
+                    {:else}
+                      <Cover src={a.icon} placeholder="trophy" />
+                    {/if}
+                  </div>
+                  <div class="text" class:expanded={!hidden}>
+                    <strong>{hidden ? "Secret achievement" : a.name}</strong>
+                    <p title={describe(a)}>{describe(a)}</p>
+                    <span class="sub">
+                      {#if progress}
+                        {progress}
+                      {:else}
+                        {hidden ? "Secret · tap to reveal" : "Secret · tap to hide"}
+                      {/if}
+                      {#if rarity}<span class:rare={(a.rarity?.percentage ?? 100) < 10}>
+                          · {rarity}
+                        </span>{/if}
                     </span>
-                  {:else if progress}
-                    {progress}
-                  {:else if !a.unlocked}
-                    Locked
-                  {/if}
-                  {#if rarity}<span class:rare={(a.rarity?.percentage ?? 100) < 10}> · {rarity}</span>{/if}
-                </span>
-              </div>
-              <span class="score">{a.gamerscore} G</span>
+                  </div>
+                  <span class="score">{a.gamerscore} G</span>
+                </button>
+              {:else}
+                <div class="icon" class:locked={!a.unlocked}>
+                  <Cover src={a.icon} placeholder="trophy" />
+                </div>
+                <div class="text">
+                  <strong>{a.name}</strong>
+                  <p title={describe(a)}>{describe(a)}</p>
+                  <span class="sub">
+                    {#if a.unlocked && a.unlockDate}
+                      <span class="ok">
+                        <Icon name="check" size={12} stroke={3} />
+                        {formatDate(a.unlockDate)}
+                      </span>
+                    {:else if progress}
+                      {progress}
+                    {:else if !a.unlocked}
+                      Locked
+                    {/if}
+                    {#if rarity}<span class:rare={(a.rarity?.percentage ?? 100) < 10}> · {rarity}</span>{/if}
+                  </span>
+                </div>
+                <span class="score">{a.gamerscore} G</span>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -484,9 +758,9 @@
   .identity {
     display: flex;
     gap: 24px;
-    align-items: flex-end;
+    align-items: flex-start;
   }
-  .banner + .head .identity {
+  .banner + .head .poster {
     margin-top: -96px;
   }
   .banner + .head .back {
@@ -512,24 +786,41 @@
     min-width: 0;
     flex: 1;
     padding-bottom: 4px;
+    display: grid;
+    grid-template-columns: minmax(180px, 1fr) auto;
+    column-gap: 16px;
+    row-gap: 0;
+    align-items: start;
   }
   h1 {
     margin: 0 0 8px;
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
     font-size: 30px;
     font-weight: 600;
     line-height: 1.15;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
   .chips {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
     margin-bottom: 14px;
+    grid-column: 1;
+    grid-row: 2;
   }
   .quick {
     display: flex;
     flex-wrap: wrap;
     gap: 8px 32px;
     margin: 0;
+    grid-column: 1 / -1;
+    grid-row: 3;
   }
   .quick dt,
   .facts dt {
@@ -542,13 +833,46 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
+  .was {
+    margin-left: 6px;
+    color: var(--faint);
+    font-weight: 600;
+    text-decoration: line-through;
+  }
   .install {
-    position: absolute;
-    top: 0;
-    right: 0;
+    grid-column: 2;
+    grid-row: 1 / span 2;
     display: flex;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
     align-items: center;
     gap: 8px;
+  }
+  .install-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .install-status {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: var(--radius);
+    background: var(--raised);
+    color: var(--text);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .install-bar {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    height: 3px;
+    background: var(--green);
   }
   .fine {
     color: var(--muted);
@@ -619,6 +943,11 @@
     padding: 0 10px;
     border-radius: var(--radius);
     background: var(--raised);
+    cursor: text;
+  }
+  .find:focus-within {
+    outline: 2px solid var(--green);
+    outline-offset: -2px;
   }
   .find input {
     width: 140px;
@@ -626,6 +955,9 @@
     background: transparent;
     color: var(--text);
     font: inherit;
+  }
+  .find input:focus-visible {
+    outline: none;
   }
   .total {
     margin-left: auto;
@@ -657,6 +989,34 @@
   }
   .achievements li.unlocked {
     border-left-color: var(--green);
+  }
+  .achievements li.tappable {
+    padding: 0;
+  }
+  .ach-btn {
+    width: 100%;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px 8px 8px;
+    border: 0;
+    border-radius: inherit;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .ach-btn:hover {
+    background: var(--raised);
+  }
+  .ach-btn:focus-visible {
+    outline: 2px solid var(--green);
+    outline-offset: -2px;
+  }
+  .text.expanded p {
+    white-space: normal;
   }
   .icon {
     position: relative;
@@ -729,10 +1089,22 @@
       grid-template-columns: 1fr;
     }
   }
-  @media (max-width: 700px) {
+  @media (max-width: 960px) {
+    .title {
+      grid-template-columns: 1fr;
+    }
+    .chips {
+      grid-row: 2;
+    }
     .install {
-      position: static;
-      margin-top: 12px;
+      grid-column: 1;
+      grid-row: 3;
+      flex-wrap: wrap;
+      justify-content: flex-start;
+      margin-bottom: 14px;
+    }
+    .quick {
+      grid-row: 4;
     }
   }
 </style>

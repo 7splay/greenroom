@@ -1,5 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatDuration, formatPlaytime, powerLabel, relativeTime, safeUrl } from "./format";
+import {
+  formatBytes,
+  formatDuration,
+  formatPlaytime,
+  formatStoreMsrp,
+  formatStorePrice,
+  powerLabel,
+  relativeTime,
+  safeUrl,
+} from "./format";
+
+describe("formatStorePrice", () => {
+  it("formats currency and free titles", () => {
+    expect(formatStorePrice(null)).toBeNull();
+    expect(formatStorePrice({ currencyCode: "USD", listPrice: 14.99 })).toBe("$14.99");
+    expect(formatStorePrice({ currencyCode: "EUR", listPrice: 23.09, msrp: 69.99 })).toBe("€23.09");
+    expect(formatStorePrice({ currencyCode: "USD", listPrice: 0, msrp: 0 })).toBe("Free");
+    expect(formatStoreMsrp({ currencyCode: "EUR", listPrice: 23.09, msrp: 69.99 })).toBe("€69.99");
+    expect(formatStoreMsrp({ currencyCode: "USD", listPrice: 14.99, msrp: 14.99 })).toBeNull();
+  });
+});
 
 describe("formatPlaytime", () => {
   it("formats minutes and hours", () => {

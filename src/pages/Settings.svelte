@@ -4,6 +4,8 @@
   import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
   import { api, type Settings } from "../lib/api";
+  import { games } from "../lib/games.svelte";
+  import { marketLabel, STORE_MARKETS } from "../lib/markets";
   import { app } from "../lib/state.svelte";
 
   let settings = $state<Settings | null>(null);
@@ -33,6 +35,18 @@
       settings = next;
       app.notify("Downloads go to your Downloads folder.");
     });
+  const changeMarket = (event: Event) => {
+    const market = (event.currentTarget as HTMLSelectElement).value;
+    if (!market || market === settings?.storeMarket) return;
+    void run(
+      () => api.setStoreMarket(market),
+      (next) => {
+        settings = next;
+        games.resetCatalog();
+        app.notify(`Store region set to ${marketLabel(next.storeMarket)}.`);
+      },
+    );
+  };
   const copyLog = () => run(api.copyRedactedLog, (lines) => app.notify(`Copied ${lines} log lines.`));
 
   async function signOut() {
@@ -101,6 +115,24 @@
           Show in folder
         </button>
       {/if}
+    </div>
+  </section>
+
+  <section>
+    <h2>Store &amp; Game Pass</h2>
+    <p class="hint">Region used for Game Pass lists and Microsoft Store search.</p>
+    <div class="field">
+      <select
+        class="select market-select"
+        aria-label="Store region"
+        value={settings?.storeMarket ?? "US"}
+        disabled={busy || !settings}
+        onchange={changeMarket}
+      >
+        {#each STORE_MARKETS as option (option.code)}
+          <option value={option.code}>{option.label} ({option.code})</option>
+        {/each}
+      </select>
     </div>
   </section>
 
@@ -231,6 +263,19 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
+  }
+  .field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .market-select {
+    min-width: 260px;
+    cursor: pointer;
+  }
+  .market-select:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .about {
     margin: 0 0 10px;

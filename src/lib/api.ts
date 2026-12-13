@@ -61,8 +61,27 @@ export type InstalledApp = {
   /** Needed to uninstall; null when the console didn't report one. */
   instanceId: string | null;
 };
+export type InstallEvent = {
+  eventType: string;
+  eventTime: string | null;
+  productId: string | null;
+  instanceId: string | null;
+  titleId: string | null;
+  name: string;
+  totalBytes: number | null;
+  streamedBytes: number | null;
+  readyToPlayBytes: number | null;
+  transferState: string | null;
+  progress: number | null;
+};
 
 export type Completion = "completed" | "inProgress" | "notStarted" | "none";
+export type StoreKind = "game" | "dlc" | "consumable";
+export type StorePrice = {
+  currencyCode: string;
+  listPrice: number;
+  msrp?: number | null;
+};
 export type Game = {
   titleId: string;
   name: string;
@@ -80,6 +99,10 @@ export type Game = {
   completion: Completion;
   /** Store product id when known (Game Pass catalog / installed list); used to install. */
   productId?: string | null;
+  /** List price in the configured store market (Store search / catalog hydrate). */
+  storePrice?: StorePrice | null;
+  /** Store item category: game, dlc, or consumable (Store search / catalog hydrate). */
+  storeKind?: StoreKind | null;
 };
 export type TitleDetail = {
   description: string | null;
@@ -121,6 +144,7 @@ export type Settings = {
   downloadDirectory: string;
   customDownloadDirectory: boolean;
   dataDirectory: string;
+  storeMarket: string;
 };
 
 /** Errors from Rust commands: `{ kind, message }`. */
@@ -149,6 +173,7 @@ export const api = {
   remoteStatus: (deviceId: string, opId: string) =>
     invoke<OperationStatus>("remote_status", { deviceId, opId }),
   installedApps: (deviceId: string) => invoke<InstalledApp[]>("installed_apps", { deviceId }),
+  installEvents: (deviceId: string) => invoke<InstallEvent[]>("install_events", { deviceId }),
   launchApp: (deviceId: string, productId: string) =>
     invoke<CommandSent>("launch_app", { deviceId, productId }),
   uninstallApp: (deviceId: string, instanceId: string) =>
@@ -163,6 +188,7 @@ export const api = {
   gamePassIds: (tier: "essential" | "premium" | "ultimate") => invoke<string[]>("game_pass_ids", { tier }),
   gamePassProducts: (ids: string[]) => invoke<Game[]>("game_pass_products", { ids }),
   searchStore: (query: string) => invoke<Game[]>("search_store", { query }),
+  openStorePage: (productId: string) => invoke<void>("open_store_page", { productId }),
   playtime: (titleIds: string[]) => invoke<Record<string, number>>("playtime", { titleIds }),
   titleDetail: (titleId: string) => invoke<TitleDetail | null>("title_detail", { titleId }),
   achievements: (titleId: string) => invoke<Achievement[]>("achievements", { titleId }),
@@ -174,6 +200,7 @@ export const api = {
   settings: () => invoke<Settings>("settings"),
   chooseDownloadDirectory: () => invoke<Settings | null>("choose_download_directory"),
   resetDownloadDirectory: () => invoke<Settings>("reset_download_directory"),
+  setStoreMarket: (market: string) => invoke<Settings>("set_store_market", { market }),
   revealLog: () => invoke<void>("reveal_log"),
   copyRedactedLog: () => invoke<number>("copy_redacted_log"),
   log: (line: string) => invoke<void>("log_ui", { line }).catch(() => undefined),

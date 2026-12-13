@@ -10,6 +10,8 @@
 //!   xcloud-rs (`command_shell_uninstall_package`) and jetibox (`XccsController.deleteApplication`)
 //! - `Shell` `InstallPackages` with a comma-separated `bigCatIdList` of Store product ids, as in
 //!   OpenXbox xcloud-python / xcloud-rs (`command_shell_install_packages`)
+//! - `GET /consoles/{id}/installEvents` (contract 4, `skillplatform: RemoteManagement`) for
+//!   in-progress downloads and install status, as in jetibox (`XccsService.installEvents`)
 //!
 //! The console must have "Remote features" enabled, and be on or in Sleep mode to wake.
 
@@ -387,6 +389,98 @@ pub fn parse_installed(body: &[u8]) -> Result<Vec<InstalledApp>> {
     Ok(apps)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawInstallEventsResponse {
+    #[serde(default, alias = "result", deserialize_with = "many")]
+    install_events: Vec<RawInstallEvent>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawInstallEvent {
+    #[serde(
+        default,
+        alias = "type",
+        alias = "eventType",
+        alias = "installEventType",
+        deserialize_with = "text"
+    )]
+    event_type: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    event_time: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    one_store_product_id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    instance_id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    title_id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    product_name: Option<String>,
+    #[serde(default, deserialize_with = "int")]
+    total_bytes: Option<i64>,
+    #[serde(default, deserialize_with = "int")]
+    streamed_bytes: Option<i64>,
+    #[serde(default, deserialize_with = "int")]
+    ready_to_play_bytes: Option<i64>,
+    #[serde(default, deserialize_with = "text")]
+    transfer_state: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallEvent {
+    pub event_type: String,
+    pub event_time: Option<String>,
+    pub product_id: Option<String>,
+    pub instance_id: Option<String>,
+    pub title_id: Option<String>,
+    pub name: String,
+    pub total_bytes: Option<i64>,
+    pub streamed_bytes: Option<i64>,
+    pub ready_to_play_bytes: Option<i64>,
+    pub transfer_state: Option<String>,
+    pub progress: Option<f64>,
+}
+
+pub fn parse_install_events(body: &[u8]) -> Result<Vec<InstallEvent>> {
+    let raw: RawInstallEventsResponse = decode(body, "xccs installEvents", None)?;
+    let mut events: Vec<InstallEvent> = raw
+        .install_events
+        .into_iter()
+        .filter_map(|e| {
+            let name = e.product_name.filter(|n| !n.is_empty())?;
+            let total = e.total_bytes.filter(|&b| b > 0);
+            let streamed = e.streamed_bytes.filter(|&b| b >= 0);
+            let ready = e.ready_to_play_bytes.filter(|&b| b > 0);
+            let progress = match (streamed, total) {
+                (Some(done), Some(all)) => Some((done as f64 / all as f64).clamp(0.0, 1.0)),
+                _ => None,
+            };
+            let event_type = e
+                .event_type
+                .filter(|t| !t.is_empty())
+                .or_else(|| e.transfer_state.clone().filter(|t| !t.is_empty()))
+                .unwrap_or_else(|| "InstallStarted".into());
+            Some(InstallEvent {
+                event_type,
+                event_time: e.event_time.filter(|t| !t.is_empty()),
+                product_id: e.one_store_product_id.filter(|p| !p.is_empty()),
+                instance_id: e.instance_id.filter(|i| valid_instance_id(i)),
+                title_id: e.title_id.filter(|t| !t.is_empty()),
+                name,
+                total_bytes: total,
+                streamed_bytes: streamed,
+                ready_to_play_bytes: ready,
+                transfer_state: e.transfer_state.filter(|t| !t.is_empty()),
+                progress,
+            })
+        })
+        .collect();
+    events.sort_by(|a, b| b.event_time.cmp(&a.event_time));
+    Ok(events)
+}
+
 impl XboxService {
     pub async fn remote_command(&self, device_id: &str, action: &str) -> Result<CommandSent> {
         if !valid_device_id(device_id) {
@@ -473,6 +567,25 @@ impl XboxService {
         let apps = parse_installed(&data)?;
         log::write(format!("xccs installedApps: count={}", apps.len()));
         Ok(apps)
+    }
+
+    pub async fn install_events(&self, device_id: &str) -> Result<Vec<InstallEvent>> {
+        if !valid_device_id(device_id) {
+            return Err(Error::msg("Unknown console."));
+        }
+        let data = self
+            .api(ApiCall {
+                step: "xccs installEvents",
+                method: reqwest::Method::GET,
+                version: "4",
+                url: &|_| format!("https://xccs.xboxlive.com/consoles/{device_id}/installEvents"),
+                body: None,
+                extra_headers: &XCCS_HEADERS,
+            })
+            .await?;
+        let events = parse_install_events(&data)?;
+        log::write(format!("xccs installEvents: count={}", events.len()));
+        Ok(events)
     }
 }
 
@@ -621,5 +734,51 @@ mod tests {
             "{A89ECE52-7E8E-444F-BBD0-C68B76C2ECA4}#{AC093B66-C37C-4F95-BD9B-1817C789E41F}"
         );
         assert!(valid_instance_id(&id));
+    }
+
+    #[test]
+    fn install_events_parse_progress_and_uninstall_entries() {
+        // Trimmed live xccs /consoles/{id}/installEvents response shape.
+        let body = br#"{"status":{"errorCode":"OK","errorMessage":null},"installEvents":[
+            {
+                "eventType":"InstallStarted",
+                "eventTime":"2026-12-13T04:00:00Z",
+                "hResult":0,
+                "oneStoreProductId":"9NP1P1WFS0LB",
+                "instanceId":"{S}#{U1}",
+                "titleId":2043073184,
+                "productName":"Halo Infinite",
+                "totalBytes":50000000000,
+                "streamedBytes":25000000000,
+                "readyToPlayBytes":15000000000,
+                "streamedReadyToPlayBytes":15000000000,
+                "transferState":"Downloading"
+            },
+            {
+                "eventType":"UninstallCompleted",
+                "eventTime":"2026-12-13T03:00:00Z",
+                "oneStoreProductId":"9NOLD",
+                "instanceId":"{S}#{U2}",
+                "titleId":"12345",
+                "productName":"Old Game"
+            },
+            {
+                "productName":""
+            }
+        ]}"#;
+        let events = parse_install_events(body).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].name, "Halo Infinite");
+        assert_eq!(events[0].event_type, "InstallStarted");
+        assert_eq!(events[0].product_id.as_deref(), Some("9NP1P1WFS0LB"));
+        assert_eq!(events[0].title_id.as_deref(), Some("2043073184"));
+        assert_eq!(events[0].transfer_state.as_deref(), Some("Downloading"));
+        assert_eq!(events[0].progress, Some(0.5));
+        assert_eq!(events[1].name, "Old Game");
+        assert_eq!(events[1].event_type, "UninstallCompleted");
+        assert_eq!(events[1].progress, None);
+        // Also accept legacy "result" wrapper.
+        let legacy = br#"{"result":[{"type":"InstallStarted","productName":"Legacy"}]}"#;
+        assert_eq!(parse_install_events(legacy).unwrap().len(), 1);
     }
 }
