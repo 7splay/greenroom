@@ -42,3 +42,17 @@ export function progressText(a: Achievement): string | null {
   if (!Number.isFinite(current) || !Number.isFinite(target) || target <= 1) return null;
   return `${current}/${target}`;
 }
+
+export function isSecretHidden(a: Achievement, revealed: ReadonlySet<string>): boolean {
+  return a.isSecret && !a.unlocked && !revealed.has(a.id);
+}
+
+/**
+ * Achievement requirement text. For revealed secret achievements, prefers `description` because
+ * Xbox's `lockedDescription` on secrets is usually a spoiler-free placeholder.
+ */
+export function achievementDescription(a: Achievement, hidden: boolean): string {
+  if (hidden) return "Secret achievement. Select to reveal.";
+  if (a.unlocked || a.isSecret) return a.description ?? a.lockedDescription ?? "";
+  return a.lockedDescription ?? a.description ?? "";
+}

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { Achievement } from "./api";
-import { arrangeAchievements, progressText, rarityLabel } from "./achievements";
+import {
+  achievementDescription,
+  arrangeAchievements,
+  isSecretHidden,
+  progressText,
+  rarityLabel,
+} from "./achievements";
 
 function ach(id: string, extra: Partial<Achievement> = {}): Achievement {
   return {
@@ -57,5 +63,30 @@ describe("labels", () => {
     expect(rarityLabel(list[0]!)).toBe("60%");
     expect(progressText(ach("p", { progressCurrent: "3", progressTarget: "10" }))).toBe("3/10");
     expect(progressText(ach("p", { progressCurrent: "0", progressTarget: "1" }))).toBeNull();
+  });
+});
+
+describe("secrets", () => {
+  it("hides locked secrets until revealed and prefers requirement description", () => {
+    const secret = ach("s1", {
+      isSecret: true,
+      description: "Complete the hidden ending.",
+      lockedDescription: "Continue playing to unlock this secret achievement.",
+    });
+    const normal = ach("n1", {
+      description: "Collected all coins.",
+      lockedDescription: "Collect all coins.",
+    });
+
+    const empty = new Set<string>();
+    expect(isSecretHidden(secret, empty)).toBe(true);
+    expect(achievementDescription(secret, true)).toBe("Secret achievement. Select to reveal.");
+
+    const revealed = new Set(["s1"]);
+    expect(isSecretHidden(secret, revealed)).toBe(false);
+    expect(achievementDescription(secret, false)).toBe("Complete the hidden ending.");
+
+    expect(isSecretHidden(normal, empty)).toBe(false);
+    expect(achievementDescription(normal, false)).toBe("Collect all coins.");
   });
 });
