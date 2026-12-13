@@ -12,6 +12,8 @@ use crate::config::WindowBounds;
 use crate::xbox::{log, Error, Result};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::{
     webview::NewWindowResponse, AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow,
@@ -25,9 +27,75 @@ const STREAM_INIT_TEMPLATE: &str = include_str!("stream_gamepad.js");
 /// Source: https://support.xbox.com/en-US/help/games-apps/game-setup-and-play/how-to-set-up-remote-play
 pub const STREAM_URL: &str = "https://xbox.com/remoteplay";
 const BOUNDS_SAVE_INTERVAL: Duration = Duration::from_millis(300);
-/// Test only: WKWebView's default user agent has no `Version/… Safari/…` part, and Remote Play
-/// drops the stream right after it starts. This checks whether a Safari user agent fixes that.
-const STREAM_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+#[cfg(target_os = "macos")]
+const FALLBACK_SAFARI_VERSION: &str = "18.0";
+#[cfg(target_os = "macos")]
+const SAFARI_PLIST_PATHS: [&str; 2] = [
+    "/Applications/Safari.app/Contents/Info.plist",
+    "/System/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist",
+];
+
+/// Extracts `CFBundleShortVersionString` from a macOS XML `Info.plist`.
+pub fn parse_safari_version_from_plist(xml: &str) -> Option<String> {
+    let key = "<key>CFBundleShortVersionString</key>";
+    let after_key = xml.split_once(key)?.1;
+    let value_section = after_key.split("<key>").next()?;
+    let open = value_section.find("<string>")?;
+    let rest = &value_section[open + "<string>".len()..];
+    let close = rest.find("</string>")?;
+    let version = rest[..close].trim();
+    if is_valid_safari_version(version) {
+        Some(version.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_valid_safari_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 32
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !version.contains("..")
+}
+
+/// Builds a Safari desktop user agent for WKWebView on macOS.
+///
+/// WKWebView's default UA omits `Version/... Safari/605.1.15`, which causes `play.xbox.com` to
+/// drop Remote Play streams immediately after connecting while Safari on the same Mac succeeds.
+pub fn macos_safari_user_agent(version: &str) -> String {
+    format!(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+    )
+}
+
+/// Returns the user agent override for the Remote Play webview on platforms that need it.
+///
+/// Scoped to macOS WKWebView; Linux / Steam Deck WebKitGTK keeps its native user agent.
+pub fn stream_user_agent() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        static UA: OnceLock<String> = OnceLock::new();
+        let ua = UA.get_or_init(|| {
+            let detected = SAFARI_PLIST_PATHS
+                .iter()
+                .find_map(|path| std::fs::read_to_string(path).ok())
+                .and_then(|xml| parse_safari_version_from_plist(&xml));
+            let version = detected.as_deref().unwrap_or(FALLBACK_SAFARI_VERSION);
+            log::write(format!(
+                "stream: macOS Safari UA version={version} source={}",
+                if detected.is_some() { "plist" } else { "fallback" }
+            ));
+            macos_safari_user_agent(version)
+        });
+        Some(ua.as_str())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
 
 pub fn window_label(console_id: &str) -> String {
     let clean: String = console_id
@@ -146,8 +214,11 @@ pub fn open_or_focus(app: &AppHandle, state: &AppState, console_id: &str, name: 
         .maximizable(true)
         .inner_size(bounds.width, bounds.height)
         .min_inner_size(800.0, 500.0)
-        .user_agent(STREAM_USER_AGENT)
         .initialization_script(&init_script);
+
+    if let Some(ua) = stream_user_agent() {
+        builder = builder.user_agent(ua);
+    }
 
     if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
         builder = builder.position(x, y);
@@ -337,5 +408,63 @@ mod tests {
         let script = build_init_script(&bindings);
         assert!(script.contains("\"a\":\"Space\""));
         assert!(!script.contains("__BINDINGS_JSON__"));
+    }
+
+    #[test]
+    fn parses_safari_short_version_from_plist() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Safari</string>
+  <key>CFBundleShortVersionString</key>
+  <string>27.2</string>
+  <key>CFBundleVersion</key>
+  <string>20621.1.15.11.10</string>
+</dict>
+</plist>"#;
+        assert_eq!(parse_safari_version_from_plist(plist).as_deref(), Some("27.2"));
+        assert_eq!(
+            parse_safari_version_from_plist(
+                "<key>CFBundleShortVersionString</key>\n  <string> 18.3.1 </string>"
+            )
+            .as_deref(),
+            Some("18.3.1")
+        );
+        // Rejects non-string value followed by another key's string, missing keys, or malformed versions.
+        assert_eq!(
+            parse_safari_version_from_plist(
+                "<key>CFBundleShortVersionString</key><integer>18</integer><key>Other</key><string>18.0</string>"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_safari_version_from_plist(
+                "<key>CFBundleShortVersionString</key><string>18.0\r\nEvil: 1</string>"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_safari_version_from_plist("<key>CFBundleShortVersionString</key><string>..18</string>"),
+            None
+        );
+        assert_eq!(parse_safari_version_from_plist("<dict></dict>"), None);
+    }
+
+    #[test]
+    fn builds_macos_safari_user_agent() {
+        let ua = macos_safari_user_agent("27.2");
+        assert!(ua.contains("Version/27.2 Safari/605.1.15"));
+        assert!(ua.starts_with("Mozilla/5.0 (Macintosh;"));
+        #[cfg(target_os = "macos")]
+        {
+            let resolved = stream_user_agent().expect("macOS stream UA should be set");
+            assert!(resolved.contains("Version/"));
+            assert!(resolved.ends_with("Safari/605.1.15"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(stream_user_agent().is_none());
+        }
     }
 }
