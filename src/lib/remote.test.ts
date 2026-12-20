@@ -404,6 +404,12 @@ describe("consoleInstallState after sending an install", () => {
       kind: "available",
     });
   });
+  it("does not establish absence when either Xbox lookup fails without a known submission", () => {
+    expect(consoleInstallState("9N1", "1", null, [], undefined, at)).toBeNull();
+    expect(consoleInstallState("9N1", "1", [], null, undefined, at)).toBeNull();
+    expect(consoleInstallState("9N1", "1", [], [], undefined, at)).toEqual({ kind: "available" });
+  });
+
   it("reserves the install while Xbox is still accepting the command", () => {
     expect(consoleInstallState("9N1", "1", [], [], { ...pending, sending: true }, at + 100)).toEqual({
       kind: "pending",

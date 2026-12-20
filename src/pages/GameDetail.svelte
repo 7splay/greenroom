@@ -69,6 +69,8 @@
   let installedOn = $state<Record<string, InstalledApp>>({});
   /** Active download event per console id for this game. */
   let activeDownloads = $state<Record<string, InstallEvent>>({});
+  // Offer Install only after both Xbox lookups establish that the game is absent.
+  const availableOn = new SvelteSet<string>();
   const pending = games.pendingInstalls;
   const refreshing = new SvelteMap<string, symbol>();
   let installedAppsLoaded = $state(false);
@@ -124,6 +126,8 @@
       }
 
       const state = consoleInstallState(pid, game.titleId, apps, events, sent, Date.now());
+      if (state?.kind === "available" && apps && events) availableOn.add(id);
+      else availableOn.delete(id);
       if (!state) return;
       if (state.kind === "active") {
         delete installedOn[id];
@@ -184,13 +188,22 @@
 
   async function install(target: Console) {
     const pid = productId;
-    if (!pid || installing || removing || manageBlocked(target) || activeDownloads[target.id]) return;
+    const canSubmit = () =>
+      !closed &&
+      !installing &&
+      !removing &&
+      !refreshing.has(target.id) &&
+      !manageBlocked(target) &&
+      availableOn.has(target.id) &&
+      !downloads[target.id] &&
+      !installedOn[target.id];
+    if (!pid || !canSubmit()) return;
     if (!(await app.confirm(installPrompt(game.name, target.name)))) return;
-    if (closed || installing || removing || downloads[target.id] || installedOn[target.id]) return;
+    if (!canSubmit()) return;
     if (findPendingInstall(pending, target.id, { productId: pid, titleId: game.titleId })) return;
     const key = installKey(target.id, pid);
     installing = target.id;
-    refreshing.delete(target.id);
+    availableOn.delete(target.id);
     const at = Date.now();
     const event: InstallEvent = {
       eventType: "InstallStarted",
@@ -240,7 +253,7 @@
       if (games.pendingInstalls === pending) app.fail(error);
     } finally {
       installing = null;
-      if (downloads[target.id]) void refreshInstallStateForTarget(target, pid);
+      void refreshInstallStateForTarget(target, pid);
     }
   }
 
@@ -538,11 +551,30 @@
                     {:else}
                       <span class="install-status">Installed on {target.name}</span>
                     {/if}
+                  {:else if !availableOn.has(target.id)}
+                    <button
+                      class="btn"
+                      title={`Install status unavailable on ${target.name}`}
+                      disabled={refreshing.has(target.id) ||
+                        installing === target.id ||
+                        removing === target.id}
+                      onclick={() => productId && refreshInstallStateForTarget(target, productId)}
+                    >
+                      {#if refreshing.has(target.id)}
+                        <span class="spinner small"></span>
+                        Checking {target.name}…
+                      {:else}
+                        Retry install check on {target.name}
+                      {/if}
+                    </button>
                   {:else}
                     <button
                       class="btn"
                       title={manageBlocked(target) ?? undefined}
-                      disabled={!!installing || !!removing || !!manageBlocked(target)}
+                      disabled={!!installing ||
+                        !!removing ||
+                        refreshing.has(target.id) ||
+                        !!manageBlocked(target)}
                       onclick={() => install(target)}
                     >
                       {#if installing === target.id}
