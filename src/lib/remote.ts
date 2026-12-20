@@ -1,6 +1,7 @@
 import type { Console, Game, InstalledApp, InstallEvent, OperationStatus, RemoteAction } from "./api";
 import { formatBytes, powerLabel } from "./format";
 import type { PadAction } from "./gamepad";
+import { isNumericTitleId } from "./games";
 import { defaultBindings, formatKeyCode, resolveRemoteAction, type KeyBindings } from "./keymap";
 import type { CapturedInput } from "./state.svelte";
 
@@ -181,7 +182,30 @@ export async function pollOperation(
   return { state: "pending", message: null };
 }
 
-const FINISHED_STATES = new Set(["completed", "installed", "canceled", "cancelled"]);
+const INSTALL_SENT = "Install sent";
+export const PENDING_INSTALL_TIMEOUT = 24 * 60 * 60 * 1000;
+
+export type PendingInstall = { at: number; event: InstallEvent };
+
+function installEndedUnsuccessfully(event: InstallEvent): boolean {
+  const state = event.transferState?.trim().toLowerCase();
+  return (
+    /uninstall|cancel|fail/i.test(event.eventType) ||
+    state === "canceled" ||
+    state === "cancelled" ||
+    state === "failed"
+  );
+}
+
+function isActiveInstall(event: InstallEvent): boolean {
+  const state = event.transferState?.trim().toLowerCase();
+  return (
+    !installEndedUnsuccessfully(event) &&
+    !event.eventType.toLowerCase().includes("completed") &&
+    state !== "completed" &&
+    state !== "installed"
+  );
+}
 
 function eventTimeMs(value: string | null): number {
   if (!value) return 0;
@@ -204,13 +228,7 @@ export function activeInstalls(events: InstallEvent[]): InstallEvent[] {
       latest.set(key, event);
     }
   }
-  return [...latest.values()].filter((event) => {
-    const kind = event.eventType.toLowerCase();
-    const state = (event.transferState ?? "").trim().toLowerCase();
-    if (kind.includes("uninstall") || kind.includes("completed")) return false;
-    if (state && FINISHED_STATES.has(state)) return false;
-    return true;
-  });
+  return [...latest.values()].filter(isActiveInstall);
 }
 
 /** Concise plain-English progress line for an active console download. */
@@ -255,21 +273,57 @@ export function installStatusText(event: InstallEvent): string {
   return parts.join(" · ");
 }
 
-/** Finds an active console download matching a game's product id or numeric title id. */
-export function findActiveInstallForGame(
-  events: InstallEvent[],
-  productId: string | null,
+export function installKey(deviceId: string, productId: string): string {
+  return `${deviceId}:${productId.toLowerCase()}`;
+}
+
+type ConsoleInstallState =
+  { kind: "installed"; app: InstalledApp } | { kind: "active"; event: InstallEvent } | { kind: "available" };
+
+/** A missing entry from a sleeping console is inconclusive after an install was sent. */
+export function consoleInstallState(
+  productId: string,
   titleId: string,
-): InstallEvent | null {
-  const pid = productId?.trim().toLowerCase() ?? "";
-  const tid = titleId.trim().toLowerCase();
-  return (
-    activeInstalls(events).find((ev) => {
-      const evPid = ev.productId?.trim().toLowerCase() ?? "";
-      const evTid = ev.titleId?.trim().toLowerCase() ?? "";
-      return (!!pid && evPid === pid) || (!!tid && evTid === tid);
-    }) ?? null
-  );
+  installed: InstalledApp[] | null,
+  events: InstallEvent[] | null,
+  pending: PendingInstall | undefined,
+  now: number,
+): ConsoleInstallState | null {
+  const pid = productId.trim().toLowerCase();
+  const matchesProduct = (item: InstalledApp | InstallEvent) => item.productId?.trim().toLowerCase() === pid;
+  const matchesTitle = (item: InstalledApp | InstallEvent) =>
+    isNumericTitleId(titleId) && item.titleId === titleId;
+  const app = installed?.find(matchesProduct) ?? installed?.find(matchesTitle);
+  if (app) return { kind: "installed", app };
+
+  const latest = (events ?? [])
+    .filter((event) => matchesProduct(event) || matchesTitle(event))
+    .filter((event) => !pending || !event.eventTime || eventTimeMs(event.eventTime) >= pending.at)
+    .sort((a, b) => eventTimeMs(b.eventTime) - eventTimeMs(a.eventTime))[0];
+
+  if (latest && isActiveInstall(latest)) return { kind: "active", event: latest };
+  if (
+    latest &&
+    installEndedUnsuccessfully(latest) &&
+    (!pending || eventTimeMs(latest.eventTime) >= pending.at)
+  ) {
+    return { kind: "available" };
+  }
+
+  if (pending && now - pending.at < PENDING_INSTALL_TIMEOUT) {
+    const event =
+      latest || now - pending.at >= 30_000
+        ? { ...pending.event, transferState: INSTALL_SENT }
+        : pending.event;
+    return { kind: "active", event };
+  }
+
+  // A failed lookup cannot establish that the game is absent.
+  return installed && events ? { kind: "available" } : null;
+}
+
+export function installPollDelay(events: InstallEvent[]): number {
+  return events.every((event) => event.transferState === INSTALL_SENT) ? 30_000 : 5_000;
 }
 
 /** Short label for the GameDetail install button while a game is queued or downloading. */

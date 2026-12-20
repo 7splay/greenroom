@@ -21,6 +21,7 @@
     cancelInstallPrompt,
     installedArt,
     installedLastPlayed,
+    installKey,
     installStatusText,
     manageBlocked,
     mapInput,
@@ -193,6 +194,7 @@
       const sent = await api.uninstallApp(device.id, instanceId);
       const result = sent.opId ? await waitFor(sent.opId, 20) : "pending";
       if (result === "failed") return;
+      if (item.productId) games.pendingInstalls.delete(installKey(device.id, item.productId));
       removed.set(instanceId, Date.now());
       apps = apps.filter((a) => a.instanceId !== instanceId);
       app.notify(
@@ -223,6 +225,7 @@
       const sent = await api.uninstallApp(device.id, instanceId);
       const result = sent.opId ? await waitFor(sent.opId, 20) : "pending";
       if (result === "failed") return;
+      if (ev.productId) games.pendingInstalls.delete(installKey(device.id, ev.productId));
       installs = installs.filter((item) => item.instanceId !== instanceId);
       app.notify(
         result === "succeeded"

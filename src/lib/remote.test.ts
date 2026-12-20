@@ -4,7 +4,7 @@ import { defaultBindings } from "./keymap";
 import {
   activeInstalls,
   cancelInstallPrompt,
-  findActiveInstallForGame,
+  consoleInstallState,
   installButtonText,
   installedArt,
   installedLastPlayed,
@@ -13,6 +13,7 @@ import {
   manageBlocked,
   mapInput,
   pollOperation,
+  PENDING_INSTALL_TIMEOUT,
   remoteHints,
   streamBlocked,
   uninstallPrompt,
@@ -321,13 +322,84 @@ describe("activeInstalls and installStatusText", () => {
         transferState: "Completed",
       }),
     ];
-    expect(findActiveInstallForGame(events, "9np1", "0")?.name).toBe("Halo");
-    expect(findActiveInstallForGame(events, null, "2043")?.name).toBe("Halo");
-    expect(findActiveInstallForGame(events, "9DONE", "9999")).toBeNull();
+    expect(consoleInstallState("9np1", "0", [], events, undefined, 0)).toMatchObject({
+      kind: "active",
+      event: { name: "Halo" },
+    });
+    expect(consoleInstallState("other", "2043", [], events, undefined, 0)).toMatchObject({
+      kind: "active",
+      event: { name: "Halo" },
+    });
+    expect(consoleInstallState("9DONE", "9999", [], events, undefined, 0)).toEqual({ kind: "available" });
     expect(cancelInstallPrompt("Halo", "Xbox Series S")).toMatchObject({
       title: "Cancel Halo download?",
       action: "Cancel download",
       danger: true,
+    });
+  });
+});
+
+describe("consoleInstallState after sending an install", () => {
+  const at = Date.parse("2026-12-13T04:00:00Z");
+  const pending = {
+    at,
+    event: installEvent({ name: "Rematch", instanceId: null, transferState: "Queued", progress: null }),
+  };
+  const completed = installEvent({
+    name: "Rematch",
+    eventType: "InstallCompleted",
+    transferState: "Completed",
+    eventTime: new Date(at + 60_000).toISOString(),
+  });
+
+  it("keeps checking after the active event vanishes and the installed list is stale", () => {
+    expect(consoleInstallState("9N1", "1", [], [], pending, at + 90_000)).toMatchObject({
+      kind: "active",
+      event: { transferState: "Install sent" },
+    });
+    expect(consoleInstallState("9N1", "1", null, [completed], pending, at + 120_000)).toMatchObject({
+      kind: "active",
+      event: { transferState: "Install sent" },
+    });
+  });
+
+  it("recognizes the installed game even if its Store product id differs or an active event lingers", () => {
+    const installed: InstalledApp = {
+      name: "Rematch",
+      productId: "9EDITION",
+      titleId: "1",
+      instanceId: "{S}#{U}",
+      isGame: true,
+      sizeBytes: null,
+      lastActive: null,
+    };
+    const stale = installEvent({ name: "Rematch", transferState: "Downloading" });
+    expect(consoleInstallState("9N1", "1", [installed], [stale], pending, at + 180_000)).toEqual({
+      kind: "installed",
+      app: installed,
+    });
+  });
+
+  it("clears the pending state only for a recent cancellation or failure", () => {
+    const canceled = {
+      ...completed,
+      transferState: "Canceled",
+      eventTime: new Date(at - 60_000).toISOString(),
+    };
+    expect(consoleInstallState("9N1", "1", [], [canceled], pending, at + 2_000)).toMatchObject({
+      kind: "active",
+      event: { transferState: "Queued" },
+    });
+    const failed = { ...completed, eventType: "InstallFailed", transferState: "Failed" };
+    expect(consoleInstallState("9N1", "1", null, [failed], pending, at + 90_000)).toEqual({
+      kind: "available",
+    });
+  });
+
+  it("allows retry after the timeout when both lists confirm the game is absent", () => {
+    expect(consoleInstallState("9N1", "1", [], null, pending, at + PENDING_INSTALL_TIMEOUT)).toBeNull();
+    expect(consoleInstallState("9N1", "1", [], [], pending, at + PENDING_INSTALL_TIMEOUT)).toEqual({
+      kind: "available",
     });
   });
 });
