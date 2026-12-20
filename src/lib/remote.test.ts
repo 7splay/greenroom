@@ -5,6 +5,9 @@ import {
   activeInstalls,
   cancelInstallPrompt,
   consoleInstallState,
+  findPendingInstall,
+  forgetPendingInstall,
+  installKey,
   installButtonText,
   installedArt,
   installedLastPlayed,
@@ -353,13 +356,9 @@ describe("consoleInstallState after sending an install", () => {
   });
 
   it("keeps checking after the active event vanishes and the installed list is stale", () => {
-    expect(consoleInstallState("9N1", "1", [], [], pending, at + 90_000)).toMatchObject({
-      kind: "active",
-      event: { transferState: "Install sent" },
-    });
-    expect(consoleInstallState("9N1", "1", null, [completed], pending, at + 120_000)).toMatchObject({
-      kind: "active",
-      event: { transferState: "Install sent" },
+    expect(consoleInstallState("9N1", "1", [], [], pending, at + 90_000)).toEqual({ kind: "pending" });
+    expect(consoleInstallState("9N1", "1", null, [completed], pending, at + 120_000)).toEqual({
+      kind: "pending",
     });
   });
 
@@ -386,9 +385,10 @@ describe("consoleInstallState after sending an install", () => {
       transferState: "Canceled",
       eventTime: new Date(at - 60_000).toISOString(),
     };
-    expect(consoleInstallState("9N1", "1", [], [canceled], pending, at + 2_000)).toMatchObject({
-      kind: "active",
-      event: { transferState: "Queued" },
+    expect(consoleInstallState("9N1", "1", [], [canceled], pending, at + 2_000)).toEqual({ kind: "pending" });
+    const removing = { ...completed, eventType: "UninstallStarted", transferState: null };
+    expect(consoleInstallState("9N1", "1", [], [removing], pending, at + 90_000)).toEqual({
+      kind: "pending",
     });
     const failed = { ...completed, eventType: "InstallFailed", transferState: "Failed" };
     expect(consoleInstallState("9N1", "1", null, [failed], pending, at + 90_000)).toEqual({
@@ -397,9 +397,33 @@ describe("consoleInstallState after sending an install", () => {
   });
 
   it("allows retry after the timeout when both lists confirm the game is absent", () => {
-    expect(consoleInstallState("9N1", "1", [], null, pending, at + PENDING_INSTALL_TIMEOUT)).toBeNull();
+    expect(consoleInstallState("9N1", "1", [], null, pending, at + PENDING_INSTALL_TIMEOUT)).toEqual({
+      kind: "pending",
+    });
     expect(consoleInstallState("9N1", "1", [], [], pending, at + PENDING_INSTALL_TIMEOUT)).toEqual({
       kind: "available",
     });
+  });
+  it("reserves the install while Xbox is still accepting the command", () => {
+    expect(consoleInstallState("9N1", "1", [], [], { ...pending, sending: true }, at + 100)).toEqual({
+      kind: "pending",
+    });
+  });
+
+  it("finds another product ID on the same console and preserves a replacement submission", () => {
+    const key = installKey("XboxA", "9n1");
+    const submissions = new Map([[key, pending]]);
+    const packageIdentity = { productId: "9EDITION", titleId: "1" };
+    expect(findPendingInstall(submissions, "XboxB", packageIdentity)).toBeUndefined();
+    const captured = findPendingInstall(submissions, "XboxA", packageIdentity);
+    expect(captured).toEqual([key, pending]);
+
+    const replacement = { ...pending, at: at + 30_000 };
+    submissions.set(key, replacement);
+    forgetPendingInstall(submissions, captured);
+    expect(submissions.get(key)).toBe(replacement);
+
+    forgetPendingInstall(submissions, findPendingInstall(submissions, "XboxA", packageIdentity));
+    expect(submissions.size).toBe(0);
   });
 });

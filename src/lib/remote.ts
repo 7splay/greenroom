@@ -185,12 +185,16 @@ export async function pollOperation(
 const INSTALL_SENT = "Install sent";
 export const PENDING_INSTALL_TIMEOUT = 24 * 60 * 60 * 1000;
 
-export type PendingInstall = { at: number; event: InstallEvent };
+export type PendingInstall = { at: number; event: InstallEvent; sending?: boolean };
 
 function installEndedUnsuccessfully(event: InstallEvent): boolean {
   const state = event.transferState?.trim().toLowerCase();
+  const kind = event.eventType.toLowerCase();
+  if (kind.includes("uninstall")) {
+    return kind.includes("completed") || state === "completed";
+  }
   return (
-    /uninstall|cancel|fail/i.test(event.eventType) ||
+    /cancel(?:ed|led|.*completed)|installfailed/.test(kind) ||
     state === "canceled" ||
     state === "cancelled" ||
     state === "failed"
@@ -201,7 +205,7 @@ function isActiveInstall(event: InstallEvent): boolean {
   const state = event.transferState?.trim().toLowerCase();
   return (
     !installEndedUnsuccessfully(event) &&
-    !event.eventType.toLowerCase().includes("completed") &&
+    !/uninstall|cancel|fail|completed/i.test(event.eventType) &&
     state !== "completed" &&
     state !== "installed"
   );
@@ -277,8 +281,34 @@ export function installKey(deviceId: string, productId: string): string {
   return `${deviceId}:${productId.toLowerCase()}`;
 }
 
+export function findPendingInstall(
+  pending: ReadonlyMap<string, PendingInstall>,
+  deviceId: string,
+  item: Pick<InstalledApp, "productId" | "titleId">,
+): [string, PendingInstall] | undefined {
+  if (item.productId) {
+    const key = installKey(deviceId, item.productId);
+    const exact = pending.get(key);
+    if (exact) return [key, exact];
+  }
+  if (!item.titleId || !isNumericTitleId(item.titleId)) return;
+  for (const entry of pending) {
+    if (entry[0].startsWith(`${deviceId}:`) && entry[1].event.titleId === item.titleId) return entry;
+  }
+}
+
+export function forgetPendingInstall(
+  pending: Map<string, PendingInstall>,
+  entry: [string, PendingInstall] | undefined,
+) {
+  if (entry && pending.get(entry[0]) === entry[1]) pending.delete(entry[0]);
+}
+
 type ConsoleInstallState =
-  { kind: "installed"; app: InstalledApp } | { kind: "active"; event: InstallEvent } | { kind: "available" };
+  | { kind: "installed"; app: InstalledApp }
+  | { kind: "active"; event: InstallEvent }
+  | { kind: "pending" }
+  | { kind: "available" };
 
 /** A missing entry from a sleeping console is inconclusive after an install was sent. */
 export function consoleInstallState(
@@ -289,6 +319,7 @@ export function consoleInstallState(
   pending: PendingInstall | undefined,
   now: number,
 ): ConsoleInstallState | null {
+  if (pending?.sending) return { kind: "pending" };
   const pid = productId.trim().toLowerCase();
   const matchesProduct = (item: InstalledApp | InstallEvent) => item.productId?.trim().toLowerCase() === pid;
   const matchesTitle = (item: InstalledApp | InstallEvent) =>
@@ -310,12 +341,8 @@ export function consoleInstallState(
     return { kind: "available" };
   }
 
-  if (pending && now - pending.at < PENDING_INSTALL_TIMEOUT) {
-    const event =
-      latest || now - pending.at >= 30_000
-        ? { ...pending.event, transferState: INSTALL_SENT }
-        : pending.event;
-    return { kind: "active", event };
+  if (pending && (now - pending.at < PENDING_INSTALL_TIMEOUT || !installed || !events)) {
+    return { kind: "pending" };
   }
 
   // A failed lookup cannot establish that the game is absent.
