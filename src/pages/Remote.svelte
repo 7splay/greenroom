@@ -21,6 +21,8 @@
     cancelInstallPrompt,
     installedArt,
     installedLastPlayed,
+    findPendingInstall,
+    forgetPendingInstall,
     installStatusText,
     manageBlocked,
     mapInput,
@@ -187,12 +189,15 @@
     const instanceId = item.instanceId;
     if (!instanceId || busy || blocked) return;
     if (!(await app.confirm(uninstallPrompt(item, device.name)))) return;
+    const pending = games.pendingInstalls;
+    const entry = findPendingInstall(pending, device.id, item);
     busy = `uninstall:${instanceId}`;
     removing = instanceId;
     try {
       const sent = await api.uninstallApp(device.id, instanceId);
       const result = sent.opId ? await waitFor(sent.opId, 20) : "pending";
       if (result === "failed") return;
+      if (result === "succeeded") forgetPendingInstall(pending, entry);
       removed.set(instanceId, Date.now());
       apps = apps.filter((a) => a.instanceId !== instanceId);
       app.notify(
@@ -217,12 +222,15 @@
     const instanceId = ev.instanceId;
     if (!instanceId || busy || blocked) return;
     if (!(await app.confirm(cancelInstallPrompt(ev.name, device.name)))) return;
+    const pending = games.pendingInstalls;
+    const entry = findPendingInstall(pending, device.id, ev);
     busy = `cancel:${instanceId}`;
     removing = instanceId;
     try {
       const sent = await api.uninstallApp(device.id, instanceId);
       const result = sent.opId ? await waitFor(sent.opId, 20) : "pending";
       if (result === "failed") return;
+      if (result === "succeeded") forgetPendingInstall(pending, entry);
       installs = installs.filter((item) => item.instanceId !== instanceId);
       app.notify(
         result === "succeeded"

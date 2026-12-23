@@ -1,3 +1,4 @@
+import { SvelteMap } from "svelte/reactivity";
 import { api, errorText, type Game, type InstalledApp } from "./api";
 import {
   availableLibraryCount,
@@ -18,6 +19,7 @@ import {
   type StorePlatform,
 } from "./games";
 import { GAMES_ART_PRELOAD, warmImages } from "./images";
+import { type PendingInstall } from "./remote";
 import { app } from "./state.svelte";
 
 const QUERY_KEY = "greenroom.games.query";
@@ -76,6 +78,8 @@ function savedQuery(): GameQuery {
 
 class GameStore {
   items = $state<Game[]>([]);
+  // Keep sent installs across detail page visits, scoped to this sign-in.
+  pendingInstalls = new SvelteMap<string, PendingInstall>();
   installedApps = $state<InstalledApp[]>([]);
   playtime = $state<Record<string, number>>({});
   loading = $state(false);
@@ -111,6 +115,7 @@ class GameStore {
       this.catalogEpoch++;
       this.items = [];
       this.installedApps = [];
+      this.pendingInstalls = new SvelteMap();
       this.playtime = {};
       this.playtimeRequested.clear();
       this.loaded = false;

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { SvelteSet } from "svelte/reactivity";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import CaptureGrid from "../components/CaptureGrid.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
@@ -30,13 +30,18 @@
   import { games } from "../lib/games.svelte";
   import {
     cancelInstallPrompt,
-    findActiveInstallForGame,
+    consoleInstallState,
+    findPendingInstall,
+    forgetPendingInstall,
     installButtonText,
+    installKey,
+    installPollDelay,
     installPrompt,
     installStatusText,
     manageBlocked,
     pollOperation,
     uninstallPrompt,
+    type PendingInstall,
   } from "../lib/remote";
   import { app } from "../lib/state.svelte";
 
@@ -47,6 +52,7 @@
 
   let tab = $state<Tab>("overview");
   let detail = $state<TitleDetail | null>(null);
+  let detailLoaded = $state(false);
   let achievements = $state<Achievement[]>([]);
   let achievementsLoading = $state(false);
   let achievementsError = $state("");
@@ -63,8 +69,10 @@
   let installedOn = $state<Record<string, InstalledApp>>({});
   /** Active download event per console id for this game. */
   let activeDownloads = $state<Record<string, InstallEvent>>({});
-  /** Timestamps of local optimistic "Queued" entries while xccs catches up. */
-  const optimisticQueuedAt: Record<string, number> = {};
+  // Offer Install only after both Xbox lookups establish that the game is absent.
+  const availableOn = new SvelteSet<string>();
+  const pending = games.pendingInstalls;
+  const refreshing = new SvelteMap<string, symbol>();
   let installedAppsLoaded = $state(false);
   let installStateLoading = $state(false);
   let installStateFailed = $state(false);
@@ -78,74 +86,85 @@
   );
   // Consoles with remote features on; installs/uninstalls work even while they sleep.
   const targets = $derived(consoles.filter((c) => c.remoteManagementEnabled));
-  const hasActiveDownloads = $derived(Object.keys(activeDownloads).length > 0);
 
-  async function refreshInstallStateForTarget(targetId: string, pid: string) {
+  const downloads = $derived.by(() => {
+    const byConsole = { ...activeDownloads };
+    for (const target of targets) {
+      const entry = findPendingInstall(pending, target.id, { productId, titleId: game.titleId });
+      if (entry && !byConsole[target.id]) byConsole[target.id] = entry[1].event;
+    }
+    return byConsole;
+  });
+
+  async function refreshInstallStateForTarget(target: Console, pid: string) {
+    const id = target.id;
+    if (closed || refreshing.has(id) || installing === id || removing === id) return;
+    const run = Symbol();
+    refreshing.set(id, run);
+    const identity = { productId: pid, titleId: game.titleId };
+    const entry = findPendingInstall(pending, id, identity);
+    const sent = entry?.[1];
     try {
-      const events = await api.installEvents(targetId);
-      if (closed) return;
-      const match = findActiveInstallForGame(events, pid, game.titleId);
-      if (match) {
-        delete optimisticQueuedAt[targetId];
-        activeDownloads = { ...activeDownloads, [targetId]: match };
+      const [apps, events] = await Promise.all([
+        api.installedApps(id).catch((error) => {
+          void api.log(`installed games unavailable console=${id}: ${errorText(error)}`);
+          return null;
+        }),
+        api.installEvents(id).catch((error) => {
+          void api.log(`install events unavailable console=${id}: ${errorText(error)}`);
+          return null;
+        }),
+      ]);
+      if (
+        closed ||
+        refreshing.get(id) !== run ||
+        installing === id ||
+        removing === id ||
+        findPendingInstall(pending, id, identity)?.[1] !== sent
+      ) {
         return;
       }
-      const queuedAt = optimisticQueuedAt[targetId];
-      if (queuedAt != null && Date.now() - queuedAt < 30_000) return;
-      delete optimisticQueuedAt[targetId];
-      if (activeDownloads[targetId]) {
-        const next = { ...activeDownloads };
-        delete next[targetId];
-        activeDownloads = next;
-        // Re-check installed list so a finished download marks this console as installed.
-        const apps = await api.installedApps(targetId).catch(() => null);
-        const found = apps?.find((item) => item.productId?.toLowerCase() === pid.toLowerCase());
-        if (!closed && found) {
-          installedOn = { ...installedOn, [targetId]: found };
-        }
+
+      const state = consoleInstallState(pid, game.titleId, apps, events, sent, Date.now());
+      if (state?.kind === "available" && apps && events) availableOn.add(id);
+      else availableOn.delete(id);
+      if (!state) return;
+      if (state.kind === "active") {
+        delete installedOn[id];
+        activeDownloads[id] = state.event;
+        return;
       }
-    } catch (error) {
-      void api.log(`install events unavailable console=${targetId}: ${errorText(error)}`);
+      delete activeDownloads[id];
+      if (state.kind === "pending") return;
+      forgetPendingInstall(pending, entry);
+      if (state.kind === "installed") {
+        installedOn[id] = state.app;
+        if (sent && games.installedLoaded) void games.refreshInstalled();
+      } else {
+        delete installedOn[id];
+      }
+    } finally {
+      if (refreshing.get(id) === run) refreshing.delete(id);
     }
   }
 
   $effect(() => {
     // Wait for the detail so "installed" is matched against a real product id, not null.
     const pid = productId;
-    if (!pid || !canInstallOnConsole || consolesRequested) return;
+    if (!detailLoaded || !pid || !canInstallOnConsole || consolesRequested) return;
     consolesRequested = true;
     installStateLoading = true;
     api
       .listConsoles()
       .then(async (list) => {
+        if (closed) return;
         consoles = list;
-        const nextDownloads: Record<string, InstallEvent> = {};
-        const nextInstalled: Record<string, InstalledApp> = {};
         await Promise.all(
           list
-            .filter((c) => c.remoteManagementEnabled)
-            .map(async (target) => {
-              const [apps, events] = await Promise.all([
-                api.installedApps(target.id).catch((error) => {
-                  void api.log(`installed games unavailable console=${target.id}: ${errorText(error)}`);
-                  return null;
-                }),
-                api.installEvents(target.id).catch((error) => {
-                  void api.log(`install events unavailable console=${target.id}: ${errorText(error)}`);
-                  return null;
-                }),
-              ]);
-              if (events) {
-                const match = findActiveInstallForGame(events, pid, game.titleId);
-                if (match) nextDownloads[target.id] = match;
-              }
-              const found = apps?.find((item) => item.productId?.toLowerCase() === pid.toLowerCase());
-              if (found) nextInstalled[target.id] = found;
-            }),
+            .filter((target) => target.remoteManagementEnabled)
+            .map((target) => refreshInstallStateForTarget(target, pid)),
         );
         if (closed) return;
-        installedOn = nextInstalled;
-        activeDownloads = nextDownloads;
         installedAppsLoaded = true;
       })
       .catch((error) => {
@@ -157,28 +176,61 @@
 
   $effect(() => {
     const pid = productId;
-    if (!pid || !hasActiveDownloads) return;
-    const ids = Object.keys(activeDownloads);
+    const events = Object.values(downloads);
+    if (!pid || !events.length) return;
+    const downloading = targets.filter((target) => downloads[target.id]);
     const timer = setInterval(() => {
       if (closed) return;
-      for (const id of ids) void refreshInstallStateForTarget(id, pid);
-    }, 5_000);
+      for (const target of downloading) void refreshInstallStateForTarget(target, pid);
+    }, installPollDelay(events));
     return () => clearInterval(timer);
   });
 
   async function install(target: Console) {
-    if (!productId || installing || manageBlocked(target) || activeDownloads[target.id]) return;
+    const pid = productId;
+    const canSubmit = () =>
+      !closed &&
+      !installing &&
+      !removing &&
+      !refreshing.has(target.id) &&
+      !manageBlocked(target) &&
+      availableOn.has(target.id) &&
+      !downloads[target.id] &&
+      !installedOn[target.id];
+    if (!pid || !canSubmit()) return;
     if (!(await app.confirm(installPrompt(game.name, target.name)))) return;
+    if (!canSubmit()) return;
+    if (findPendingInstall(pending, target.id, { productId: pid, titleId: game.titleId })) return;
+    const key = installKey(target.id, pid);
     installing = target.id;
+    availableOn.delete(target.id);
+    const at = Date.now();
+    const event: InstallEvent = {
+      eventType: "InstallStarted",
+      eventTime: new Date(at).toISOString(),
+      productId: pid,
+      instanceId: null,
+      titleId: game.titleId,
+      name: game.name,
+      totalBytes: null,
+      streamedBytes: null,
+      readyToPlayBytes: null,
+      transferState: "Sending install",
+      progress: null,
+    };
+    let submission: PendingInstall = { at, event, sending: true };
+    pending.set(key, submission);
     try {
-      const sent = await api.installApp(target.id, productId);
+      const sent = await api.installApp(target.id, pid);
+      submission = { at, event: { ...event, transferState: "Install sent" } };
+      pending.set(key, submission);
       let status = { state: "pending" as "pending" | "succeeded" | "failed", message: null as string | null };
       if (sent.opId) {
         const opId = sent.opId;
         try {
           status = await pollOperation(() => api.remoteStatus(target.id, opId), {
             tries: 20,
-            stopped: () => closed,
+            stopped: () => games.pendingInstalls !== pending || pending.get(key) !== submission,
           });
         } catch (error) {
           if (isCommandError(error) && error.kind !== "message") throw error;
@@ -186,26 +238,10 @@
         }
       }
       if (status.state === "failed") {
+        if (pending.get(key) === submission) pending.delete(key);
         app.fail(status.message ?? `${target.name} couldn't queue the install.`);
       } else {
-        optimisticQueuedAt[target.id] = Date.now();
-        activeDownloads = {
-          ...activeDownloads,
-          [target.id]: {
-            eventType: "InstallStarted",
-            eventTime: new Date().toISOString(),
-            productId,
-            instanceId: null,
-            titleId: game.titleId,
-            name: game.name,
-            totalBytes: null,
-            streamedBytes: null,
-            readyToPlayBytes: null,
-            transferState: "Queued",
-            progress: null,
-          },
-        };
-        void refreshInstallStateForTarget(target.id, productId);
+        if (closed || pending.get(key) !== submission) return;
         app.notify(
           status.state === "succeeded"
             ? `${game.name} is queued on ${target.name}.`
@@ -213,9 +249,11 @@
         );
       }
     } catch (error) {
-      app.fail(error);
+      if (submission.sending) forgetPendingInstall(pending, [key, submission]);
+      if (games.pendingInstalls === pending) app.fail(error);
     } finally {
       installing = null;
+      void refreshInstallStateForTarget(target, pid);
     }
   }
 
@@ -227,7 +265,10 @@
         ? cancelInstallPrompt(game.name, target.name)
         : uninstallPrompt({ name: game.name, sizeBytes: installed?.sizeBytes ?? null }, target.name);
     if (!(await app.confirm(prompt))) return;
+    if (closed || installing || removing) return;
+    const entry = findPendingInstall(pending, target.id, { productId, titleId: game.titleId });
     removing = target.id;
+    refreshing.delete(target.id);
     try {
       const sent = await api.uninstallApp(target.id, instanceId);
       let status = { state: "pending" as "pending" | "succeeded" | "failed", message: null as string | null };
@@ -251,7 +292,7 @@
               : `${target.name} couldn't uninstall ${game.name}.`),
         );
       } else {
-        delete optimisticQueuedAt[target.id];
+        if (status.state === "succeeded") forgetPendingInstall(pending, entry);
         if (activeDownloads[target.id]) {
           const next = { ...activeDownloads };
           delete next[target.id];
@@ -336,10 +377,14 @@
     api
       .titleDetail(game.titleId)
       .then((d) => (detail = d))
-      .catch((error) => void api.log(`title detail unavailable: ${String(error?.message ?? error)}`));
+      .catch((error) => void api.log(`title detail unavailable: ${errorText(error)}`))
+      .finally(() => (detailLoaded = true));
     void loadAchievements();
     void tick().then(() => backButton?.focus({ preventScroll: true }));
     const refresh = () => {
+      if (productId && installedAppsLoaded) {
+        for (const target of targets) void refreshInstallStateForTarget(target, productId);
+      }
       if (tab === "captures") void captures.refresh();
       else void loadAchievements();
     };
@@ -454,11 +499,11 @@
               <Icon name="external" size={16} /> Microsoft Store
             </button>
             {#if canInstallOnConsole}
-              {#if installStateLoading}
+              {#if !detailLoaded || installStateLoading}
                 <div class="spinner small" aria-label="Checking console install status"></div>
               {:else if installedAppsLoaded && targets.length}
                 {#each targets as target (target.id)}
-                  {@const active = activeDownloads[target.id]}
+                  {@const active = downloads[target.id]}
                   {@const installed = installedOn[target.id]}
                   {#if active}
                     <div class="install-group">
@@ -503,12 +548,33 @@
                         {/if}
                         Uninstall from {target.name}
                       </button>
+                    {:else}
+                      <span class="install-status">Installed on {target.name}</span>
                     {/if}
+                  {:else if !availableOn.has(target.id)}
+                    <button
+                      class="btn"
+                      title={`Install status unavailable on ${target.name}`}
+                      disabled={refreshing.has(target.id) ||
+                        installing === target.id ||
+                        removing === target.id}
+                      onclick={() => productId && refreshInstallStateForTarget(target, productId)}
+                    >
+                      {#if refreshing.has(target.id)}
+                        <span class="spinner small"></span>
+                        Checking {target.name}…
+                      {:else}
+                        Retry install check on {target.name}
+                      {/if}
+                    </button>
                   {:else}
                     <button
                       class="btn"
                       title={manageBlocked(target) ?? undefined}
-                      disabled={!!installing || !!removing || !!manageBlocked(target)}
+                      disabled={!!installing ||
+                        !!removing ||
+                        refreshing.has(target.id) ||
+                        !!manageBlocked(target)}
                       onclick={() => install(target)}
                     >
                       {#if installing === target.id}
