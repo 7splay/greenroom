@@ -1,6 +1,6 @@
 [package]
 name = "greenroom"
-version = "0.1.0"
+version = "0.2.0"
 description = "The unofficial Xbox app for Mac, Linux and Steam Deck"
 authors = ["Oleksandr Prybylov"]
 license = "MIT"

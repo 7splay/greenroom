@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/7splay/greenroom/compare/v0.1.0...v0.2.0) (2026-12-23)
+
+
+### Features
+
+* add console download management, library improvements and signed app updates ([#2](https://github.com/7splay/greenroom/issues/2)) ([63fb633](https://github.com/7splay/greenroom/commit/63fb633262948654a5b74ed6a59c28705d35ba95))
+
+
+### Bug Fixes
+
+* **games:** keep remote installs visible while Xbox sleeps ([#1](https://github.com/7splay/greenroom/issues/1)) ([284ace1](https://github.com/7splay/greenroom/commit/284ace192807ab8aeadcc9b112d4c016679e9794))
+
 ## 0.1.0 (2026-12-13)
 
 
