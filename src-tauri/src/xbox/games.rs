@@ -137,6 +137,10 @@ pub struct Game {
     /// Store item category: `"game"`, `"dlc"`, or `"consumable"` (Store search / catalog only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_install_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_download_bytes: Option<i64>,
 }
 
 impl RawTitle {
@@ -236,6 +240,8 @@ impl RawTitle {
             product_id: self.product_id.filter(|p| super::remote::valid_product_id(p)),
             store_price: None,
             store_kind: None,
+            console_install_bytes: None,
+            console_download_bytes: None,
         })
     }
 }

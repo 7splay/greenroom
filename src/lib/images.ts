@@ -4,6 +4,24 @@ export const warmedImages = new Set<string>();
 /** How many library covers to warm before the games grid appears. */
 export const GAMES_ART_PRELOAD = 60;
 
+const inFlight = new Map<string, Promise<void>>();
+
+function warmImage(src: string): Promise<void> {
+  const request = inFlight.get(src);
+  if (request) return request;
+  const load = new Promise<void>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      warmedImages.add(src);
+      resolve();
+    };
+    img.onerror = () => resolve();
+    img.src = src;
+  }).finally(() => inFlight.delete(src));
+  inFlight.set(src, load);
+  return load;
+}
+
 /**
  * Decode cover URLs into the browser cache (and {@link warmedImages}).
  * Resolves when all finish or `timeoutMs` elapses — never blocks the UI forever.
@@ -21,21 +39,6 @@ export function warmImages(
     .filter((u) => !warmedImages.has(u));
   if (!pending.length) return Promise.resolve();
 
-  const load = Promise.all(
-    pending.map(
-      (src) =>
-        new Promise<void>((resolve) => {
-          const img = new Image();
-          const done = () => {
-            warmedImages.add(src);
-            resolve();
-          };
-          img.onload = done;
-          img.onerror = done;
-          img.src = src;
-        }),
-    ),
-  ).then(() => undefined);
-
+  const load = Promise.all(pending.map(warmImage)).then(() => undefined);
   return Promise.race([load, new Promise<void>((r) => setTimeout(r, timeoutMs))]);
 }

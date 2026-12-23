@@ -6,6 +6,7 @@
   import { api, type Settings } from "../lib/api";
   import { games } from "../lib/games.svelte";
   import { marketLabel, STORE_MARKETS } from "../lib/markets";
+  import { updates } from "../lib/updates.svelte";
   import { app } from "../lib/state.svelte";
 
   let settings = $state<Settings | null>(null);
@@ -168,6 +169,31 @@
     {/if}
   </section>
 
+  {#if updates.enabled}
+    <section>
+      <h2>Updates</h2>
+      <p class="hint" role="status">{updates.message}</p>
+      {#if updates.available}
+        {#if updates.available.body}
+          <details>
+            <summary>Release notes</summary>
+            <p class="notes">{updates.available.body}</p>
+          </details>
+        {/if}
+        <button class="btn primary" disabled={updates.busy} onclick={() => updates.install()}>
+          Update and restart
+        </button>
+      {:else if !updates.manual}
+        <button class="btn" disabled={updates.busy} onclick={() => updates.refresh()}>
+          Check for updates
+        </button>
+      {/if}
+      <a href="https://github.com/7splay/greenroom/releases/latest" target="_blank" rel="noreferrer">
+        View latest release
+      </a>
+    </section>
+  {/if}
+
   <section>
     <h2>About</h2>
     <p class="about">
@@ -183,6 +209,21 @@
 </div>
 
 <style>
+  summary {
+    cursor: pointer;
+  }
+  details {
+    margin: 12px 0;
+  }
+  .notes {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 12rem;
+    overflow: auto;
+  }
+  .btn + a {
+    margin-left: 12px;
+  }
   .sections {
     display: flex;
     flex-direction: column;

@@ -74,6 +74,7 @@ const GAMES: Game[] = NAMES.map(([name, platforms, pass], i) => {
     progress: current / total,
     completion: current === total ? "completed" : current > 0 ? "inProgress" : "notStarted",
     productId: `9NDEMO${i}`,
+    consoleInstallBytes: (20 + i * 11) * 1e9,
   };
 });
 
@@ -96,6 +97,7 @@ const GAME_PASS: Game[] = [
     progress: 0,
     completion: "none",
     productId: "9NGPASS1",
+    consoleDownloadBytes: 48e9,
   },
   {
     titleId: "GP9002",
@@ -113,6 +115,7 @@ const GAME_PASS: Game[] = [
     progress: 0,
     completion: "none",
     productId: "9NGPASS2",
+    consoleInstallBytes: 39e9,
   },
 ];
 
@@ -245,6 +248,16 @@ const DEMO_INSTALLS: InstallEvent[] = [
   },
 ];
 
+const demoConsoles = new Map(
+  CONSOLES.map(({ id }) => [
+    id,
+    {
+      apps: [...APPS],
+      queue: id === "DEMO1" ? DEMO_INSTALLS : ([] as InstallEvent[]),
+    },
+  ]),
+);
+
 function demoStoreMarket(): string {
   try {
     return globalThis.localStorage?.getItem("greenroom.storeMarket") || "US";
@@ -265,6 +278,7 @@ const wait = <T>(value: T, ms = 250) => new Promise<T>((resolve) => setTimeout((
 
 export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promise<T> {
   const args = (input ?? {}) as Record<string, unknown>;
+  const consoleData = demoConsoles.get(String(args.deviceId));
   const respond = (value: unknown, ms?: number) => wait(value, ms) as Promise<T>;
   switch (command) {
     case "restore":
@@ -292,10 +306,12 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     case "launch_app":
       return respond({ opId: "demo-op" }, 120);
     case "install_app": {
+      if (!consoleData) return respond(null);
+      const { queue } = consoleData;
       const pid = String(args.productId ?? "");
       const match = [...GAMES, ...GAME_PASS].find((g) => g.productId === pid);
-      if (match && !DEMO_INSTALLS.some((e) => e.productId === pid)) {
-        DEMO_INSTALLS.unshift({
+      if (match && !queue.some((e) => e.productId === pid)) {
+        queue.push({
           eventType: "InstallStarted",
           eventTime: new Date().toISOString(),
           productId: pid,
@@ -303,38 +319,57 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
           titleId: match.titleId,
           name: match.name,
           totalBytes: 36e9,
-          streamedBytes: 2e9,
+          streamedBytes: 0,
           readyToPlayBytes: 12e9,
-          transferState: "Downloading",
-          progress: 2 / 36,
+          transferState: "Queued",
+          progress: 0,
         });
       }
       return respond({ opId: "demo-op" }, 120);
     }
     case "install_events": {
-      // Advance demo downloads slightly on each poll so the progress bar moves live.
-      for (const item of DEMO_INSTALLS) {
+      if (!consoleData) return respond([]);
+      const { queue, apps } = consoleData;
+      // Only the first queued game advances.
+      const item = queue[0];
+      if (item) {
+        item.transferState = "Downloading";
         if (item.totalBytes && item.streamedBytes != null && item.streamedBytes < item.totalBytes) {
           item.streamedBytes = Math.min(item.totalBytes, item.streamedBytes + 2.5e9);
           item.progress = item.streamedBytes / item.totalBytes;
           item.eventTime = new Date().toISOString();
-          if (item.streamedBytes >= item.totalBytes) item.transferState = "Completed";
+          if (item.streamedBytes >= item.totalBytes) {
+            queue.shift();
+            apps.unshift({
+              name: item.name,
+              productId: item.productId,
+              titleId: item.titleId,
+              instanceId: item.instanceId,
+              isGame: true,
+              sizeBytes: item.totalBytes,
+              lastActive: null,
+            });
+          }
         }
       }
       return respond(
-        DEMO_INSTALLS.map((e) => ({ ...e })),
+        queue.map((e) => ({ ...e })),
         120,
       );
     }
     case "remote_status":
       return respond({ state: "succeeded", message: null });
     case "uninstall_app": {
-      const index = APPS.findIndex((a) => a.instanceId === args.instanceId);
-      if (index >= 0) APPS.splice(index, 1);
+      if (!consoleData) return respond(null);
+      const { apps, queue } = consoleData;
+      const download = queue.findIndex((item) => item.instanceId === args.instanceId);
+      if (download >= 0) queue.splice(download, 1);
+      const index = apps.findIndex((a) => a.instanceId === args.instanceId);
+      if (index >= 0) apps.splice(index, 1);
       return respond({ opId: "demo-op" }, 400);
     }
     case "installed_apps":
-      return respond([...APPS]);
+      return respond([...(consoleData?.apps ?? [])]);
     case "fresh_capture":
       return respond(args.capture);
     case "list_games":
@@ -386,7 +421,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
         publisherName: "Demo Publishing",
         releaseDate: "2021-11-09T00:00:00Z",
         genres: ["Action", "Adventure"],
-        productId: "9NDEMO0",
+        productId: [...GAMES, ...GAME_PASS].find((g) => g.titleId === args.titleId)?.productId ?? null,
       });
     case "achievements":
       return respond(ACHIEVEMENTS);

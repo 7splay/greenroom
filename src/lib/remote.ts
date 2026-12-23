@@ -5,7 +5,9 @@ import { isNumericTitleId } from "./games";
 import { defaultBindings, formatKeyCode, resolveRemoteAction, type KeyBindings } from "./keymap";
 import type { CapturedInput } from "./state.svelte";
 
-function findInstalledGame(item: InstalledApp, library: Game[]): Game | undefined {
+type GameIdentity = Pick<InstalledApp, "name" | "productId" | "titleId">;
+
+function findInstalledGame(item: GameIdentity, library: Game[]): Game | undefined {
   return library.find(
     (g) =>
       (item.titleId != null && g.titleId === item.titleId) ||
@@ -18,7 +20,7 @@ function findInstalledGame(item: InstalledApp, library: Game[]): Game | undefine
  * Square art for an installed title from the games library.
  * xccs installedApps has no images; title history is the verified source we already have.
  */
-export function installedArt(item: InstalledApp, library: Game[]): string | null {
+export function installedArt(item: GameIdentity, library: Game[]): string | null {
   const match = findInstalledGame(item, library);
   return match?.square ?? match?.cover ?? null;
 }

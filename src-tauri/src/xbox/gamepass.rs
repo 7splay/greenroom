@@ -346,6 +346,10 @@ struct CatalogAvailability {
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "PascalCase")]
 struct CatalogPackage {
+    #[serde(default, deserialize_with = "int")]
+    max_install_size_in_bytes: Option<i64>,
+    #[serde(default, deserialize_with = "int")]
+    max_download_size_in_bytes: Option<i64>,
     #[serde(default, deserialize_with = "many")]
     platform_dependencies: Vec<PlatformEntry>,
 }
@@ -690,6 +694,39 @@ fn store_kind_from_type(kind: Option<&str>) -> &'static str {
     }
 }
 
+// Display Catalog lists PC and Xbox packages together, often repeated across SKUs.
+// Treat alternate console builds as alternatives and show the largest reported size.
+fn console_package_sizes(product: &CatalogProduct) -> (Option<i64>, Option<i64>) {
+    let packages = product
+        .display_sku_availabilities
+        .iter()
+        .filter_map(|block| block.sku.as_ref())
+        .filter(|sku| {
+            sku.sku_type
+                .as_deref()
+                .is_none_or(|kind| kind.eq_ignore_ascii_case("full"))
+        })
+        .filter_map(|sku| sku.properties.as_ref())
+        .flat_map(|props| &props.packages)
+        .filter(|pkg| {
+            pkg.platform_dependencies.iter().any(|dep| {
+                dep.platform_name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case("Windows.Xbox"))
+            })
+        });
+    let install = packages
+        .clone()
+        .filter_map(|pkg| pkg.max_install_size_in_bytes)
+        .max()
+        .filter(|n| *n > 0);
+    let download = packages
+        .filter_map(|pkg| pkg.max_download_size_in_bytes)
+        .max()
+        .filter(|n| *n > 0);
+    (install, download)
+}
+
 fn product_to_game(
     product: CatalogProduct,
     market: StoreMarket,
@@ -714,6 +751,7 @@ fn product_to_game(
     let store_price = store_price_from_product(&product, market.code);
     let store_kind = Some(store_kind_from_type(product.product_type.as_deref()));
     let platforms = platforms_from_product(&product);
+    let (console_install_bytes, console_download_bytes) = console_package_sizes(&product);
     Some(Game {
         title_id,
         name,
@@ -763,6 +801,8 @@ fn product_to_game(
         product_id: Some(product_id),
         store_price,
         store_kind,
+        console_install_bytes,
+        console_download_bytes,
     })
 }
 
@@ -994,6 +1034,8 @@ fn suggest_to_game(product: SuggestProduct) -> Option<Game> {
         product_id: Some(product_id),
         store_price: None,
         store_kind: Some(store_kind_from_type(Some(kind))),
+        console_install_bytes: None,
+        console_download_bytes: None,
     })
 }
 
@@ -1277,6 +1319,28 @@ pub async fn game_pass_products(http: &Http, ids: &[String], market_code: &str) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn package_estimates_use_largest_console_build_and_ignore_pc() {
+        let package = |platform, install, download| {
+            json!({
+                "PlatformDependencies": [{"PlatformName": platform}],
+                "MaxInstallSizeInBytes": install,
+                "MaxDownloadSizeInBytes": download
+            })
+        };
+        let product: CatalogProduct = serde_json::from_value(json!({
+            "DisplaySkuAvailabilities": [{"Sku": {"SkuType": "full", "Properties": {
+                "Packages": [
+                    package("Windows.Desktop", 900, 850),
+                    package("Windows.Xbox", 200, 150),
+                    package("Windows.Xbox", 300, 180)
+                ]
+            }}}]
+        }))
+        .unwrap();
+        assert_eq!(console_package_sizes(&product), (Some(300), Some(180)));
+    }
 
     #[test]
     fn parses_tiers() {

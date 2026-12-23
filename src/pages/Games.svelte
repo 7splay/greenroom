@@ -6,12 +6,14 @@
   import PageHeader from "../components/PageHeader.svelte";
   import GameDetail from "./GameDetail.svelte";
   import type { Game } from "../lib/api";
+  import { app } from "../lib/state.svelte";
   import { formatPlaytime } from "../lib/format";
   import {
     DEFAULT_QUERY,
     filterGames,
     filterStoreGames,
     isFiltered,
+    isGamePick,
     PLATFORMS,
     SOURCE_CHIPS,
     summarize,
@@ -27,19 +29,45 @@
   let scrollTop = 0;
   let moreLoading = $state(false);
   const scroller = () => document.querySelector("main");
-  const current = $derived(games.get(games.openId));
+  // Keep the opened row while Store results or catalog pages are being replaced.
+  let selected = $state.raw<Game | null>(null);
+  const current = $derived(
+    selected && selected.titleId === games.openId ? selected : games.get(games.openId),
+  );
 
-  function onopen(game: Game) {
-    scrollTop = scroller()?.scrollTop ?? 0;
+  let randomButton = $state<HTMLButtonElement>();
+  let picking = $state(false);
+  let randomDetail = $state(false);
+  let pickRun = 0;
+  let previousPick: string | null = null;
+
+  function cancelPick() {
+    pickRun++;
+    picking = false;
+  }
+
+  function onopen(game: Game, random = false) {
+    cancelPick();
+    randomDetail = random;
+    if (!current) scrollTop = scroller()?.scrollTop ?? 0;
+    selected = game;
     games.openId = game.titleId;
     void tick().then(() => scroller()?.scrollTo({ top: 0 }));
   }
 
   async function onclose() {
+    cancelPick();
+    const fromRandom = randomDetail;
+    randomDetail = false;
     const id = games.openId;
     games.openId = null;
+    selected = null;
     await tick();
     scroller()?.scrollTo({ top: scrollTop });
+    if (fromRandom) {
+      randomButton?.focus({ preventScroll: true });
+      return;
+    }
     document
       .querySelector<HTMLElement>(`[data-title-id="${CSS.escape(id ?? "")}"]`)
       ?.focus({ preventScroll: true });
@@ -68,7 +96,9 @@
     ["all", "All platforms"],
   ];
 
+  const ascending = $derived((games.query.sort === "name") !== games.query.reverse);
   const STEP = GAMES_ART_PRELOAD;
+  const LOOKAHEAD = 2200;
   let limit = $state(STEP);
   const storeMode = $derived(games.searchingStore);
   const library = $derived(games.libraryItems);
@@ -91,8 +121,64 @@
   // Game Pass pages only when a Game Pass chip is on — Played alone never pulls the catalog.
   const canShowMore = $derived(!storeMode && (limit < shown.length || games.hasMoreGamePass));
 
+  const choices = $derived(shown.filter(isGamePick));
+  const useTier = $derived(!storeMode && games.gamePassOnly && games.hasMoreGamePass);
+  const canPick = $derived(
+    !catalogLoading &&
+      !catalogFailed &&
+      !(storeMode && games.storeLoading) &&
+      (choices.length > 0 || (useTier && (games.query.status === "all" || games.query.status === "noData"))),
+  );
+
+  // A changed search or category invalidates any outstanding catalog request.
+  $effect(() => {
+    void [JSON.stringify(games.query), games.storeFilter, games.storePlatform];
+    cancelPick();
+  });
+
+  async function pickRandom() {
+    if (picking || !canPick) return;
+    const run = ++pickRun;
+    picking = true;
+    try {
+      let pick: Game | undefined;
+      if (useTier) {
+        pick = await games.pickTierGame(previousPick, () => run !== pickRun);
+        if (current && pick?.titleId === previousPick) pick = undefined;
+      } else {
+        const alternatives = choices.filter((game) => game.titleId !== previousPick);
+        pick = alternatives[Math.floor(Math.random() * alternatives.length)];
+      }
+      if (run !== pickRun) return;
+      if (!pick && !current) pick = choices[0];
+      if (!pick) {
+        app.notify(current ? "No other games match these filters." : "No games match these filters.");
+        return;
+      }
+      previousPick = pick.titleId;
+      onopen(pick, true);
+    } catch (error) {
+      if (run === pickRun) app.fail(error);
+    } finally {
+      if (run === pickRun) picking = false;
+    }
+  }
+
+  // Prepare one page ahead, including square artwork in list mode.
+  $effect(() => {
+    if (current || storeMode || !shown.length || moreLoading || games.gamePassHydrating) return;
+    const upcoming = shown.slice(limit, limit + STEP);
+    const layout = games.layout;
+    const fetchCatalog = !upcoming.length && games.hasMoreGamePass;
+    const timer = setTimeout(() => {
+      if (fetchCatalog) void games.loadMoreGamePass();
+      else void warmImages(upcoming.map((game) => (layout === "list" ? game.square : game.cover)));
+    }, 100);
+    return () => clearTimeout(timer);
+  });
+
   async function showMore() {
-    if (moreLoading || !canShowMore) return;
+    if (current || moreLoading || games.gamePassHydrating || !canShowMore) return;
     moreLoading = true;
     try {
       if (limit >= shown.length && games.hasMoreGamePass) {
@@ -110,7 +196,7 @@
         return;
       }
       await warmImages(
-        updated.slice(limit, next).map((g) => g.cover ?? g.square),
+        updated.slice(limit, next).map((g) => (games.layout === "list" ? g.square : g.cover)),
         { limit: STEP, timeoutMs: 800 },
       );
       limit = next;
@@ -128,10 +214,9 @@
     const el = sentinel;
     const root = scroller();
     if (!el || !root) return false;
-    const gap = 240;
     const rootBox = root.getBoundingClientRect();
     const elBox = el.getBoundingClientRect();
-    return elBox.top < rootBox.bottom + gap;
+    return elBox.top < rootBox.bottom + LOOKAHEAD;
   }
 
   // Keep loading while the sentinel stays on screen (IO alone won't re-fire if it never left).
@@ -150,7 +235,7 @@
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) void showMore();
       },
-      { root, rootMargin: "240px", threshold: 0 },
+      { root, rootMargin: `0px 0px ${LOOKAHEAD}px 0px`, threshold: 0 },
     );
     io.observe(el);
     return () => io.disconnect();
@@ -161,7 +246,7 @@
       games.query.sort,
       games.query.platform,
       games.query.status,
-      games.query.onlyAchievements,
+      games.query.reverse,
       games.query.sources.played,
       games.query.sources.installed,
       games.query.sources.gamePassEssential,
@@ -181,7 +266,7 @@
   });
 
   function clear() {
-    games.query = { ...DEFAULT_QUERY, sort: games.query.sort };
+    games.query = { ...DEFAULT_QUERY, sort: games.query.sort, reverse: games.query.reverse };
     games.saveQuery();
     games.scheduleStoreSearch("");
     void games.ensureSources();
@@ -204,6 +289,7 @@
     window.addEventListener("app:search", focusSearch);
     window.addEventListener("app:refresh", refresh);
     return () => {
+      cancelPick();
       window.removeEventListener("app:search", focusSearch);
       window.removeEventListener("app:refresh", refresh);
     };
@@ -211,7 +297,12 @@
 </script>
 
 {#if current}
-  {#key current.titleId}<GameDetail game={current} {onclose} />{/key}
+  {#key current.titleId}<GameDetail
+      game={current}
+      {onclose}
+      onrandom={randomDetail && (choices.length > 1 || useTier) ? pickRandom : undefined}
+      {picking}
+    />{/key}
 {/if}
 
 <div class="page" hidden={!!current}>
@@ -227,6 +318,17 @@
         spellcheck="false"
       />
     </label>
+    <button
+      class="btn"
+      bind:this={randomButton}
+      onclick={pickRandom}
+      disabled={!canPick || picking}
+      aria-busy={picking}
+      title="Pick a game matching the current filters"
+    >
+      <Icon name="shuffle" size={17} />
+      {picking ? "Picking…" : "Random game"}
+    </button>
     <div class="segmented" role="group" aria-label="Layout">
       <button aria-pressed={games.layout === "grid"} onclick={() => games.setLayout("grid")} title="Grid">
         <Icon name="grid" size={17} />
@@ -278,29 +380,31 @@
     </div>
 
     <div class="filters">
-      <label class="field">
-        <Icon name="sort" size={16} />
+      <div class="field">
         <select class="select" bind:value={games.query.sort} aria-label="Sort">
           {#each SORTS as [value, label] (value)}<option {value}>{label}</option>{/each}
         </select>
-      </label>
+        <button
+          class="btn icon-only"
+          onclick={() => (games.query.reverse = !games.query.reverse)}
+          title={ascending ? "Sort descending" : "Sort ascending"}
+          aria-label={ascending ? "Sort descending" : "Sort ascending"}
+        >
+          <Icon name={ascending ? "sortAscending" : "sortDescending"} size={18} />
+        </button>
+      </div>
       <select class="select" bind:value={games.query.platform} aria-label="Platform">
         <option value="all">All platforms</option>
         {#each PLATFORMS as platform (platform)}<option value={platform}>{platform}</option>{/each}
       </select>
       <select class="select" bind:value={games.query.status} aria-label="Status">
         <option value="all">Any status</option>
+        <option value="hasData">Has achievement data</option>
+        <option value="noData">No achievement data</option>
         <option value="completed">Completed</option>
         <option value="inProgress">In progress</option>
         <option value="notStarted">Not started</option>
       </select>
-      <button
-        class="toggle"
-        aria-pressed={games.query.onlyAchievements}
-        onclick={() => (games.query.onlyAchievements = !games.query.onlyAchievements)}
-      >
-        <Icon name="trophy" size={15} /> Has achievements
-      </button>
     </div>
   {/if}
 
@@ -470,27 +574,6 @@
     align-items: center;
     gap: 6px;
     color: var(--muted);
-  }
-  .toggle {
-    height: 36px;
-    padding: 0 12px;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    border-radius: var(--radius);
-    border: 0;
-    background: var(--raised);
-    color: var(--muted);
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .toggle:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .toggle[aria-pressed="true"] {
-    background: var(--green);
-    color: #fff;
   }
   .empty p {
     margin: 8px 0 0;

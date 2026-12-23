@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Game, InstalledApp, InstallEvent } from "./api";
+import { remainingTime, sampleDownload } from "./downloads";
 import { defaultBindings } from "./keymap";
 import {
   activeInstalls,
@@ -219,6 +220,20 @@ const installEvent = (partial: Partial<InstallEvent> & Pick<InstallEvent, "name"
   transferState: "Downloading",
   progress: 0.5,
   ...partial,
+});
+
+describe("download estimates", () => {
+  it("requires progress on the same transfer and hides stalled estimates", () => {
+    const event = installEvent({ name: "Halo", totalBytes: 1200, streamedBytes: 100 });
+    const first = sampleDownload(event, undefined, 0);
+    expect(remainingTime(first)).toBeNull();
+    const next = { ...event, streamedBytes: 200 };
+    const sample = sampleDownload(next, first, 10_000);
+    expect(remainingTime(sample)).toBe("About 2 min left");
+    expect(remainingTime(sampleDownload(next, sample, 20_000))).toBeNull();
+    expect(remainingTime(sampleDownload({ ...next, instanceId: "other" }, first, 10_000))).toBeNull();
+    expect(sampleDownload({ ...next, transferState: "Paused" }, sample, 20_000)).toBeUndefined();
+  });
 });
 
 describe("activeInstalls and installStatusText", () => {

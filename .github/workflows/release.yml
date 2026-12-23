@@ -6,6 +6,11 @@ name: Release
 
 on:
   workflow_call:
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
     inputs:
       tag:
         description: Release tag, for example v0.2.0
@@ -27,6 +32,8 @@ jobs:
     permissions:
       contents: write
     strategy:
+      # Each platform updates the same latest.json release asset.
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -61,12 +68,17 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - id: changelog
+        run: node .github/scripts/update-notes.mjs
       - uses: tauri-apps/tauri-action@v1
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ inputs.tag }}
           releaseName: Greenroom ${{ inputs.tag }}
-          releaseBody: See the changelog for details.
+          releaseBody: ${{ steps.changelog.outputs.notes }}
+          uploadUpdaterJson: true
           releaseDraft: true
-          args: ${{ matrix.args }}
+          args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}

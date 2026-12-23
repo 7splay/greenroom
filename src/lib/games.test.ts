@@ -68,6 +68,28 @@ describe("filterGames", () => {
     const sorted = filterGames(library, { ...DEFAULT_QUERY, sort: "timePlayed" }, playtime);
     expect(sorted.map((g) => g.titleId)).toEqual(["2", "1", "3"]);
   });
+  it("reverses the chosen sort while keeping missing playtime last", () => {
+    const query = { ...DEFAULT_QUERY, reverse: true };
+    expect(filterGames(library, { ...query, sort: "timePlayed" }, playtime).map((g) => g.titleId)).toEqual([
+      "1",
+      "2",
+      "3",
+    ]);
+    expect(filterGames(library, { ...query, sort: "name" }, playtime).map((g) => g.titleId)).toEqual([
+      "1",
+      "2",
+      "3",
+    ]);
+    expect(filterGames(library, query, playtime).map((g) => g.titleId)).toEqual(["2", "1", "3"]);
+  });
+  it("distinguishes missing achievement data from zero unlocks", () => {
+    const unknown = game("5", "Unknown", { hasAchievements: false, completion: "none" });
+    const rows = [...library, unknown];
+    expect(filterGames(rows, { ...DEFAULT_QUERY, status: "noData" }, {})).toEqual([unknown]);
+    expect(filterGames(rows, { ...DEFAULT_QUERY, status: "hasData" }, {})).toEqual(
+      filterGames(library, DEFAULT_QUERY, {}),
+    );
+  });
   it("filters by platform, status and search", () => {
     expect(
       filterGames(library, { ...DEFAULT_QUERY, platform: "Xbox Series" }, {}).map((g) => g.name),
@@ -83,14 +105,19 @@ describe("filterGames", () => {
 });
 
 describe("library sources", () => {
-  it("toggles independently and refuses to clear the last source", () => {
+  it("switches between Ultimate and Played only when clearing the last source", () => {
     const next = toggleSource(DEFAULT_SOURCES, "installed");
     expect(next).toEqual({ ...DEFAULT_SOURCES, installed: true });
-    expect(toggleSource({ ...DEFAULT_SOURCES, played: false, installed: true }, "installed")).toEqual({
-      ...DEFAULT_SOURCES,
-      played: false,
-      installed: true,
-    });
+    const installed = toggleSource(next, "played");
+    expect(installed).toEqual({ ...DEFAULT_SOURCES, played: false, installed: true });
+    const ultimate = { ...DEFAULT_SOURCES, played: false, gamePassUltimate: true };
+    expect(toggleSource(installed, "installed")).toEqual(ultimate);
+    expect(toggleSource(DEFAULT_SOURCES, "played")).toEqual(ultimate);
+    for (const tier of ["gamePassEssential", "gamePassPremium", "gamePassUltimate"] as const) {
+      expect(toggleSource({ ...DEFAULT_SOURCES, played: false, [tier]: true }, tier)).toEqual(
+        DEFAULT_SOURCES,
+      );
+    }
     expect(sourceCount(DEFAULT_SOURCES)).toBe(1);
   });
 

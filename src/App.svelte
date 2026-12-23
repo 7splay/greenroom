@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { updates } from "./lib/updates.svelte";
   import { onMount } from "svelte";
   import Banners from "./components/Banners.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
@@ -90,6 +91,7 @@
   onMount(() => {
     if (streamDemoMode) return;
     void app.restore();
+    if (updates.enabled) void updates.refresh(true);
     void keymap.load();
     const onStreamDemo = (event: Event) => {
       const detail = (event as CustomEvent<{ consoleId: string; name: string }>).detail;
