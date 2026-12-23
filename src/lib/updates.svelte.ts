@@ -39,7 +39,6 @@ class Updates {
     const update = this.available;
     if (!update || this.busy) return;
     this.busy = true;
-    let confirmed = false;
     try {
       if (
         !(await app.confirm({
@@ -49,7 +48,6 @@ class Updates {
         }))
       )
         return;
-      confirmed = true;
       let total = 0;
       let received = 0;
       this.message = "Downloading update…";
@@ -68,10 +66,9 @@ class Updates {
       this.message = "Update installed. Restart Greenroom to finish.";
       await relaunch();
     } catch {
-      if (!this.manual)
-        this.message = "Couldn't install the update. Check for updates again or use GitHub Releases.";
+      if (!this.manual) this.message = "Couldn't install the update. Try again or use GitHub Releases.";
     } finally {
-      if (confirmed) {
+      if (this.manual) {
         this.available = null;
         await update.close().catch(() => {});
       }
