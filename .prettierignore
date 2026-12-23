@@ -4,3 +4,4 @@ src-tauri/target/
 src-tauri/gen/
 package-lock.json
 CHANGELOG.md
+src-tauri/tauri.conf.json
