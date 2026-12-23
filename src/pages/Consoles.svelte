@@ -11,13 +11,22 @@
   let loading = $state(false);
   let loaded = $state(false);
   let remoteId = $state<string | null>(null);
+  let section = $state<"remote" | "apps">("remote");
+
+  function openConsole(id: string, tab: typeof section) {
+    section = tab;
+    remoteId = id;
+  }
+
   const remote = $derived(consoles.find((c) => c.id === remoteId) ?? null);
 
   async function closeRemote() {
     const id = remoteId;
     remoteId = null;
     await tick();
-    document.querySelector<HTMLElement>(`[data-console-id="${CSS.escape(id ?? "")}"] .open`)?.focus();
+    document
+      .querySelector<HTMLElement>(`[data-console-id="${CSS.escape(id ?? "")}"] .open-${section}`)
+      ?.focus();
   }
 
   let waking = $state<string | null>(null);
@@ -61,7 +70,12 @@
 </script>
 
 {#if remote}
-  {#key remote.id}<Remote device={remote} onclose={closeRemote} onpower={refresh} />{/key}
+  {#key remote.id}<Remote
+      device={remote}
+      initialTab={section}
+      onclose={closeRemote}
+      onpower={refresh}
+    />{/key}
 {/if}
 
 <div hidden={!!remote}>
@@ -121,9 +135,14 @@
               </div>
             {/each}
             <div class="actions">
-              <button class="btn primary open" onclick={() => (remoteId = item.id)}>
+              <button class="btn primary open-remote" onclick={() => openConsole(item.id, "remote")}>
                 <Icon name="gamepad" size={17} /> Remote
               </button>
+              {#if item.remoteManagementEnabled}
+                <button class="btn open-apps" onclick={() => openConsole(item.id, "apps")}>
+                  <Icon name="games" size={17} /> Manage games
+                </button>
+              {/if}
               {#if state !== "On" && item.remoteManagementEnabled}
                 <button class="btn" disabled={!!waking} onclick={() => wake(item)}>
                   <Icon name="power" size={17} />
@@ -236,6 +255,7 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 6px;
   }

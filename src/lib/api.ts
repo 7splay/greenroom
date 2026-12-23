@@ -103,6 +103,8 @@ export type Game = {
   storePrice?: StorePrice | null;
   /** Store item category: game, dlc, or consumable (Store search / catalog hydrate). */
   storeKind?: StoreKind | null;
+  consoleInstallBytes?: number;
+  consoleDownloadBytes?: number;
 };
 export type TitleDetail = {
   description: string | null;
