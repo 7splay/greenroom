@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import CaptureGrid from "../components/CaptureGrid.svelte";
   import Cover from "../components/Cover.svelte";
@@ -25,7 +25,15 @@
     type TitleDetail,
   } from "../lib/api";
   import { captures } from "../lib/captures.svelte";
-  import { formatDate, formatPlaytime, formatStoreMsrp, formatStorePrice, relativeTime } from "../lib/format";
+  import { remainingTime, sampleDownload, type DownloadSample } from "../lib/downloads";
+  import {
+    formatBytes,
+    formatDate,
+    formatPlaytime,
+    formatStoreMsrp,
+    formatStorePrice,
+    relativeTime,
+  } from "../lib/format";
   import { gamePassFullLabel } from "../lib/games";
   import { games } from "../lib/games.svelte";
   import {
@@ -48,7 +56,22 @@
   type Tab = "overview" | "achievements" | "captures";
   const PAGE = 50;
 
-  let { game, onclose }: { game: Game; onclose: () => void } = $props();
+  let {
+    game: selected,
+    onclose,
+    onrandom,
+    picking = false,
+  }: {
+    game: Game;
+    onclose: () => void;
+    onrandom?: () => void;
+    picking?: boolean;
+  } = $props();
+  // Games keys this component by title. Late command callbacks must never read
+  // a parent selection that has already been cleared or switched to another game.
+  const game = untrack(() => selected);
+  const samples = new SvelteMap<string, DownloadSample>();
+  let catalog = $state.raw<Game | null>(null);
 
   let tab = $state<Tab>("overview");
   let detail = $state<TitleDetail | null>(null);
@@ -63,6 +86,7 @@
   let limit = $state(PAGE);
   let selecting = $state(false);
   let backButton = $state<HTMLButtonElement>();
+  let nextButton = $state<HTMLButtonElement>();
   let consoles = $state<Console[]>([]);
   let consolesRequested = false;
   /** Installed entry per console id when this game is already installed there. */
@@ -84,6 +108,28 @@
   const canInstallOnConsole = $derived(
     game.platforms.length === 0 || game.platforms.some((p) => p.startsWith("Xbox")),
   );
+  const packageInfo = $derived(productId === game.productId ? (catalog ?? game) : catalog);
+  const estimatedSize = $derived(formatBytes(packageInfo?.consoleInstallBytes));
+  const downloadSize = $derived(formatBytes(packageInfo?.consoleDownloadBytes));
+
+  $effect(() => {
+    const pid = productId;
+    if (!detailLoaded || !pid || !canInstallOnConsole) return;
+    if (pid === game.productId && (game.consoleInstallBytes || game.consoleDownloadBytes)) return;
+    let stale = false;
+    api
+      .gamePassProducts([pid])
+      .then(([product]) => {
+        if (!stale && product?.productId === pid) catalog = product;
+      })
+      .catch(() => {
+        // Package metadata is optional. Console inventory still supplies actual usage.
+      });
+    return () => {
+      stale = true;
+    };
+  });
+
   // Consoles with remote features on; installs/uninstalls work even while they sleep.
   const targets = $derived(consoles.filter((c) => c.remoteManagementEnabled));
 
@@ -128,6 +174,10 @@
       const state = consoleInstallState(pid, game.titleId, apps, events, sent, Date.now());
       if (state?.kind === "available" && apps && events) availableOn.add(id);
       else availableOn.delete(id);
+      const sample =
+        state?.kind === "active" ? sampleDownload(state.event, samples.get(id), Date.now()) : undefined;
+      if (sample) samples.set(id, sample);
+      else samples.delete(id);
       if (!state) return;
       if (state.kind === "active") {
         delete installedOn[id];
@@ -253,7 +303,7 @@
       if (games.pendingInstalls === pending) app.fail(error);
     } finally {
       installing = null;
-      void refreshInstallStateForTarget(target, pid);
+      if (!closed) void refreshInstallStateForTarget(target, pid);
     }
   }
 
@@ -380,7 +430,7 @@
       .catch((error) => void api.log(`title detail unavailable: ${errorText(error)}`))
       .finally(() => (detailLoaded = true));
     void loadAchievements();
-    void tick().then(() => backButton?.focus({ preventScroll: true }));
+    void tick().then(() => (nextButton ?? backButton)?.focus({ preventScroll: true }));
     const refresh = () => {
       if (productId && installedAppsLoaded) {
         for (const target of targets) void refreshInstallStateForTarget(target, productId);
@@ -442,9 +492,23 @@
   {/if}
 
   <header class="head">
-    <button class="btn ghost back" bind:this={backButton} onclick={onclose} title="Back (Esc)">
-      <Icon name="back" size={18} /> Games
-    </button>
+    <div class="detail-nav">
+      <button class="btn ghost" bind:this={backButton} onclick={onclose} title="Back (Esc)">
+        <Icon name="back" size={18} /> Games
+      </button>
+      {#if onrandom}
+        <button
+          class="btn"
+          bind:this={nextButton}
+          onclick={onrandom}
+          disabled={picking || !!installing || !!removing}
+          aria-busy={picking}
+        >
+          <Icon name="shuffle" size={17} />
+          {picking ? "Picking…" : "Pick another"}
+        </button>
+      {/if}
+    </div>
     <div class="identity">
       <div class="poster"><Cover src={game.cover} placeholder="games" /></div>
       <div class="title">
@@ -481,6 +545,12 @@
             <dt>Last played</dt>
             <dd>{game.lastPlayed ? relativeTime(game.lastPlayed) : "—"}</dd>
           </div>
+          {#if canInstallOnConsole && (estimatedSize || downloadSize)}
+            <div>
+              <dt>{estimatedSize ? "Estimated install size" : "Estimated download"}</dt>
+              <dd>Up to {estimatedSize ?? downloadSize}</dd>
+            </div>
+          {/if}
           {#if game.storePrice}
             <div>
               <dt>Store price</dt>
@@ -505,11 +575,15 @@
                 {#each targets as target (target.id)}
                   {@const active = downloads[target.id]}
                   {@const installed = installedOn[target.id]}
+                  {@const eta = remainingTime(samples.get(target.id))}
+                  {@const used = formatBytes(installed?.sizeBytes)}
                   {#if active}
                     <div class="install-group">
                       <span class="install-status" title={installStatusText(active)}>
                         <Icon name="download" size={16} />
-                        <span>{installButtonText(active, target.name)}</span>
+                        <span>
+                          {installButtonText(active, target.name)}{#if eta}<small>{eta}</small>{/if}
+                        </span>
                         {#if active.progress != null}
                           <span
                             class="install-bar"
@@ -522,7 +596,7 @@
                           class="btn icon-only"
                           title={manageBlocked(target) ?? `Cancel download on ${target.name}`}
                           aria-label={`Cancel download on ${target.name}`}
-                          disabled={!!installing || !!removing || !!manageBlocked(target)}
+                          disabled={picking || !!installing || !!removing || !!manageBlocked(target)}
                           onclick={() => removeFromConsole(target, active.instanceId!, "cancel")}
                         >
                           {#if removing === target.id}
@@ -538,7 +612,7 @@
                       <button
                         class="btn"
                         title={manageBlocked(target) ?? `Uninstall from ${target.name}`}
-                        disabled={!!installing || !!removing || !!manageBlocked(target)}
+                        disabled={picking || !!installing || !!removing || !!manageBlocked(target)}
                         onclick={() => removeFromConsole(target, installed.instanceId!, "uninstall")}
                       >
                         {#if removing === target.id}
@@ -546,10 +620,14 @@
                         {:else}
                           <Icon name="trash" size={16} />
                         {/if}
-                        Uninstall from {target.name}
+                        Uninstall from {target.name}{#if used}
+                          · {used}{/if}
                       </button>
                     {:else}
-                      <span class="install-status">Installed on {target.name}</span>
+                      <span class="install-status">
+                        Installed on {target.name}{#if used}
+                          · {used}{/if}
+                      </span>
                     {/if}
                   {:else if !availableOn.has(target.id)}
                     <button
@@ -571,7 +649,8 @@
                     <button
                       class="btn"
                       title={manageBlocked(target) ?? undefined}
-                      disabled={!!installing ||
+                      disabled={picking ||
+                        !!installing ||
                         !!removing ||
                         refreshing.has(target.id) ||
                         !!manageBlocked(target)}
@@ -817,7 +896,9 @@
   .head {
     padding: 16px var(--gutter) 0;
   }
-  .back {
+  .detail-nav {
+    display: flex;
+    gap: 8px;
     margin-left: -12px;
     margin-bottom: 12px;
   }
@@ -829,12 +910,14 @@
   .banner + .head .poster {
     margin-top: -96px;
   }
-  .banner + .head .back {
+  .banner + .head .detail-nav {
     position: absolute;
     top: 12px;
     left: calc(var(--gutter) - 12px);
     margin: 0;
     z-index: 1;
+  }
+  .banner + .head .detail-nav .ghost:not(:hover) {
     background: var(--bg);
   }
   .poster {
@@ -853,7 +936,7 @@
     flex: 1;
     padding-bottom: 4px;
     display: grid;
-    grid-template-columns: minmax(180px, 1fr) auto;
+    grid-template-columns: minmax(180px, 1fr) fit-content(55%);
     column-gap: 16px;
     row-gap: 0;
     align-items: start;
@@ -909,7 +992,7 @@
     grid-column: 2;
     grid-row: 1 / span 2;
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     justify-content: flex-end;
     align-items: center;
     gap: 8px;
@@ -932,6 +1015,15 @@
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
+  }
+  .install-status:has(small) {
+    height: auto;
+    padding-block: 6px;
+  }
+  .install-status small {
+    display: block;
+    font-weight: 400;
+    color: var(--muted);
   }
   .install-bar {
     position: absolute;

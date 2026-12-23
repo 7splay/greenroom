@@ -5,6 +5,9 @@ import {
   DEFAULT_QUERY,
   DEFAULT_SOURCES,
   enrichStoreResults,
+  isGamePick,
+  matchingGames,
+  shuffled,
   isNumericTitleId,
   lowestGamePassTier,
   mergeInstalledGames,
@@ -60,9 +63,11 @@ function savedQuery(): GameQuery {
   try {
     const saved = JSON.parse(globalThis.localStorage?.getItem(QUERY_KEY) ?? "{}") as Partial<GameQuery> & {
       onlyGamePass?: boolean;
+      onlyAchievements?: boolean;
       library?: string;
     };
-    const { onlyGamePass, library, sources: savedSources, ...rest } = saved;
+    const { onlyGamePass, onlyAchievements, library, sources: savedSources, ...rest } = saved;
+    if (onlyAchievements && (!rest.status || rest.status === "all")) rest.status = "hasData";
     let sources: LibrarySources = { ...DEFAULT_SOURCES, ...(savedSources ?? {}) };
     if (!savedSources) {
       if (library === "installed") sources = { ...DEFAULT_SOURCES, played: false, installed: true };
@@ -275,17 +280,39 @@ class GameStore {
     );
   }
 
+  private get activeTierIds(): readonly string[] {
+    const s = this.query.sources;
+    if (s.gamePassEssential) return this.essentialState.ids;
+    if (s.gamePassPremium) return this.premiumState.ids;
+    if (s.gamePassUltimate) return this.ultimateState.ids;
+    return [];
+  }
+
+  /** Sample the full tier without advancing the user's browsing position. */
+  async pickTierGame(previous: string | null, cancelled: () => boolean): Promise<Game | undefined> {
+    const epoch = this.catalogEpoch;
+    const ids = shuffled(this.activeTierIds);
+    const known = new SvelteMap(this.libraryItems.map((game) => [game.productId, game]));
+    let fallback: Game | undefined;
+    while (ids.length) {
+      const batch = ids.splice(0, 20);
+      const missing = batch.filter((id) => !known.has(id));
+      if (missing.length) {
+        for (const game of await api.gamePassProducts(missing)) known.set(game.productId, game);
+      }
+      if (cancelled() || epoch !== this.catalogEpoch) return;
+      const batchGames = batch.flatMap((id) => known.get(id) ?? []);
+      const matches = matchingGames(batchGames, this.query).filter(isGamePick);
+      fallback ??= matches[0];
+      const pick = matches.find((game) => game.titleId !== previous);
+      if (pick) return pick;
+    }
+    return fallback;
+  }
+
   /** Size of the active library (total SIGLS count when browsing a Game Pass tier alone). */
   get availableCount(): number {
-    if (this.gamePassOnly) {
-      const s = this.query.sources;
-      const tierTotal = s.gamePassEssential
-        ? this.essentialState.ids.length
-        : s.gamePassPremium
-          ? this.premiumState.ids.length
-          : this.ultimateState.ids.length;
-      return Math.max(this.libraryItems.length, tierTotal);
-    }
+    if (this.gamePassOnly) return Math.max(this.libraryItems.length, this.activeTierIds.length);
     return availableLibraryCount(this.libraryItems);
   }
 
@@ -386,7 +413,6 @@ class GameStore {
 
   toggleSource(key: keyof LibrarySources) {
     const sources = toggleSource(this.query.sources, key);
-    if (sources === this.query.sources) return;
     this.query = { ...this.query, sources };
     this.saveQuery();
     void this.ensureSources();
@@ -401,7 +427,7 @@ class GameStore {
       const games = await api.listGames();
       if (epoch !== this.epoch) return;
       await warmImages(
-        games.map((g) => g.cover ?? g.square),
+        games.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
         { limit: GAMES_ART_PRELOAD },
       );
       if (epoch !== this.epoch) return;
@@ -468,7 +494,7 @@ class GameStore {
       const games = await api.gamePassProducts(slice);
       if (epoch !== this.catalogEpoch) return 0;
       await warmImages(
-        games.map((g) => g.cover ?? g.square),
+        games.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
         { limit: GAMES_ART_PRELOAD },
       );
       if (epoch !== this.catalogEpoch) return 0;
@@ -549,7 +575,7 @@ class GameStore {
       if (epoch !== this.epoch) return;
       this.installedApps = lists.flat();
       await warmImages(
-        this.installed.map((g) => g.cover ?? g.square),
+        this.installed.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
         { limit: GAMES_ART_PRELOAD },
       );
       if (epoch !== this.epoch) return;
@@ -669,7 +695,7 @@ class GameStore {
       if (run !== this.storeRun || epoch !== this.epoch) return;
       const enriched = enrichStoreResults(hits, this.items);
       await warmImages(
-        enriched.map((g) => g.cover ?? g.square),
+        enriched.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
         { limit: GAMES_ART_PRELOAD },
       );
       if (run !== this.storeRun || epoch !== this.epoch) return;

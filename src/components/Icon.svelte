@@ -10,6 +10,8 @@
     refresh: "M20 11a8 8 0 0 0-14.3-4.6L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.6L20 16M20 20v-4h-4",
     grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
     list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
+    shuffle:
+      "M3 6h2c6 0 7 12 13 12h3m-3-3 3 3-3 3M3 18h2c2 0 3.5-1.6 5-3.6M14 9.6C15.5 7.6 16.5 6 18 6h3m-3-3 3 3-3 3",
     search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4",
     download: "M12 4v11M7 10l5 5 5-5M5 20h14",
     link: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
@@ -23,6 +25,8 @@
     check: "M5 12.5l4.5 4.5L19 7.5",
     filter: "M4 5h16l-6 7.5V19l-4-2v-4.5z",
     sort: "M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3",
+    sortAscending: "M6 20V4M2 8l4-4 4 4M13 6h3M13 12h6M13 18h9",
+    sortDescending: "M6 4v16M2 16l4 4 4-4M13 6h9M13 12h6M13 18h3",
     copy: "M9 9h10v11H9zM5 15V4h10",
     logout: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
     external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",

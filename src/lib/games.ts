@@ -1,7 +1,7 @@
 import type { Game, InstalledApp } from "./api";
 
 export type GameSort = "lastPlayed" | "timePlayed" | "name" | "completion" | "achievements";
-export type StatusFilter = "all" | "completed" | "inProgress" | "notStarted";
+export type StatusFilter = "all" | "hasData" | "noData" | "completed" | "inProgress" | "notStarted";
 /** Game Pass subscription tiers; each is its own independent filter chip. */
 export type GamePassTier = "essential" | "premium" | "ultimate";
 export type GamePassBadge = GamePassTier | "gamePass";
@@ -24,7 +24,7 @@ export type GameQuery = {
   sort: GameSort;
   platform: string; // "all" or one of PLATFORMS
   status: StatusFilter;
-  onlyAchievements: boolean;
+  reverse: boolean;
   sources: LibrarySources;
 };
 
@@ -41,7 +41,7 @@ export const DEFAULT_QUERY: GameQuery = {
   sort: "lastPlayed",
   platform: "all",
   status: "all",
-  onlyAchievements: false,
+  reverse: false,
   sources: { ...DEFAULT_SOURCES },
 };
 
@@ -56,26 +56,39 @@ export const SOURCE_CHIPS: Array<{ key: keyof LibrarySources; label: string }> =
 const time = (iso: string | null) => (iso ? new Date(iso).getTime() || 0 : 0);
 const byName = (a: Game, b: Game) => a.name.localeCompare(b.name, "en", { sensitivity: "base" });
 
-export function filterGames(games: Game[], query: GameQuery, playtime: Record<string, number>): Game[] {
+export function matchingGames(games: Game[], query: GameQuery): Game[] {
   const needle = query.search.trim().toLowerCase();
-  const list = games.filter(
+  return games.filter(
     (g) =>
       g.isGame &&
       (!needle || g.name.toLowerCase().includes(needle)) &&
       (query.platform === "all" || g.platforms.includes(query.platform)) &&
-      (query.status === "all" || g.completion === query.status) &&
-      (!query.onlyAchievements || g.hasAchievements),
+      (query.status === "all" ||
+        (query.status === "hasData" && g.hasAchievements) ||
+        (query.status === "noData" && !g.hasAchievements) ||
+        g.completion === query.status),
   );
+}
+
+export function filterGames(games: Game[], query: GameQuery, playtime: Record<string, number>): Game[] {
+  const list = matchingGames(games, query);
   const minutes = (g: Game) => playtime[g.titleId] ?? -1;
+  const direction = query.reverse ? -1 : 1;
+  // Keep missing values at the end in either direction.
+  const numeric = (a: number, b: number) => Number(a < 0) - Number(b < 0) || direction * (b - a);
+  const played = (game: Game) => time(game.lastPlayed) || -1;
   const compare: Record<GameSort, (a: Game, b: Game) => number> = {
-    lastPlayed: (a, b) => time(b.lastPlayed) - time(a.lastPlayed) || byName(a, b),
-    timePlayed: (a, b) => minutes(b) - minutes(a) || byName(a, b),
-    name: byName,
+    lastPlayed: (a, b) => numeric(played(a), played(b)) || byName(a, b),
+    timePlayed: (a, b) => numeric(minutes(a), minutes(b)) || byName(a, b),
+    name: (a, b) => direction * byName(a, b),
     completion: (a, b) =>
-      Number(b.hasAchievements) - Number(a.hasAchievements) || b.progress - a.progress || byName(a, b),
+      numeric(a.hasAchievements ? a.progress : -1, b.hasAchievements ? b.progress : -1) || byName(a, b),
     achievements: (a, b) =>
-      b.achievements.current - a.achievements.current ||
-      b.achievements.currentGamerscore - a.achievements.currentGamerscore ||
+      numeric(
+        a.hasAchievements ? a.achievements.current : -1,
+        b.hasAchievements ? b.achievements.current : -1,
+      ) ||
+      direction * (b.achievements.currentGamerscore - a.achievements.currentGamerscore) ||
       byName(a, b),
   };
   return list.sort(compare[query.sort]);
@@ -90,13 +103,7 @@ export function isFiltered(query: GameQuery): boolean {
     sources.gamePassEssential ||
     sources.gamePassPremium ||
     sources.gamePassUltimate;
-  return (
-    query.search.trim() !== "" ||
-    query.platform !== "all" ||
-    query.status !== "all" ||
-    query.onlyAchievements ||
-    sourcesChanged
-  );
+  return query.search.trim() !== "" || query.platform !== "all" || query.status !== "all" || sourcesChanged;
 }
 
 export function sourceCount(sources: LibrarySources): number {
@@ -124,7 +131,7 @@ export function normalizeSources(sources: LibrarySources): LibrarySources {
 /**
  * Toggle one library source.
  * Game Pass tiers are mutually exclusive (switching tiers replaces the previous one).
- * Keeps at least one source on so the page never goes blank by accident.
+ * Clearing the last source switches between the library and the full Game Pass catalog.
  */
 export function toggleSource(sources: LibrarySources, key: keyof LibrarySources): LibrarySources {
   const isTier = GAME_PASS_KEYS.includes(key);
@@ -136,8 +143,22 @@ export function toggleSource(sources: LibrarySources, key: keyof LibrarySources)
   } else {
     next[key] = !sources[key];
   }
-  if (sourceCount(next) === 0) return sources;
+  if (sourceCount(next) === 0) next[isTier ? "played" : "gamePassUltimate"] = true;
   return next;
+}
+
+/** Sample without replacement, so a second pick can skip the previous title. */
+export function shuffled<T>(items: readonly T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j]!, result[i]!];
+  }
+  return result;
+}
+
+export function isGamePick(game: Game): boolean {
+  return game.isGame && (!game.storeKind || game.storeKind === "game");
 }
 
 export function summarize(games: Game[], playtime: Record<string, number>) {
@@ -433,6 +454,8 @@ export function enrichStoreResults(results: Game[], played: Game[]): Game[] {
           platforms: [...new Set([...known.platforms, ...hit.platforms])],
           storePrice: hit.storePrice ?? known.storePrice,
           storeKind: hit.storeKind ?? known.storeKind,
+          consoleInstallBytes: hit.consoleInstallBytes,
+          consoleDownloadBytes: hit.consoleDownloadBytes,
         }
       : hit;
 
