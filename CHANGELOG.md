@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/7splay/greenroom/compare/v0.2.0...v0.2.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **release:** bump Cargo.lock with release-please ([#5](https://github.com/7splay/greenroom/issues/5)) ([2837866](https://github.com/7splay/greenroom/commit/2837866751eb182a9754216d3e1e540e5c486593))
+
 ## [0.2.0](https://github.com/7splay/greenroom/compare/v0.1.0...v0.2.0) (2026-12-23)
 
 
