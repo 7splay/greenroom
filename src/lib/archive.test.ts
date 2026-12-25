@@ -80,7 +80,7 @@ it("cancels a running transfer and frees the slot for the next job", async () =>
   const next = archive.enqueue(clip("next"));
   archive.cancel(archive.jobs.get("first")!);
   expect(await Promise.all([first, next])).toEqual([null, "next.mp4"]);
-  expect(api.cancelCapture).toHaveBeenCalledWith("first");
+  expect(api.cancelCapture).toHaveBeenCalledWith("first", archive.jobs.get("first")!.transferId);
   expect(archive.jobs.get("first")?.status).toBe("canceled");
   expect(app.fail).not.toHaveBeenCalled();
 });
@@ -181,4 +181,15 @@ it("allows a later scan after native cancellation of a running backup", async ()
   expect(await archive.enqueue(clip("changed"), true)).toBeNull();
   archive.observe([clip("changed")]);
   expect(await archive.jobs.get("changed")?.result).toBe("changed.mp4");
+});
+
+it("continues after an entirely overlapping page with a new cursor", async () => {
+  archive.prefs.since = 1;
+  vi.mocked(api.capturePage)
+    .mockResolvedValueOnce({ items: [clip("saved")], next: { skip: 1, continuation: "a" } })
+    .mockResolvedValueOnce({ items: [clip("saved")], next: { skip: 2, continuation: "b" } })
+    .mockResolvedValueOnce({ items: [clip("new")], next: null })
+    .mockResolvedValueOnce({ items: [], next: null });
+  await archive.scan();
+  expect(archive.files.has("new")).toBe(true);
 });

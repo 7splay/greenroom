@@ -38,6 +38,7 @@ export function eligible(item: Capture, prefs: BackupPreferences) {
 }
 
 class Transfer {
+  readonly transferId = crypto.randomUUID();
   status = $state<"queued" | "running" | "canceling" | "failed" | "canceled" | "saved">("queued");
   bytes = $state(0);
   total = $state<number | null>(null);
@@ -174,11 +175,11 @@ class CaptureArchive {
         const filter = selection ? selection.kind : this.prefs.kind;
         if (filter && filter !== kind) continue;
         let cursor: PageCursor | null = null;
+        const cursors = new SvelteSet<string>();
         do {
           if (id !== this.scanId || (!all && this.prefs.since === null)) return;
           const chunk = await api.capturePage(kind, cursor);
           if (id !== this.scanId) return;
-          const before = seen.size;
           for (const c of chunk.items) {
             if (seen.has(c.id)) continue;
             seen.add(c.id);
@@ -192,10 +193,14 @@ class CaptureArchive {
             void this.enqueue(c);
           }
           if (!all) this.observe(chunk.items);
-          // Upload order is not guaranteed, so keep paging until the listing ends
-          // or a page adds nothing new.
-          if (seen.size === before) break;
+          // Adjacent pages can overlap completely during concurrent uploads.
           cursor = chunk.next;
+          if (cursor) {
+            const key = cursor.continuation ?? "skip:" + cursor.skip;
+            if (cursors.has(key) || cursors.size >= 1000)
+              throw new Error("Xbox paging stalled. Try again later.");
+            cursors.add(key);
+          }
         } while (cursor);
       }
       if (!all) this.lastCheck = Date.now();
@@ -244,6 +249,7 @@ class CaptureArchive {
           job.rate = (bytes * 1000) / Math.max(1, performance.now() - start);
         },
         job.automatic,
+        job.transferId,
       );
       if (generation !== this.generation) return;
       job.status = "saved";
@@ -274,7 +280,7 @@ class CaptureArchive {
       job.finish(null);
     } else if (job.status === "running") {
       job.status = "canceling";
-      void api.cancelCapture(job.item.id).catch((error) => {
+      void api.cancelCapture(job.item.id, job.transferId).catch((error) => {
         if (job.status === "canceling") {
           job.status = "running";
           app.fail(error);

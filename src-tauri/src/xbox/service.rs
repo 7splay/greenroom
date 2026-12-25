@@ -119,6 +119,19 @@ impl XboxService {
             .ok_or(Error::Canceled)
     }
 
+    /// Keep a synchronous publication in the same session as the fetch.
+    pub async fn in_capture_session<T>(
+        &self,
+        session: u64,
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let state = self.state.lock().await;
+        if state.session.is_none() || state.capture_session != session {
+            return Err(Error::Canceled);
+        }
+        publish()
+    }
+
     pub(super) async fn remember_captures(
         &self,
         session: u64,
@@ -646,6 +659,12 @@ mod tests {
         store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
         service.restore().await.unwrap();
         assert_ne!(service.capture_session().await.unwrap(), original);
+        assert_eq!(
+            service
+                .in_capture_session(original, || -> Result<()> { panic!("stale publication") })
+                .await,
+            Err(Error::Canceled)
+        );
         assert!(service.cached_capture(&item.id).await.is_none());
         assert!(service.remember_captures(original, &[item]).await.is_err());
     }

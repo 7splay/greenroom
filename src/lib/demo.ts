@@ -407,7 +407,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       const path = capture.id + (capture.kind === "clip" ? ".webm" : ".png");
       if (saved.has(path)) return respond({ path, capture }, 0);
       const controller = new AbortController();
-      transfers.set(capture.id, controller);
+      transfers.set(String(args.transferId), controller);
       try {
         const total = capture.kind === "clip" ? 640000 : 96000;
         for (let i = 1; i <= 16; i++) {
@@ -419,7 +419,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
         archive.files[capture.id] = path;
         return { path, capture } as T;
       } finally {
-        transfers.delete(capture.id);
+        transfers.delete(String(args.transferId));
       }
     }
     case "copy_screenshot": {
@@ -429,7 +429,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       return undefined as T;
     }
     case "cancel_capture":
-      transfers.get(String(args.id))?.abort();
+      transfers.get(String(args.transferId))?.abort();
       return respond(null, 0);
     case "reveal_path": {
       const path = String(args.path);

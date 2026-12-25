@@ -199,16 +199,23 @@ export const api = {
   freshCapture: (capture: Capture) => invoke<Capture>("fresh_capture", { capture }),
   archive: (preferences?: BackupPreferences) => invoke<Archive>("capture_archive", { preferences }),
   copyScreenshot: (capture: Capture) => invoke<void>("copy_screenshot", { capture }),
-  cancelCapture: (id: string) => invoke<void>("cancel_capture", { id }),
+  cancelCapture: (id: string, transferId = id) => invoke<void>("cancel_capture", { id, transferId }),
   downloadCapture: (
     capture: Capture,
     report: (bytes: number, total: number | null) => void,
     automatic = false,
+    transferId = capture.id,
   ) => {
-    if (demoMode) return invoke<{ path: string; capture: Capture }>("download_capture", { capture, report });
+    if (demoMode)
+      return invoke<{ path: string; capture: Capture }>("download_capture", { capture, report, transferId });
     const progress = new Channel<[number, number | null]>();
     progress.onmessage = ([bytes, total]) => report(bytes, total);
-    return invoke<{ path: string; capture: Capture }>("download_capture", { capture, progress, automatic });
+    return invoke<{ path: string; capture: Capture }>("download_capture", {
+      capture,
+      progress,
+      automatic,
+      transferId,
+    });
   },
   reveal: (path: string) => invoke<void>("reveal_path", { path }),
   listGames: () => invoke<Game[]>("list_games"),
