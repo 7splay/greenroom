@@ -1,6 +1,6 @@
 //! Tauri commands: thin wrappers around [`XboxService`].
 
-use crate::config::{Config, CONFIG_FILE};
+use crate::config::{Config, BACKUP_FOLDER_FILE, CONFIG_FILE};
 use crate::downloads;
 use crate::keymap::{KeymapData, KEYMAP_FILE};
 use crate::stream;
@@ -21,13 +21,71 @@ use tokio::sync::oneshot;
 
 const LOGIN_LABEL: &str = "login";
 
+struct Registration {
+    owner: Arc<()>,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
 #[derive(Default)]
 struct TransferState {
-    active: std::collections::HashMap<String, Option<oneshot::Sender<()>>>,
-    /// Downloads that have started but not yet registered a cancel sender.
-    starting: std::collections::HashSet<String>,
-    /// Cancels that arrived before the transfer was registered.
-    early_cancels: std::collections::HashSet<String>,
+    active: std::collections::HashMap<String, Registration>,
+}
+
+impl TransferState {
+    fn register(&mut self, id: &str) -> Result<(Arc<()>, oneshot::Receiver<()>)> {
+        if self.active.contains_key(id) {
+            return Err(Error::msg("Already downloading this capture."));
+        }
+        let owner = Arc::new(());
+        let (tx, rx) = oneshot::channel();
+        self.active.insert(
+            id.to_owned(),
+            Registration {
+                owner: owner.clone(),
+                cancel: Some(tx),
+            },
+        );
+        Ok((owner, rx))
+    }
+
+    fn finish(&mut self, id: &str, owner: &Arc<()>) -> bool {
+        if !self
+            .active
+            .get(id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.owner, owner))
+        {
+            return false;
+        }
+        self.active.remove(id).is_some_and(|entry| entry.cancel.is_some())
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    #[test]
+    fn old_completion_cannot_remove_replacement_or_commit_after_cancel() {
+        let mut state = TransferState::default();
+        let (old, mut rx) = state.register("clip").unwrap();
+        assert!(state.register("clip").is_err());
+        state.active.clear();
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        let (new, mut rx) = state.register("clip").unwrap();
+        assert!(!state.finish("clip", &old));
+        state
+            .active
+            .get_mut("clip")
+            .unwrap()
+            .cancel
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(!state.finish("clip", &new));
+        let (last, _rx) = state.register("clip").unwrap();
+        assert!(state.finish("clip", &last));
+    }
 }
 
 type Transfers = tokio::sync::Mutex<TransferState>;
@@ -56,11 +114,18 @@ impl AppState {
         self.config.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
-    pub fn save_config(&self, config: Config) -> Result<()> {
+    fn save_backup_folder(&self, folder: Option<String>) -> Result<()> {
+        let mut slot = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        self.service.store().save(BACKUP_FOLDER_FILE, &folder)?;
+        slot.backup_directory = folder;
+        Ok(())
+    }
+
+    pub fn save_config(&self, mut config: Config) -> Result<()> {
+        let mut slot = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        config.backup_directory.clone_from(&slot.backup_directory);
         self.service.store().save(CONFIG_FILE, &config)?;
-        if let Ok(mut slot) = self.config.lock() {
-            *slot = config;
-        }
+        *slot = config;
         Ok(())
     }
 
@@ -167,12 +232,11 @@ pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
 
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
-    {
+    let signed_out = {
         let mut transfers = state.transfers.lock().await;
         transfers.active.clear();
-        transfers.starting.clear();
-        transfers.early_cancels.clear();
-    }
+        state.service.sign_out().await
+    };
     for (label, window) in app.webview_windows() {
         if label.starts_with("stream-") {
             let _ = window.close();
@@ -181,7 +245,7 @@ pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> 
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.clear_all_browsing_data();
     }
-    state.service.sign_out().await
+    signed_out
 }
 
 /// One page of clips or screenshots; pass the returned `next` to load more.
@@ -299,18 +363,21 @@ pub async fn copy_screenshot(app: AppHandle, state: State<'_, AppState>, capture
     if archive_name(&state).await? != name {
         return Err(Error::Canceled);
     }
-    app.clipboard()
-        .write_image(&image)
-        .map_err(|_| Error::msg("Couldn't copy the screenshot."))
+    app.clipboard().write_image(&image).map_err(|_| {
+        log::write("capture: clipboard write failed");
+        Error::msg("Couldn't copy the screenshot.")
+    })
 }
 
 #[tauri::command]
 pub async fn cancel_capture(state: State<'_, AppState>, id: String) -> Result<()> {
     let mut transfers = state.transfers.lock().await;
-    if let Some(tx) = transfers.active.get_mut(&id).and_then(Option::take) {
+    if let Some(tx) = transfers
+        .active
+        .get_mut(&id)
+        .and_then(|entry| entry.cancel.take())
+    {
         let _ = tx.send(());
-    } else if transfers.starting.contains(&id) {
-        transfers.early_cancels.insert(id);
     }
     Ok(())
 }
@@ -324,79 +391,71 @@ pub async fn download_capture(
     progress: tauri::ipc::Channel<(u64, Option<u64>)>,
 ) -> Result<Downloaded> {
     let id = capture.id.clone();
-    {
-        let mut transfers = state.transfers.lock().await;
-        if transfers.active.contains_key(&id) || transfers.starting.contains(&id) {
-            return Err(Error::msg("Already downloading this capture."));
-        }
-        transfers.starting.insert(id.clone());
-        transfers.early_cancels.remove(&id);
-    }
-    let name = match archive_name(&state).await {
-        Ok(name) => name,
-        Err(error) => {
-            let mut transfers = state.transfers.lock().await;
-            transfers.starting.remove(&id);
-            transfers.early_cancels.remove(&id);
-            return Err(error);
-        }
-    };
+    let (owner, rx) = state.transfers.lock().await.register(&id)?;
+    let automatic = automatic.unwrap_or_default();
     let store = state.service.store();
-    let (tx, rx) = oneshot::channel();
-    let prefs = {
-        let mut transfers = state.transfers.lock().await;
-        transfers.starting.remove(&id);
-        if transfers.early_cancels.remove(&id) {
-            return Err(Error::Canceled);
-        }
-        if transfers.active.contains_key(&id) {
-            return Err(Error::msg("Already downloading this capture."));
-        }
-        let archive = match downloads::Archive::read(store, &name) {
-            Ok(archive) => archive,
-            Err(error) => {
-                transfers.early_cancels.remove(&id);
-                return Err(error);
+    let transfer = async {
+        let name = archive_name(&state).await?;
+        let archive = {
+            let _guard = state.transfers.lock().await;
+            match downloads::Archive::read(store, &name) {
+                Ok(archive) => Some(archive),
+                Err(error) if automatic => return Err(error),
+                Err(_) => {
+                    log::write("manual download: archive unavailable, preserving original file");
+                    None
+                }
             }
         };
-        if let Some(path) = archive.files.get(&id).filter(|p| p.is_file()) {
-            return Ok(Downloaded {
-                path: path.to_string_lossy().into_owned(),
-                capture,
-            });
+        if let Some(path) = archive
+            .as_ref()
+            .and_then(|a| a.files.get(&id))
+            .filter(|p| p.is_file())
+        {
+            return Ok((path.clone(), capture, name, false, false));
         }
-        transfers.active.insert(id.clone(), Some(tx));
-        archive.preferences
-    };
-    let dir = state
-        .config()
-        .capture_dir(automatic.unwrap_or_default(), app.path().download_dir().ok());
-    let transfer = async {
+        let mut config = state.config();
+        if automatic {
+            if let Some(folder) = store
+                .load::<Option<String>>(BACKUP_FOLDER_FILE)
+                .map_err(|_| Error::msg("Choose a backup folder again before resuming backups."))?
+            {
+                config.backup_directory = folder;
+            }
+        }
+        let dir = config.capture_dir(automatic, app.path().download_dir().ok());
         let fresh = state.service.fresh_capture(&capture).await?;
         let path = downloads::download(
             state.service.http().client(),
             &fresh,
             &dir,
-            prefs.as_ref(),
+            archive.as_ref().and_then(|a| a.preferences.as_ref()),
             &progress,
         )
         .await?;
-        Ok((path, fresh))
+        Ok((path, fresh, name, true, archive.is_some()))
     };
     let result = tokio::select! {biased; _=rx=>Err(Error::Canceled),result=transfer=>result};
     let mut transfers = state.transfers.lock().await;
-    transfers.active.remove(&id);
-    transfers.early_cancels.remove(&id);
-    drop(transfers);
-    let (path, fresh) = result?;
+    let current = transfers.finish(&id, &owner);
+    let (path, fresh, name, created, record) = result?;
+    // Serialize the entire read-modify-save with other completions and preference changes.
     let recorded = (|| -> Result<()> {
-        let mut archive = downloads::Archive::read(store, &name)?;
-        archive.files.insert(id.clone(), path.clone());
-        store.save(&name, &archive)?;
+        if !current {
+            return Err(Error::Canceled);
+        }
+        if record {
+            let mut archive = downloads::Archive::read(store, &name)?;
+            archive.files.insert(id, path.clone());
+            store.save(&name, &archive)?;
+        }
         Ok(())
     })();
+    drop(transfers);
     if let Err(error) = recorded {
-        let _ = tokio::fs::remove_file(&path).await;
+        if created {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
         return Err(error);
     }
     Ok(Downloaded {
@@ -551,11 +610,11 @@ pub async fn choose_download_directory(
     let mut config = state.config();
     let selected = Some(path.to_string_lossy().into_owned());
     if backup {
-        config.backup_directory = selected;
+        state.save_backup_folder(selected)?;
     } else {
         config.download_directory = selected;
+        state.save_config(config)?;
     }
-    state.save_config(config)?;
     log::write("settings: download folder changed");
     Ok(Some(settings_of(&app, &state)))
 }
@@ -568,11 +627,11 @@ pub fn reset_download_directory(
 ) -> Result<Settings> {
     let mut config = state.config();
     if backup.unwrap_or_default() {
-        config.backup_directory = None;
+        state.save_backup_folder(None)?;
     } else {
         config.download_directory = None;
+        state.save_config(config)?;
     }
-    state.save_config(config)?;
     log::write("settings: download folder reset");
     Ok(settings_of(&app, &state))
 }

@@ -56,6 +56,7 @@ class CaptureArchive {
   files = new SvelteMap<string, string>();
   jobs = new SvelteMap<string, Transfer>();
   ready = $state(false);
+  manualOnly = $state(false);
   saving = $state(false);
   scanning = $state(false);
   checkingHistory = $state(false);
@@ -84,6 +85,7 @@ class CaptureArchive {
       this.files.clear();
       this.running = this.savedCount = this.failedCount = 0;
       this.ready = false;
+      this.manualOnly = false;
       this.saving = false;
       this.prefs = { ...defaults };
       this.lastCheck = null;
@@ -98,15 +100,19 @@ class CaptureArchive {
       if (generation !== this.generation) return;
       for (const [id, path] of Object.entries(archive.files)) this.files.set(id, path);
       this.prefs = archive.preferences ?? { ...defaults };
+      this.manualOnly = false;
       this.ready = true;
       this.schedule();
     } catch (error) {
-      if (generation === this.generation) app.fail(error);
+      if (generation !== this.generation) return;
+      this.manualOnly = true;
+      this.ready = true;
+      app.fail(error);
     }
   }
 
   async configure(change: Partial<BackupPreferences>) {
-    if (!this.ready || this.saving) return;
+    if (!this.ready || this.manualOnly || this.saving) return;
     const generation = this.generation;
     this.saving = true;
     try {
@@ -133,9 +139,13 @@ class CaptureArchive {
   }
 
   observe(items: Capture[]) {
-    if (!this.ready || this.prefs.since === null) return;
+    if (!this.ready || this.manualOnly || this.prefs.since === null) return;
     for (const c of items)
-      if (eligible(c, this.prefs) && !this.jobs.has(c.id) && !this.files.has(c.id))
+      if (
+        eligible(c, this.prefs) &&
+        (!this.jobs.has(c.id) || this.jobs.get(c.id)?.status === "failed") &&
+        !this.files.has(c.id)
+      )
         void this.enqueue(c, true);
   }
 
@@ -147,7 +157,7 @@ class CaptureArchive {
     this.checkingHistory = all;
     try {
       const known = [...this.files.keys()];
-      const archive = await api.archive();
+      const archive = this.manualOnly ? { files: Object.fromEntries(this.files) } : await api.archive();
       if (id !== this.scanId) return;
       for (const key of known) {
         if (!archive.files[key]) {

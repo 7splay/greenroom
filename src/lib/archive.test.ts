@@ -129,3 +129,21 @@ it("keeps scanning backup pages after a page of older uploads", async () => {
   await archive.scan();
   expect(vi.mocked(api.downloadCapture).mock.calls.map(([item]) => item.id)).toContain("later");
 });
+
+it("retries a failed automatic save on the next scan", async () => {
+  archive.prefs.since = 1;
+  vi.mocked(api.downloadCapture).mockRejectedValueOnce(new Error("offline"));
+  archive.observe([clip("1")]);
+  await archive.jobs.get("1")!.result;
+  archive.observe([clip("1")]);
+  expect(await archive.jobs.get("1")!.result).toBe("1.mp4");
+});
+it("allows manual downloads while the archive is unreadable", async () => {
+  reset();
+  vi.mocked(api.archive).mockRejectedValueOnce(new Error("unreadable"));
+  await archive.init();
+  expect(archive.manualOnly).toBe(true);
+  expect(await archive.enqueue(clip("manual"))).toBe("manual.mp4");
+  await archive.init();
+  expect(archive.manualOnly).toBe(false);
+});

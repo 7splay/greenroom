@@ -6,7 +6,11 @@
   const enabled = $derived(prefs.since !== null);
 </script>
 
-<fieldset disabled={!archive.ready || archive.saving}>
+{#if archive.manualOnly}
+  <p>Backup history is unavailable. You can still download captures manually.</p>
+  <button class="btn" onclick={() => archive.init()}>Retry loading history</button>
+{/if}
+<fieldset disabled={!archive.ready || archive.manualOnly || archive.saving}>
   <legend>Capture backup</legend>
   {@render folder()}
   <div class="row">

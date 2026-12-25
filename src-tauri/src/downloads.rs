@@ -42,7 +42,10 @@ impl Archive {
     pub fn read(store: &Store, name: &str) -> Result<Self> {
         Ok(store
             .load(name)
-            .map_err(|_| Error::msg("Could not read the capture archive. Check the app data folder."))?
+            .map_err(|_| {
+                log::write("capture: archive read failed");
+                Error::msg("Could not read the capture archive. Check the app data folder.")
+            })?
             .unwrap_or_default())
     }
 }
@@ -138,6 +141,18 @@ pub fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     candidate
 }
 
+fn transfer_error(error: reqwest::Error, message: &str) -> Error {
+    // reqwest errors may contain signed media URLs. Only log classifications.
+    log::write(format!(
+        "capture transfer failed: status={:?} timeout={} connect={} body={}",
+        error.status().map(|status| status.as_u16()),
+        error.is_timeout(),
+        error.is_connect(),
+        error.is_body()
+    ));
+    Error::msg(message)
+}
+
 async fn media(client: &reqwest::Client, capture: &Capture) -> Result<reqwest::Response> {
     let url = capture
         .media
@@ -149,7 +164,7 @@ async fn media(client: &reqwest::Client, capture: &Capture) -> Result<reqwest::R
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| Error::msg("Couldn't fetch the capture. Check your connection and retry."))
+        .map_err(|e| transfer_error(e, "Couldn't fetch the capture. Check your connection and retry."))
 }
 
 pub async fn screenshot(client: &reqwest::Client, capture: &Capture) -> Result<tauri::image::Image<'static>> {
@@ -158,7 +173,7 @@ pub async fn screenshot(client: &reqwest::Client, capture: &Capture) -> Result<t
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| Error::msg("Screenshot download interrupted."))?
+        .map_err(|e| transfer_error(e, "Screenshot download interrupted."))?
     {
         if bytes.len() + chunk.len() > 64 * 1024 * 1024 {
             return Err(Error::msg("Screenshot too large to copy."));
@@ -167,7 +182,10 @@ pub async fn screenshot(client: &reqwest::Client, capture: &Capture) -> Result<t
     }
     tokio::task::spawn_blocking(move || decode_screenshot(bytes))
         .await
-        .map_err(|_| Error::msg("Couldn't prepare the screenshot."))?
+        .map_err(|_| {
+            log::write("capture: screenshot worker failed");
+            Error::msg("Couldn't prepare the screenshot.")
+        })?
 }
 
 fn decode_screenshot(bytes: Vec<u8>) -> Result<tauri::image::Image<'static>> {
@@ -179,7 +197,10 @@ fn decode_screenshot(bytes: Vec<u8>) -> Result<tauri::image::Image<'static>> {
     reader.limits(limits);
     let img = reader
         .decode()
-        .map_err(|_| Error::msg("Couldn't decode this screenshot."))?
+        .map_err(|_| {
+            log::write("capture: screenshot decode failed");
+            Error::msg("Couldn't decode this screenshot.")
+        })?
         .into_rgba8();
     let (w, h) = img.dimensions();
     Ok(tauri::image::Image::new_owned(img.into_raw(), w, h))
@@ -196,14 +217,23 @@ pub async fn download(
     let mut response = media(client, capture).await?;
     let total = response.content_length();
     tokio::fs::create_dir_all(&dir).await?;
-    let (file, partial) = tempfile::NamedTempFile::new_in(&dir)?.into_parts();
+    let builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = builder;
+        use std::os::unix::fs::PermissionsExt;
+        // Apply the user's umask at creation, before no-clobber publication.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        builder
+    };
+    let (file, partial) = builder.tempfile_in(&dir)?.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut bytes = 0;
     let mut last = Instant::now();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| Error::msg("Download interrupted. Try again."))?
+        .map_err(|e| transfer_error(e, "Download interrupted. Try again."))?
     {
         file.write_all(&chunk).await?;
         bytes += chunk.len() as u64;
@@ -223,13 +253,6 @@ pub async fn download(
         let target = unique_path(&dir, &stem, &ext);
         match partial.persist_noclobber(&target) {
             Ok(()) => {
-                // NamedTempFile creates the partial file as 0600. Saved captures
-                // should stay readable like the previous download path (0644).
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
-                }
                 log::write(format!("download complete: bytes={bytes}"));
                 return Ok(target);
             }

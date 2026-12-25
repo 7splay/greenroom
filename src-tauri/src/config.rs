@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+// Older builds rewrite config.json without preserving new fields.
+pub const BACKUP_FOLDER_FILE: &str = "backup-folder.json";
 pub const CONFIG_FILE: &str = "config.json";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -45,13 +47,24 @@ pub struct Config {
 
 impl Config {
     pub fn load(store: &Store) -> Self {
-        match store.load::<Config>(CONFIG_FILE) {
+        let mut config = match store.load::<Config>(CONFIG_FILE) {
             Ok(config) => config.unwrap_or_default(),
             Err(error) => {
                 crate::xbox::log::write(format!("config: {error}; using defaults"));
                 Self::default()
             }
+        };
+        match store.load::<Option<String>>(BACKUP_FOLDER_FILE) {
+            Ok(Some(folder)) => config.backup_directory = folder,
+            Ok(None) if config.backup_directory.is_some() => {
+                if store.save(BACKUP_FOLDER_FILE, &config.backup_directory).is_err() {
+                    crate::xbox::log::write("backup folder migration failed");
+                }
+            }
+            Err(_) => crate::xbox::log::write("backup folder settings unreadable"),
+            _ => {}
         }
+        config
     }
 
     pub fn download_dir(&self, fallback: Option<PathBuf>) -> PathBuf {
@@ -102,6 +115,28 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_folder_survives_older_build_rewriting_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store
+            .save(CONFIG_FILE, &serde_json::json!({"backupDirectory":"archive"}))
+            .unwrap();
+        assert_eq!(Config::load(&store).backup_directory.as_deref(), Some("archive"));
+        store
+            .save(CONFIG_FILE, &serde_json::json!({"downloadDirectory":"manual"}))
+            .unwrap();
+        assert_eq!(
+            Config::load(&store).capture_dir(true, None),
+            PathBuf::from("archive")
+        );
+        store.save(BACKUP_FOLDER_FILE, &None::<String>).unwrap();
+        assert_eq!(
+            Config::load(&store).capture_dir(true, None),
+            PathBuf::from("manual")
+        );
+    }
 
     #[test]
     fn backup_folder_follows_downloads_until_overridden() {
