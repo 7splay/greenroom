@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { installDrive, storageBaseline } from "../lib/downloads";
+  import { sticky } from "../lib/sticky";
+  import { autoRefresh } from "../lib/auto-refresh";
   import { onMount, tick, untrack } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import CaptureGrid from "../components/CaptureGrid.svelte";
@@ -88,7 +91,7 @@
   let backButton = $state<HTMLButtonElement>();
   let nextButton = $state<HTMLButtonElement>();
   let consoles = $state<Console[]>([]);
-  let consolesRequested = false;
+  let consolesRequested = $state(false);
   /** Installed entry per console id when this game is already installed there. */
   let installedOn = $state<Record<string, InstalledApp>>({});
   /** Active download event per console id for this game. */
@@ -203,6 +206,7 @@
     const pid = productId;
     if (!detailLoaded || !pid || !canInstallOnConsole || consolesRequested) return;
     consolesRequested = true;
+    installStateFailed = false;
     installStateLoading = true;
     api
       .listConsoles()
@@ -270,6 +274,9 @@
     };
     let submission: PendingInstall = { at, event, sending: true };
     pending.set(key, submission);
+    // Keep a pre-install report across navigation, without replacing an active reservation.
+    const report = storageBaseline(undefined, installDrive(target.storage), undefined);
+    if (report && !games.storageReports.get(target.id)?.transfer) games.storageReports.set(target.id, report);
     try {
       const sent = await api.installApp(target.id, pid);
       submission = { at, event: { ...event, transferState: "Install sent" } };
@@ -432,18 +439,30 @@
     void loadAchievements();
     void tick().then(() => (nextButton ?? backButton)?.focus({ preventScroll: true }));
     const refresh = () => {
+      if (installStateFailed) consolesRequested = false;
       if (productId && installedAppsLoaded) {
         for (const target of targets) void refreshInstallStateForTarget(target, productId);
       }
       if (tab === "captures") void captures.refresh();
       else void loadAchievements();
     };
+    const stop = autoRefresh(30_000, () => {
+      if (tab === "captures" && !selecting && !captures.loading) void captures.refresh(true);
+      if (tab === "achievements") void loadAchievements();
+      if (installStateFailed) consolesRequested = false;
+      if (tab === "overview" && productId && installedAppsLoaded) {
+        for (const target of targets) {
+          if (!downloads[target.id]) void refreshInstallStateForTarget(target, productId);
+        }
+      }
+    });
     window.addEventListener("app:refresh", refresh);
     const unregister = app.registerBack(() => {
       onclose();
       return true;
     });
     return () => {
+      stop();
       closed = true;
       window.removeEventListener("app:refresh", refresh);
       unregister();
@@ -678,7 +697,16 @@
   <div class="tabs" role="tablist" aria-label="Game sections">
     {#each TABS as [value, label] (value)}
       {#if value !== "achievements" || game.hasAchievements}
-        <button role="tab" aria-selected={tab === value} onclick={() => (tab = value)}>
+        <button
+          role="tab"
+          aria-selected={tab === value}
+          onclick={() => {
+            if (tab === value) return;
+            tab = value;
+            if (value === "captures") void captures.refresh();
+            if (value === "achievements") void loadAchievements();
+          }}
+        >
           {label}{#if tabCount(value)}<span class="count">{tabCount(value)}</span>{/if}
         </button>
       {/if}
@@ -739,7 +767,7 @@
         {/if}
       </div>
     {:else if tab === "achievements"}
-      <div class="toolbar">
+      <div class="toolbar sticky-filters" use:sticky={"achievements"}>
         <div class="segmented" role="group" aria-label="Achievement filter">
           {#each [["all", "All"], ["unlocked", "Unlocked"], ["locked", "Locked"]] as [value, label] (value)}
             <button aria-pressed={filter === value} onclick={() => (filter = value as AchievementFilter)}>
@@ -871,11 +899,21 @@
       {:else if !gameCaptures.length}
         <p class="muted">None of the loaded captures are from this game yet.</p>
         <div class="bleed">
-          <CaptureGrid items={[]} bind:selecting min={220} />
+          <CaptureGrid
+            scope={{ kind: null, game: game.name, titleId: game.titleId }}
+            items={[]}
+            bind:selecting
+            min={220}
+          />
         </div>
       {:else}
         <div class="bleed">
-          <CaptureGrid items={gameCaptures} bind:selecting min={220} />
+          <CaptureGrid
+            scope={{ kind: null, game: game.name, titleId: game.titleId }}
+            items={gameCaptures}
+            bind:selecting
+            min={220}
+          />
         </div>
       {/if}
     {/if}
@@ -1081,6 +1119,9 @@
     border-radius: var(--radius);
     background: var(--surface);
     align-self: start;
+  }
+  .toolbar.sticky-filters {
+    padding-block: 8px;
   }
   .toolbar {
     display: flex;

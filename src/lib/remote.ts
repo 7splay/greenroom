@@ -25,12 +25,21 @@ export function installedArt(item: GameIdentity, library: Game[]): string | null
   return match?.square ?? match?.cover ?? null;
 }
 
-/**
- * Last-played timestamp for an installed title from title history.
- * Deliberately ignores xccs installedApps.lastActiveTime, which Xbox often reports as a stale sentinel (~2019).
- */
-export function installedLastPlayed(item: InstalledApp, library: Game[]): string | null {
-  return findInstalledGame(item, library)?.lastPlayed ?? null;
+/** Ignore placeholder console dates around 2019 and impossible future activity. */
+export function installedLastPlayed(item: InstalledApp, library: Game[], now = Date.now()): string | null {
+  const history = findInstalledGame(item, library)?.lastPlayed;
+  const played = history ? Date.parse(history) : NaN;
+  const active = item.lastActive ? Date.parse(item.lastActive) : NaN;
+  const validHistory = played > 0 && played <= now;
+  if (active >= Date.UTC(2020, 0) && active <= now && (!validHistory || active > played))
+    return item.lastActive;
+  return validHistory ? (history ?? null) : null;
+}
+
+export function recentInstalledApps(items: InstalledApp[], library: Game[], now = Date.now()) {
+  return items
+    .map((item) => ({ item, played: installedLastPlayed(item, library, now) }))
+    .sort((a, b) => (b.played ? Date.parse(b.played) : 0) - (a.played ? Date.parse(a.played) : 0));
 }
 
 /** Builds live keyboard hint pairs for the console remote from the active keymap. */

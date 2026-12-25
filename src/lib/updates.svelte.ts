@@ -1,10 +1,11 @@
+import { demoMode } from "./api";
 import { BundleType, getBundleType } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { app } from "./state.svelte";
 
 class Updates {
-  readonly enabled = import.meta.env.PROD && import.meta.env.VITE_DEMO !== "1";
+  readonly enabled = import.meta.env.PROD && !demoMode;
   available = $state.raw<Update | null>(null);
   busy = $state(false);
   manual = $state(false);

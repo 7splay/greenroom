@@ -113,6 +113,7 @@ pub struct Capture {
     pub title_id: Option<String>,
     pub title_name: String,
     pub date: Option<String>,
+    pub uploaded_at: Option<String>,
     pub duration_seconds: Option<i64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
@@ -264,6 +265,11 @@ impl RawCapture {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "Unknown game".into()),
             date,
+            uploaded_at: [&self.upload_date, &self.date_uploaded]
+                .into_iter()
+                .flatten()
+                .find_map(|s| parse_date(s))
+                .map(|d| d.to_rfc3339()),
             duration_seconds: self.duration_in_seconds.filter(|_| kind == CaptureKind::Clip),
             width: self.resolution_width,
             height: self.resolution_height,

@@ -1172,6 +1172,89 @@ pub async fn search_store(http: &Http, query: &str, market_code: &str) -> Result
     Ok(games)
 }
 
+// Game Pass v3 product hydration (XStreaming docs/2.Web.md §2.5).
+// Take the earliest reported Game Pass entry, excluding EA Play and Ubisoft+.
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamePassIndex {
+    dates: BTreeMap<String, i64>,
+    title_ids: BTreeMap<String, String>,
+}
+
+fn entry_dates(body: &Value) -> Result<GamePassIndex> {
+    let products = body
+        .get("Products")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::msg("Couldn't read Game Pass dates."))?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let title_ids = products
+        .iter()
+        .filter_map(|(id, product)| {
+            let title = match product.get("XboxTitleId")? {
+                Value::String(value) => value.trim().parse::<u64>().ok()?,
+                value => value.as_u64()?,
+            };
+            (title > 0).then(|| (id.to_ascii_lowercase(), title.to_string()))
+        })
+        .collect();
+    let dates = products
+        .iter()
+        .filter_map(|(id, product)| {
+            let passes = product.get("PassMetadataByPassProductId")?.as_object()?;
+            let added = passes
+                .iter()
+                .filter_map(|(pass, metadata)| {
+                    match pass.as_str() {
+                        "CFQ7TTC0K6L8" | "CFQ7TTC0KGQ8" | "CFQ7TTC0KHS0" | "CFQ7TTC0P85B"
+                        | "CFQ7TTC0K5DJ" | "CFQ7TTC10QFD" => (),
+                        _ => return None,
+                    }
+                    let date = chrono::DateTime::parse_from_rfc3339(metadata.get("EntryDateUTC")?.as_str()?)
+                        .ok()?
+                        .timestamp_millis();
+                    (date > 0 && date <= now).then_some(date)
+                })
+                .min()?;
+            Some((id.to_ascii_lowercase(), added))
+        })
+        .collect();
+    Ok(GamePassIndex { dates, title_ids })
+}
+
+impl super::service::XboxService {
+    pub async fn game_pass_dates(&self, ids: &[String], market_code: &str) -> Result<GamePassIndex> {
+        if ids.is_empty() {
+            return Ok(GamePassIndex::default());
+        }
+        if ids.len() > 2000 || ids.iter().any(|id| !super::remote::valid_product_id(id)) {
+            return Err(Error::msg("Invalid Game Pass product list."));
+        }
+        let market = resolve_market(market_code);
+        let url = Url::parse_with_params(
+            "https://catalog.gamepass.com/v3/products",
+            &[
+                ("market", market.code),
+                ("language", market.language),
+                ("hydration", "RemoteHighSapphire0"),
+            ],
+        )
+        .map_err(|_| Error::msg("Invalid Game Pass catalog URL."))?;
+        let request = self
+            .http()
+            .request(reqwest::Method::POST, &url, None, None)
+            .header("Content-Type", "application/json")
+            .header("calling-app-name", "Xbox Cloud Gaming Web")
+            .header("calling-app-version", "21.0.0")
+            .header("ms-cv", "0")
+            .body(serde_json::json!({"Products":ids}).to_string());
+        let step = "gamepass entry dates";
+        let bytes = self
+            .api(super::service::ServiceCall::PublicCatalog { step, request })
+            .await?;
+        entry_dates(&decode(&bytes, step, None)?)
+    }
+}
+
 async fn fetch_sigls(http: &Http, list_id: &str, label: &str, market: StoreMarket) -> Result<Vec<String>> {
     let sigls_language = market.language.to_ascii_lowercase();
     let url = Url::parse_with_params(
@@ -1319,6 +1402,25 @@ pub async fn game_pass_products(http: &Http, ids: &[String], market_code: &str) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn earliest_game_pass_entry_ignores_partner_dates_and_malformed_fields() {
+        let dates = entry_dates(&json!({"Products":{
+            "9P8LR42PTRGJ":{"XboxTitleId":"2141212892","PassMetadataByPassProductId":{
+                "CFQ7TTC0KGQ8":{"EntryDateUTC":"2025-03-18T16:00:00Z"},
+                "CFQ7TTC0P85B":{"EntryDateUTC":"2025-12-04T00:00:00Z"},
+                "CFQ7TTC0KHS0":{"EntryDateUTC":false}}},
+            "other":{"XboxTitleId":123,"PassMetadataByPassProductId":{"CFQ7TTC0K5DH":{"EntryDateUTC":"2020-01-01T00:00:00Z"}}},
+            "bad":null
+        }}))
+        .unwrap();
+        assert_eq!(dates.title_ids["9p8lr42ptrgj"], "2141212892");
+        assert_eq!(dates.title_ids["other"], "123");
+        assert_eq!(
+            dates.dates,
+            BTreeMap::from([("9p8lr42ptrgj".into(), 1742313600000)])
+        );
+    }
 
     #[test]
     fn package_estimates_use_largest_console_build_and_ignore_pc() {

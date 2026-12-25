@@ -358,3 +358,18 @@ button {
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+.sticky-filters {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  flex: none;
+  background: var(--bg);
+}
+
+main {
+  scroll-padding-top: calc(
+    var(--games-height, 0px) + var(--captures-height, 0px) + var(--achievements-height, 0px) +
+      var(--selection-height, 0px) + 6px
+  );
+}

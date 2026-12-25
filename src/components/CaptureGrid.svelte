@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { sticky } from "../lib/sticky";
+  import { archive, type CaptureScope } from "../lib/archive.svelte";
   import { SvelteSet } from "svelte/reactivity";
-  import type { Capture } from "../lib/api";
+  import { demoMode, type Capture } from "../lib/api";
   import { confirmDelete } from "../lib/actions";
   import { captures } from "../lib/captures.svelte";
   import { app } from "../lib/state.svelte";
@@ -11,18 +13,57 @@
 
   let {
     items,
+    scope,
     selecting = $bindable(false),
     ongame,
     min = 240,
-  }: { items: Capture[]; selecting?: boolean; ongame?: (item: Capture) => void; min?: number } = $props();
+  }: {
+    scope: CaptureScope;
+    items: Capture[];
+    selecting?: boolean;
+    ongame?: (item: Capture) => void;
+    min?: number;
+  } = $props();
 
   let open = $state<Capture | null>(null);
-  const selected = new SvelteSet<string>();
-  const chosen = $derived(items.filter((c) => selected.has(c.id)));
+  // In all-pages mode, track exceptions so loading more keeps the selection.
+  let all = $state(false);
+  const toggled = new SvelteSet<string>();
+  const chosen = $derived(items.filter((c) => all !== toggled.has(c.id)));
+  const beyondPage = $derived(all && (scope.kind ? !captures.feeds[scope.kind].done : captures.hasMore));
+
+  function clearSelection() {
+    all = false;
+    toggled.clear();
+  }
 
   $effect(() => {
-    if (!selecting) selected.clear();
+    if (!selecting) clearSelection();
   });
+
+  async function downloadSelected() {
+    if (all) {
+      const selection = { ...scope, excluded: new SvelteSet(toggled) };
+      const what = scope.kind === "clip" ? "clips" : scope.kind === "screenshot" ? "screenshots" : "captures";
+      const from = scope.game ? " for " + scope.game : "";
+      if (
+        !(await app.confirm({
+          title: `Download selected ${what}${from}?`,
+          body: demoMode
+            ? "Simulate downloads across all matching pages. No files will be written."
+            : "Includes older matching pages. Saved files and deselected captures will be skipped. This can use a lot of disk space.",
+          action: "Download selected",
+        }))
+      )
+        return;
+      if (archive.scanning || !archive.ready) return;
+      void archive.scan(selection);
+    } else {
+      for (const c of chosen) void archive.enqueue(c);
+      app.notify("Check download progress in Captures.");
+    }
+    selecting = false;
+  }
 
   $effect(() => {
     if (!selecting) return;
@@ -37,8 +78,8 @@
       open = item;
       return;
     }
-    if (selected.has(item.id)) selected.delete(item.id);
-    else selected.add(item.id);
+    if (toggled.has(item.id)) toggled.delete(item.id);
+    else toggled.add(item.id);
   }
 
   async function deleteSelected() {
@@ -51,13 +92,35 @@
 </script>
 
 {#if selecting}
-  <div class="selection" role="toolbar" aria-label="Selection">
-    <strong>{chosen.length} selected</strong>
-    <button class="btn ghost" onclick={() => items.forEach((c) => selected.add(c.id))}>Select all</button>
-    {#if chosen.length}<button class="btn ghost" onclick={() => selected.clear()}>Clear</button>{/if}
+  <div use:sticky={"selection"} class="selection" role="toolbar" aria-label="Selection">
+    <strong>
+      {beyondPage
+        ? toggled.size
+          ? `All pages · ${toggled.size} deselected`
+          : "All pages selected"
+        : `${chosen.length} selected`}
+    </strong>
+    <button
+      class="btn ghost"
+      onclick={() => {
+        toggled.clear();
+        all = true;
+      }}
+    >
+      Select all
+    </button>
+    {#if all || chosen.length}<button class="btn ghost" onclick={clearSelection}>Clear</button>{/if}
     <span class="spacer"></span>
+    <button
+      class="btn primary"
+      disabled={(!chosen.length && !beyondPage) || !archive.ready || (all && archive.scanning)}
+      onclick={downloadSelected}
+    >
+      <Icon name="download" size={16} /> Download selected
+    </button>
     <button class="btn danger" disabled={!chosen.length} onclick={deleteSelected}>
-      <Icon name="trash" size={17} /> Delete
+      <Icon name="trash" size={17} />
+      {beyondPage ? `Delete loaded (${chosen.length})` : "Delete"}
     </button>
     <button class="btn" onclick={() => (selecting = false)}>Done</button>
   </div>
@@ -65,7 +128,7 @@
 
 <div class="grid" style:--min={`${min}px`}>
   {#each items as item (item.id)}
-    <CaptureCard {item} {onopen} {selecting} selected={selected.has(item.id)} />
+    <CaptureCard {item} {onopen} {selecting} selected={all !== toggled.has(item.id)} />
   {/each}
 </div>
 
@@ -90,7 +153,8 @@
 <style>
   .selection {
     position: sticky;
-    top: 0;
+    flex-wrap: wrap;
+    top: var(--captures-height, 0px);
     z-index: 5;
     display: flex;
     align-items: center;

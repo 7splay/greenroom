@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { demoMode } from "./lib/api";
+  import { archive } from "./lib/archive.svelte";
+  import { autoRefresh } from "./lib/auto-refresh";
   import { updates } from "./lib/updates.svelte";
   import { onMount } from "svelte";
   import Banners from "./components/Banners.svelte";
@@ -88,9 +91,16 @@
     }
   }
 
+  $effect(() => {
+    if (app.account) void archive.init();
+  });
+
   onMount(() => {
     if (streamDemoMode) return;
     void app.restore();
+    const stopProfile = autoRefresh(300_000, () => {
+      if (app.account) void app.loadProfile();
+    });
     if (updates.enabled) void updates.refresh(true);
     void keymap.load();
     const onStreamDemo = (event: Event) => {
@@ -126,6 +136,7 @@
     });
     return () => {
       window.removeEventListener("greenroom:stream-demo", onStreamDemo);
+      stopProfile();
       unwatch();
     };
   });
@@ -144,6 +155,9 @@
     {/if}
     <main>
       <Banners />
+      {#if demoMode && app.account}<div class="demo">
+          Browser demo · Sample data only · Console actions and downloads are simulated
+        </div>{/if}
       {#if !app.ready}
         <div class="loading">
           <Logo size={56} />
@@ -169,6 +183,12 @@
 {/if}
 
 <style>
+  .demo {
+    background: var(--surface);
+    color: var(--muted);
+    padding: 6px var(--gutter);
+    font-size: 13px;
+  }
   .shell {
     position: relative;
     height: 100%;

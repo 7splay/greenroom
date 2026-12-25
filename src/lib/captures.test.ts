@@ -1,0 +1,82 @@
+import { beforeEach, expect, it, vi } from "vitest";
+import { api, type Capture, type CaptureChunk } from "./api";
+import { captures } from "./captures.svelte";
+import { app } from "./state.svelte";
+
+vi.mock("./api", () => ({
+  api: { capturePage: vi.fn(), deleteCaptures: vi.fn() },
+  errorText: String,
+}));
+vi.mock("./state.svelte", () => ({
+  app: { onSignOut: vi.fn(), fail: vi.fn(), notify: vi.fn() },
+}));
+
+const page = vi.mocked(api.capturePage);
+const cursor = { skip: 1, continuation: "next" };
+const clip = (day: number) =>
+  ({
+    id: String(day),
+    kind: "clip",
+    date: `2026-12-0${day}`,
+  }) as Capture;
+const empty = { items: [], next: null };
+const signOut = vi.mocked(app.onSignOut).mock.calls[0]![0];
+beforeEach(() => {
+  signOut();
+  page.mockReset();
+  vi.clearAllMocks();
+});
+
+it("keeps older pages and a cached screenshot when only clips refresh", async () => {
+  const shot = { ...clip(1), kind: "screenshot" as const };
+  page
+    .mockResolvedValueOnce({ items: [clip(3)], next: cursor })
+    .mockResolvedValueOnce({ items: [shot], next: null });
+  await captures.refresh();
+  page.mockResolvedValueOnce({ items: [clip(2)], next: null });
+  await captures.loadMore();
+  page
+    .mockResolvedValueOnce({ items: [clip(4), clip(3)], next: cursor })
+    .mockRejectedValueOnce(new Error("offline"));
+  await captures.refresh(true);
+  expect(captures.items.map((c) => c.id)).toEqual(["4", "3", "2", "1"]);
+  expect(captures.hasMore).toBe(false);
+  expect(app.fail).not.toHaveBeenCalled();
+});
+
+it("refreshes once after paging even if multiple tabs request it", async () => {
+  page.mockResolvedValueOnce({ items: [clip(2)], next: cursor }).mockResolvedValueOnce(empty);
+  await captures.refresh();
+  page
+    .mockResolvedValueOnce({ items: [clip(1)], next: null })
+    .mockResolvedValueOnce({ items: [clip(3), clip(2)], next: cursor })
+    .mockResolvedValueOnce(empty);
+  const paging = captures.loadMore();
+  await Promise.all([captures.refresh(), captures.refresh(), paging]);
+  expect(page).toHaveBeenCalledTimes(5);
+  expect(captures.items.map((c) => c.id)).toEqual(["3", "2", "1"]);
+});
+
+it("doesn't restore a deleted clip from an older response", async () => {
+  const old = clip(1);
+  let resolve!: (page: CaptureChunk) => void;
+  const delayed = new Promise<CaptureChunk>((done) => {
+    resolve = done;
+  });
+  page.mockReturnValueOnce(delayed).mockResolvedValueOnce(empty);
+  const pending = captures.refresh();
+  vi.mocked(api.deleteCaptures).mockResolvedValueOnce({ deleted: [old.id], failed: [] });
+  await captures.remove([old]);
+  resolve({ items: [old], next: null });
+  await pending;
+  expect(captures.items).toEqual([]);
+});
+
+it("ignores an old session's response after sign-out", async () => {
+  page.mockResolvedValueOnce({ items: [clip(1)], next: null }).mockResolvedValueOnce(empty);
+  const pending = captures.refresh();
+  signOut();
+  await pending;
+  expect(captures.loaded).toBe(false);
+  expect(captures.items).toEqual([]);
+});

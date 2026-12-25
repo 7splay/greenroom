@@ -57,8 +57,12 @@ describe("safeUrl", () => {
 
 describe("console labels", () => {
   it("formats bytes and power states", () => {
-    expect(formatBytes(1_000_000_000_000)).toBe("1.0 TB");
-    expect(formatBytes(512_000_000)).toBe("512 MB");
+    expect(formatBytes(1023)).toBe("1023 B");
+    expect(formatBytes(1024)).toBe("1.0 KB");
+    expect(formatBytes(391_000_000_000)).toBe("364 GB");
+    expect(formatBytes(13_800_000_000)).toBe("12.9 GB");
+    expect(formatBytes(1024 ** 4)).toBe("1.0 TB");
+    expect(formatBytes(512_000_000)).toBe("488 MB");
     expect(formatBytes(null)).toBeNull();
     expect(powerLabel("ConnectedStandby")).toBe("Standby");
     expect(powerLabel("SystemUpdate")).toBe("System Update");

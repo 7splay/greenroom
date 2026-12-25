@@ -68,6 +68,20 @@ pub struct ApiCall<'a> {
     pub extra_headers: &'a [(&'a str, &'a str)],
 }
 
+pub enum ServiceCall<'a> {
+    Authorized(ApiCall<'a>),
+    PublicCatalog {
+        step: &'a str,
+        request: reqwest::RequestBuilder,
+    },
+}
+
+impl<'a> From<ApiCall<'a>> for ServiceCall<'a> {
+    fn from(call: ApiCall<'a>) -> Self {
+        Self::Authorized(call)
+    }
+}
+
 impl XboxService {
     pub fn new(store: Store) -> Self {
         Self {
@@ -485,8 +499,21 @@ impl XboxService {
         }
     }
 
-    /// Authorized call with one forced-refresh retry on 401.
-    pub async fn api(&self, call: ApiCall<'_>) -> Result<Vec<u8>> {
+    /// Only authenticated Xbox Live requests may receive credentials or trigger renewal.
+    pub async fn api<'a>(&self, call: impl Into<ServiceCall<'a>>) -> Result<Vec<u8>> {
+        let call = match call.into() {
+            ServiceCall::Authorized(call) => call,
+            ServiceCall::PublicCatalog { step, request } => {
+                let response = self.http.send(request, step).await?;
+                if !response.ok() {
+                    return Err(Error::msg(format!(
+                        "Couldn't load Game Pass dates (HTTP {}).",
+                        response.status
+                    )));
+                }
+                return Ok(response.body);
+            }
+        };
         for attempt in 0..2 {
             let auth = self.authorized_session().await?;
             let url = Url::parse(&(call.url)(&auth)).map_err(|_| Error::msg("Invalid service URL."))?;

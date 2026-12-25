@@ -11,7 +11,8 @@ Greenroom brings the Xbox companion experience to the desktops Microsoft doesn't
 ## Features
 
 - **Sign in with your Xbox account** in a private login window. Greenroom stays signed in and renews your session silently.
-- **Captures**: browse your uploaded clips and screenshots page by page, play them, download them, copy a temporary share link, show the file in its folder, or delete them from Xbox (one or many at once, always after a confirmation).
+- **Captures** — Play clips, copy full-resolution screenshots directly to the clipboard, or share temporary links. Download individual captures, a selection, or your whole Xbox capture history. Track progress, cancel transfers, and retry failures in Captures. Deleting from Xbox requires confirmation and leaves saved files alone.
+- **Capture backup** — Turn on **Settings › Capture backup** to save new clips, screenshots, or both. Greenroom checks while running and catches up when reopened. Choose a folder layout by game or month and a filename order. Greenroom remembers saved paths per account and skips files that are still there. In Captures, choose **Select → Select all → Download selected** to include older pages matching your game and capture type filters.
 - **Games**: filter your library by Played, Installed, and Game Pass (Essential, Premium, or Ultimate), with cover art, lowest Game Pass tier badges, time played, gamerscore and completion. Search the Microsoft Store with item-type and platform filters, regional prices (configurable under Settings › Store), and grid/list views.
 - **Game pages**: Overview, Achievements and Captures tabs. Achievements show rarity, unlock dates and progress, with filters, sorting, search and tap-to-reveal secret achievements. Open any game in the Microsoft Store, queue an install with live download progress, cancel a download, or uninstall directly from your console.
 - **Consoles**: the consoles on your account with power state and storage.
@@ -91,7 +92,7 @@ npm run tauri dev      # run the app in development
 npm run tauri build    # build an installer into src-tauri/target/release/bundle
 ```
 
-`npm run dev:demo` starts the UI in your browser with sample data, so you can work on it without signing in. See [CONTRIBUTING.md](CONTRIBUTING.md) for lint, test and PR conventions.
+Open the local URL from `npm run dev` or `npm run dev:demo` to try Greenroom in a browser without signing in. The browser uses sample data, including a silent sample clip. Console actions and downloads are simulated. Choose **Export sample** to save an individual file. Reloading resets simulated transfers and console changes. See [CONTRIBUTING.md](CONTRIBUTING.md) for lint, test and PR conventions.
 
 ## Disclaimer
 

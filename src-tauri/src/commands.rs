@@ -21,7 +21,9 @@ use tokio::sync::oneshot;
 
 const LOGIN_LABEL: &str = "login";
 
+type Transfers = tokio::sync::Mutex<std::collections::HashMap<String, Option<oneshot::Sender<()>>>>;
 pub struct AppState {
+    transfers: Transfers,
     pub service: Arc<XboxService>,
     pub config: Mutex<Config>,
     pub keymap: Mutex<KeymapData>,
@@ -34,6 +36,7 @@ impl AppState {
         let keymap = KeymapData::load(service.store());
         Self {
             service: Arc::new(service),
+            transfers: Transfers::default(),
             config: Mutex::new(config),
             keymap: Mutex::new(keymap),
             login: Mutex::new(None),
@@ -155,6 +158,7 @@ pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
 
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+    state.transfers.lock().await.clear();
     for (label, window) in app.webview_windows() {
         if label.starts_with("stream-") {
             let _ = window.close();
@@ -245,15 +249,104 @@ pub struct Downloaded {
     pub capture: Capture,
 }
 
+async fn archive_name(state: &AppState) -> Result<String> {
+    let account = state.service.account().await.ok_or(Error::Canceled)?;
+    if account.xuid.is_empty() || !account.xuid.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Error::Canceled);
+    }
+    Ok(format!("captures-{}.json", account.xuid))
+}
+
+#[tauri::command]
+pub async fn capture_archive(
+    state: State<'_, AppState>,
+    preferences: Option<downloads::Preferences>,
+) -> Result<downloads::Archive> {
+    let name = archive_name(&state).await?;
+    let _guard = state.transfers.lock().await;
+    let store = state.service.store();
+    let mut archive = downloads::Archive::read(store, &name)?;
+    archive.files.retain(|_, path| path.is_file());
+    if let Some(prefs) = preferences {
+        archive.preferences = Some(prefs);
+        store.save(&name, &archive)?;
+    }
+    Ok(archive)
+}
+
+#[tauri::command]
+pub async fn copy_screenshot(app: AppHandle, state: State<'_, AppState>, capture: Capture) -> Result<()> {
+    if capture.kind != CaptureKind::Screenshot {
+        return Err(Error::msg("Select a screenshot to copy."));
+    }
+    let name = archive_name(&state).await?;
+    let fresh = state.service.fresh_capture(&capture).await?;
+    let image = downloads::screenshot(state.service.http().client(), &fresh).await?;
+    if archive_name(&state).await? != name {
+        return Err(Error::Canceled);
+    }
+    app.clipboard()
+        .write_image(&image)
+        .map_err(|_| Error::msg("Couldn't copy the screenshot."))
+}
+
+#[tauri::command]
+pub async fn cancel_capture(state: State<'_, AppState>, id: String) -> Result<()> {
+    if let Some(tx) = state.transfers.lock().await.get_mut(&id).and_then(Option::take) {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn download_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     capture: Capture,
+    automatic: Option<bool>,
+    progress: tauri::ipc::Channel<(u64, Option<u64>)>,
 ) -> Result<Downloaded> {
-    let fresh = state.service.fresh_capture(&capture).await?;
-    let dir = state.config().download_dir(app.path().download_dir().ok());
-    let path = downloads::download(state.service.http().client(), &fresh, &dir).await?;
+    let name = archive_name(&state).await?;
+    let store = state.service.store();
+    let id = capture.id.clone();
+    let (tx, rx) = oneshot::channel();
+    let prefs = {
+        let mut active = state.transfers.lock().await;
+        if active.contains_key(&id) {
+            return Err(Error::msg("Already downloading this capture."));
+        }
+        let archive = downloads::Archive::read(store, &name)?;
+        if let Some(path) = archive.files.get(&id).filter(|p| p.is_file()) {
+            return Ok(Downloaded {
+                path: path.to_string_lossy().into_owned(),
+                capture,
+            });
+        }
+        active.insert(id.clone(), Some(tx));
+        archive.preferences
+    };
+    let dir = state
+        .config()
+        .capture_dir(automatic.unwrap_or_default(), app.path().download_dir().ok());
+    let transfer = async {
+        let fresh = state.service.fresh_capture(&capture).await?;
+        let path = downloads::download(
+            state.service.http().client(),
+            &fresh,
+            &dir,
+            prefs.as_ref(),
+            &progress,
+        )
+        .await?;
+        Ok((path, fresh))
+    };
+    let result = tokio::select! {biased; _=rx=>Err(Error::Canceled),result=transfer=>result};
+    let mut active = state.transfers.lock().await;
+    active.remove(&id);
+    let (path, fresh) = result?;
+    let mut archive = downloads::Archive::read(store, &name)?;
+    archive.files.insert(id, path.clone());
+    store.save(&name, &archive)?;
     Ok(Downloaded {
         path: path.to_string_lossy().into_owned(),
         capture: fresh,
@@ -286,6 +379,15 @@ pub async fn game_pass_ids(state: State<'_, AppState>, tier: String) -> Result<V
         .service
         .game_pass_ids(parse_game_pass_tier(&tier)?, market)
         .await
+}
+
+#[tauri::command]
+pub async fn game_pass_dates(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<crate::xbox::gamepass::GamePassIndex> {
+    let market = state.config().store_market();
+    state.service.game_pass_dates(&ids, market).await
 }
 
 /// Hydrate a page of Game Pass product ids into library rows.
@@ -343,6 +445,7 @@ pub struct Settings {
     pub version: String,
     pub download_directory: String,
     pub custom_download_directory: bool,
+    pub backup_directory: Option<String>,
     pub data_directory: String,
     pub store_market: String,
 }
@@ -356,6 +459,7 @@ fn settings_of(app: &AppHandle, state: &AppState) -> Settings {
             .to_string_lossy()
             .into_owned(),
         custom_download_directory: config.download_directory.is_some(),
+        backup_directory: config.backup_directory.clone(),
         data_directory: state.service.store().dir().to_string_lossy().into_owned(),
         store_market: config.store_market().to_string(),
     }
@@ -369,13 +473,19 @@ pub fn settings(app: AppHandle, state: State<'_, AppState>) -> Settings {
 /// Opens a folder picker; returns the new settings, or None when canceled.
 #[tauri::command]
 pub async fn choose_download_directory(
+    backup: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<Settings>> {
+    let backup = backup.unwrap_or_default();
     let (tx, rx) = oneshot::channel();
-    let mut dialog = app.dialog().file().set_title("Download folder");
+    let mut dialog = app.dialog().file().set_title(if backup {
+        "Capture backup folder"
+    } else {
+        "Download folder"
+    });
     if let Ok(current) = app.path().download_dir() {
-        dialog = dialog.set_directory(state.config().download_dir(Some(current)));
+        dialog = dialog.set_directory(state.config().capture_dir(backup, Some(current)));
     }
     dialog.pick_folder(move |folder| {
         let _ = tx.send(folder);
@@ -387,16 +497,29 @@ pub async fn choose_download_directory(
         .into_path()
         .map_err(|_| Error::msg("That folder can't be used."))?;
     let mut config = state.config();
-    config.download_directory = Some(path.to_string_lossy().into_owned());
+    let selected = Some(path.to_string_lossy().into_owned());
+    if backup {
+        config.backup_directory = selected;
+    } else {
+        config.download_directory = selected;
+    }
     state.save_config(config)?;
     log::write("settings: download folder changed");
     Ok(Some(settings_of(&app, &state)))
 }
 
 #[tauri::command]
-pub fn reset_download_directory(app: AppHandle, state: State<'_, AppState>) -> Result<Settings> {
+pub fn reset_download_directory(
+    backup: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Settings> {
     let mut config = state.config();
-    config.download_directory = None;
+    if backup.unwrap_or_default() {
+        config.backup_directory = None;
+    } else {
+        config.download_directory = None;
+    }
     state.save_config(config)?;
     log::write("settings: download folder reset");
     Ok(settings_of(&app, &state))

@@ -32,6 +32,7 @@ impl Default for WindowBounds {
 pub struct Config {
     /// Where downloads go; the system Downloads folder when unset.
     pub download_directory: Option<String>,
+    pub backup_directory: Option<String>,
     /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
     pub ui_version: Option<String>,
     /// Store / Game Pass market code (two-letter ISO code, e.g. "US", "GB", "DE").
@@ -59,6 +60,15 @@ impl Config {
             .map(PathBuf::from)
             .or(fallback)
             .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn capture_dir(&self, automatic: bool, fallback: Option<PathBuf>) -> PathBuf {
+        if automatic {
+            if let Some(path) = &self.backup_directory {
+                return PathBuf::from(path);
+            }
+        }
+        self.download_dir(fallback)
     }
 
     pub fn stream_bounds(&self, console_id: &str) -> WindowBounds {
@@ -92,6 +102,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_folder_follows_downloads_until_overridden() {
+        let mut config: Config = serde_json::from_str(r#"{"downloadDirectory":"manual"}"#).unwrap();
+        assert_eq!(config.capture_dir(true, None), PathBuf::from("manual"));
+        config.backup_directory = Some("archive".into());
+        assert_eq!(config.capture_dir(true, None), PathBuf::from("archive"));
+        assert_eq!(config.capture_dir(false, None), PathBuf::from("manual"));
+    }
 
     #[test]
     fn store_market_defaults_to_us_and_normalizes_valid_codes() {

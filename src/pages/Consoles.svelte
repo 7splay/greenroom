@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { autoRefresh } from "../lib/auto-refresh";
   import { onMount, tick } from "svelte";
   import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
   import { api, type Console } from "../lib/api";
-  import { formatBytes, powerLabel } from "../lib/format";
+  import ConsoleStorage from "../components/ConsoleStorage.svelte";
+  import { powerLabel } from "../lib/format";
   import { app } from "../lib/state.svelte";
   import Remote from "./Remote.svelte";
 
@@ -23,6 +25,7 @@
   async function closeRemote() {
     const id = remoteId;
     remoteId = null;
+    void refresh();
     await tick();
     document
       .querySelector<HTMLElement>(`[data-console-id="${CSS.escape(id ?? "")}"] .open-${section}`)
@@ -57,15 +60,16 @@
     }
   }
 
-  const used = (s: Console["storage"][number]) =>
-    s.totalBytes && s.freeBytes != null ? Math.min(1, Math.max(0, 1 - s.freeBytes / s.totalBytes)) : null;
-
   onMount(() => {
     void refresh();
     // Also while the remote is open: it shows the refreshed power state.
     const onRefresh = () => void refresh();
     window.addEventListener("app:refresh", onRefresh);
-    return () => window.removeEventListener("app:refresh", onRefresh);
+    const stop = autoRefresh(30_000, onRefresh);
+    return () => {
+      stop();
+      window.removeEventListener("app:refresh", onRefresh);
+    };
   });
 </script>
 
@@ -118,22 +122,12 @@
                 Streaming {item.streamingEnabled ? "on" : "off"}
               </span>
             </div>
-            {#each item.storage as storage, i (i)}
-              {@const fraction = used(storage)}
-              <div class="storage">
-                <div class="row">
-                  <span>{storage.name}{storage.isDefault ? " · default" : ""}</span>
-                  {#if formatBytes(storage.freeBytes) && formatBytes(storage.totalBytes)}
-                    <span class="muted">
-                      {formatBytes(storage.freeBytes)} free of {formatBytes(storage.totalBytes)}
-                    </span>
-                  {/if}
-                </div>
-                {#if fraction != null}
-                  <div class="progress"><span style:width={`${Math.round(fraction * 100)}%`}></span></div>
-                {/if}
-              </div>
-            {/each}
+            <ConsoleStorage
+              device={item}
+              visible={!remote}
+              open={() => openConsole(item.id, "apps")}
+              {refresh}
+            />
             <div class="actions">
               <button class="btn primary open-remote" onclick={() => openConsole(item.id, "remote")}>
                 <Icon name="gamepad" size={17} /> Remote
@@ -156,10 +150,7 @@
     </div>
     <p class="note">
       <Icon name="info" size={16} />
-      <span>
-        Remote control needs “Remote features” turned on. For Remote Play streaming, try
-        <a href="https://github.com/unknownskl/greenlight" target="_blank" rel="noreferrer">Greenlight</a>.
-      </span>
+      <span>To use remote control, turn on “Remote features” on your Xbox.</span>
     </p>
   {/if}
 </div>
@@ -212,8 +203,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .model,
-  .muted {
+  .model {
     margin: 0;
     color: var(--muted);
   }
@@ -242,17 +232,6 @@
     flex-wrap: wrap;
     gap: 6px;
   }
-  .storage {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    font-size: 13px;
-  }
-  .row {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-  }
   .actions {
     display: flex;
     flex-wrap: wrap;
@@ -265,8 +244,5 @@
     gap: 6px;
     margin: 4px var(--gutter) 32px;
     color: var(--muted);
-  }
-  .note a {
-    color: var(--green-bright);
   }
 </style>

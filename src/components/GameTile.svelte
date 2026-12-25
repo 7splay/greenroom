@@ -8,11 +8,13 @@
   let {
     game,
     minutes,
+    added,
     gpTier = null,
     onopen,
   }: {
     game: Game;
     minutes: number | undefined;
+    added?: string;
     gpTier?: GamePassBadge | null;
     onopen: (game: Game) => void;
   } = $props();
@@ -21,11 +23,11 @@
   const playedCard = $derived(game.hasAchievements || !!game.lastPlayed || !!playtime);
 </script>
 
-<button class="tile" data-title-id={game.titleId} onclick={() => onopen(game)} title={game.name}>
+<button class="tile" data-title-id={game.titleId} onclick={() => onopen(game)}>
   <div class="art">
     <Cover src={game.cover} alt="" placeholder="games" />
     {#if game.completion === "completed"}
-      <span class="seal" title="Completed"><Icon name="check" size={14} stroke={3} /></span>
+      <span class="seal" aria-label="Completed"><Icon name="check" size={14} stroke={3} /></span>
     {/if}
   </div>
   <div class="meta">
@@ -55,7 +57,7 @@
           <span class="gs-label">Gamerscore</span>
         </span>
       {:else if !playedCard && gpTier}
-        <span class={`chip gp gp-${gpTier}`} title={`Included with ${gamePassFullLabel(gpTier)}`}>
+        <span class={`chip gp gp-${gpTier}`} aria-label={`Included with ${gamePassFullLabel(gpTier)}`}>
           {gamePassBadgeLabel(gpTier)}
         </span>
       {/if}
@@ -65,11 +67,13 @@
         <span style:width={`${Math.round(game.progress * 100)}%`}></span>
       </div>
     {/if}
-    {#if game.lastPlayed || (playedCard && gpTier)}
+    {#if added || game.lastPlayed || (playedCard && gpTier)}
       <div class="foot">
-        {#if game.lastPlayed}<span class="when">{relativeTime(game.lastPlayed)}</span>{/if}
+        {#if added}<span class="when">{added}</span>{:else if game.lastPlayed}<span class="when">
+            {relativeTime(game.lastPlayed)}
+          </span>{/if}
         {#if playedCard && gpTier}
-          <span class={`chip gp gp-${gpTier}`} title={`Included with ${gamePassFullLabel(gpTier)}`}>
+          <span class={`chip gp gp-${gpTier}`} aria-label={`Included with ${gamePassFullLabel(gpTier)}`}>
             {gamePassBadgeLabel(gpTier)}
           </span>
         {/if}
@@ -212,6 +216,7 @@
   }
   .foot {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
