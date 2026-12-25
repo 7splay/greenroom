@@ -70,6 +70,8 @@ export type StorageBaseline = {
   transfer: string | null;
   free: number;
   observed: boolean;
+  /** Lowest free-space reading seen during this transfer. */
+  low?: number;
 };
 
 // Pin the original report during a transfer. Xbox may account for the entire
@@ -89,8 +91,8 @@ export function storageBaseline(
     now - previous.at < (previous.transfer ? 86400000 : 300000) &&
     (previous.transfer === null || previous.transfer === transfer)
   )
-    return { ...previous, transfer, at: now };
-  return { at: now, drive: key, transfer, free: drive.freeBytes, observed: !transfer };
+    return { ...previous, transfer, at: now, low: Math.min(previous.low ?? previous.free, drive.freeBytes) };
+  return { at: now, drive: key, transfer, free: drive.freeBytes, observed: !transfer, low: drive.freeBytes };
 }
 
 export function projectedStorage(
@@ -111,7 +113,10 @@ export function projectedStorage(
     baseline.drive !== JSON.stringify([drive.name, drive.totalBytes])
   )
     return;
-  const after = Math.min(free, baseline.free - size);
+  const reserved = baseline.free - size;
+  const low = baseline.low ?? baseline.free;
+  const freed = Math.max(0, free - low);
+  const after = Math.min(free, Math.min(free, reserved) + freed);
   return {
     after,
     additional: free - Math.max(0, after),

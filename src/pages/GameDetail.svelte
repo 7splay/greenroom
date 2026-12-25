@@ -91,6 +91,7 @@
   let backButton = $state<HTMLButtonElement>();
   let nextButton = $state<HTMLButtonElement>();
   let consoles = $state<Console[]>([]);
+  let consolesLoadedAt = 0;
   let consolesRequested = $state(false);
   /** Installed entry per console id when this game is already installed there. */
   let installedOn = $state<Record<string, InstalledApp>>({});
@@ -213,6 +214,7 @@
       .then(async (list) => {
         if (closed) return;
         consoles = list;
+        consolesLoadedAt = Date.now();
         await Promise.all(
           list
             .filter((target) => target.remoteManagementEnabled)
@@ -275,7 +277,12 @@
     let submission: PendingInstall = { at, event, sending: true };
     pending.set(key, submission);
     // Keep a pre-install report across navigation, without replacing an active reservation.
-    const report = storageBaseline(undefined, installDrive(target.storage), undefined);
+    const report = storageBaseline(
+      undefined,
+      installDrive(target.storage),
+      undefined,
+      consolesLoadedAt || Date.now(),
+    );
     if (report && !games.storageReports.get(target.id)?.transfer) games.storageReports.set(target.id, report);
     try {
       const sent = await api.installApp(target.id, pid);

@@ -96,6 +96,17 @@ class CaptureStore {
           items = items.filter((c) => c.kind !== result.kind);
           if (next && overlap >= 0 && overlap + 1 < previous.length) {
             items = mergeCaptures(items, mergeCaptures(incoming, previous.slice(overlap + 1)));
+            // The retained cursor can point past items removed since it was issued.
+            // Skip offsets count the captures still listed, so continue after the
+            // captures of this kind that are still loaded.
+            const kept = items.filter((c) => c.kind === result.kind).length;
+            const previousFeed = this.feeds[result.kind];
+            this.feeds[result.kind] = {
+              cursor: previousFeed.cursor
+                ? { ...previousFeed.cursor, skip: kept }
+                : { continuation: null, skip: kept },
+              done: previousFeed.done,
+            };
             continue;
           }
         }

@@ -524,3 +524,17 @@ it("uses the same newest valid activity for ordering and labeling installed game
   for (const lastActive of ["invalid", "2099-01-01", "2019-01-01"])
     expect(installedLastPlayed({ ...animal, lastActive }, history, now)).toBe(history[0]!.lastPlayed);
 });
+
+describe("storage freed during an install", () => {
+  const drive = { name: "Internal", isDefault: true, totalBytes: 364e9, freeBytes: 100e9 };
+  const active = installEvent({ name: "Game", totalBytes: 60e9, streamedBytes: 1e9 });
+  it("does not count space freed by an uninstall as reserved", () => {
+    const idle = storageBaseline(undefined, drive, undefined, 0);
+    const start = storageBaseline(idle, drive, active, 1);
+    const reserved = { ...drive, freeBytes: 40e9 };
+    const during = storageBaseline(start, reserved, active, 2);
+    const freed = { ...drive, freeBytes: 60e9 };
+    const after = storageBaseline(during, freed, active, 3);
+    expect(projectedStorage(freed, after, active)).toMatchObject({ after: 60e9, additional: 0 });
+  });
+});

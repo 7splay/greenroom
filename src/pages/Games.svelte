@@ -12,6 +12,7 @@
   import { formatPlaytime } from "../lib/format";
   import {
     DEFAULT_QUERY,
+    entryDate,
     filterGames,
     filterStoreGames,
     isFiltered,
@@ -107,7 +108,7 @@
   const library = $derived(games.searchLibrary);
   function addedLabel(game: Game) {
     if (games.query.sort !== "dateAdded") return undefined;
-    const date = games.dates[game.productId?.trim().toLowerCase() ?? ""];
+    const date = entryDate(game, games.dates, games.catalogTitles);
     return date
       ? "Added " +
           new Date(date).toLocaleDateString("en-US", {
@@ -118,7 +119,9 @@
           })
       : "Date unknown";
   }
-  const libraryShown = $derived(filterGames(library, games.query, games.playtime, games.dates));
+  const libraryShown = $derived(
+    filterGames(library, games.query, games.playtime, games.dates, games.catalogTitles),
+  );
   const storeShown = $derived(filterStoreGames(games.storeItems, games.storeFilter, games.storePlatform));
   const storeHidden = $derived(games.storeItems.length - storeShown.length);
   const shown = $derived(storeMode ? storeShown : libraryShown);
@@ -234,7 +237,13 @@
       if (limit >= shown.length && games.hasMoreGamePass) {
         await games.loadMoreGamePass();
       }
-      const updated = filterGames(games.searchLibrary, games.query, games.playtime, games.dates);
+      const updated = filterGames(
+        games.searchLibrary,
+        games.query,
+        games.playtime,
+        games.dates,
+        games.catalogTitles,
+      );
       if (!updated.length) {
         limit = STEP;
         return;

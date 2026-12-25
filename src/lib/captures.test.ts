@@ -80,3 +80,22 @@ it("ignores an old session's response after sign-out", async () => {
   expect(captures.loaded).toBe(false);
   expect(captures.items).toEqual([]);
 });
+
+it("reconciles a retained skip cursor after a refresh", async () => {
+  page
+    .mockResolvedValueOnce({ items: [clip(3), clip(2)], next: { skip: 2, continuation: null } })
+    .mockResolvedValueOnce(empty);
+  await captures.refresh();
+  page.mockResolvedValueOnce({ items: [clip(1)], next: { skip: 3, continuation: null } });
+  await captures.loadMore();
+  expect(captures.items.map((c) => c.id)).toEqual(["3", "2", "1"]);
+  page
+    .mockResolvedValueOnce({ items: [clip(4), clip(3)], next: { skip: 2, continuation: null } })
+    .mockResolvedValueOnce(empty);
+  await captures.refresh(true);
+  expect(captures.items.map((c) => c.id)).toEqual(["4", "3", "2", "1"]);
+  page.mockResolvedValueOnce({ items: [], next: null });
+  await captures.loadMore();
+  const calls = page.mock.calls.filter(([kind]) => kind === "clip");
+  expect(calls.at(-1)?.[1]).toMatchObject({ skip: 4 });
+});

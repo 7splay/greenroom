@@ -223,6 +223,13 @@ pub async fn download(
         let target = unique_path(&dir, &stem, &ext);
         match partial.persist_noclobber(&target) {
             Ok(()) => {
+                // NamedTempFile creates the partial file as 0600. Saved captures
+                // should stay readable like the previous download path (0644).
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+                }
                 log::write(format!("download complete: bytes={bytes}"));
                 return Ok(target);
             }

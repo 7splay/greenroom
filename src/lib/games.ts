@@ -87,13 +87,30 @@ export function compareEntryDates(
   return reverse ? a - b : b - a;
 }
 
+/** Date for a library row, including when history kept a different edition product id. */
+export function entryDate(
+  game: Game,
+  dates: Record<string, number | null>,
+  catalogTitles: Record<string, string> = {},
+): number | null | undefined {
+  const product = game.productId?.trim().toLowerCase() ?? "";
+  if (product && Object.hasOwn(dates, product)) return dates[product];
+  const title = game.titleId.trim().toLowerCase();
+  if (!title) return product ? dates[product] : undefined;
+  for (const [id, catalogTitle] of Object.entries(catalogTitles)) {
+    if (catalogTitle.trim().toLowerCase() === title && Object.hasOwn(dates, id)) return dates[id];
+  }
+  return product ? dates[product] : undefined;
+}
+
 export function filterGames(
   games: Game[],
   query: GameQuery,
   playtime: Record<string, number>,
   dates: Record<string, number | null> = {},
+  catalogTitles: Record<string, string> = {},
 ): Game[] {
-  const added = (game: Game) => dates[game.productId?.trim().toLowerCase() ?? ""];
+  const added = (game: Game) => entryDate(game, dates, catalogTitles);
   const list = matchingGames(games, query);
   const minutes = (g: Game) => playtime[g.titleId] ?? -1;
   const direction = query.reverse ? -1 : 1;

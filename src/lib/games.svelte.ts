@@ -129,6 +129,7 @@ class GameStore {
       this.pendingInstalls = new SvelteMap();
       this.playtime = {};
       this.playtimeRequested.clear();
+      this.playtimeRun = 0;
       this.loaded = false;
       this.loading = false;
       this.failed = false;
@@ -282,7 +283,7 @@ class GameStore {
           : null,
   );
 
-  private catalogTitles = $state.raw<Record<string, string>>({});
+  catalogTitles = $state.raw<Record<string, string>>({});
   dates = $state.raw<Record<string, number | null>>({});
   private loadingDates = $state(false);
   private failedDates = $state(false);
@@ -633,7 +634,7 @@ class GameStore {
       this.loaded = true;
       if (!games.length && !background) app.notify("No games returned.");
       this.resolvePendingOpen();
-      if (scope === "all") void this.loadPlaytime(games);
+      if (scope === "all" || this.playtimeRun === 0) void this.loadPlaytime(games);
       if (background || initial) return;
       // Only refresh catalogs the user still has selected — never pull Game Pass while on Played alone.
       const s = this.query.sources;

@@ -21,7 +21,16 @@ use tokio::sync::oneshot;
 
 const LOGIN_LABEL: &str = "login";
 
-type Transfers = tokio::sync::Mutex<std::collections::HashMap<String, Option<oneshot::Sender<()>>>>;
+#[derive(Default)]
+struct TransferState {
+    active: std::collections::HashMap<String, Option<oneshot::Sender<()>>>,
+    /// Downloads that have started but not yet registered a cancel sender.
+    starting: std::collections::HashSet<String>,
+    /// Cancels that arrived before the transfer was registered.
+    early_cancels: std::collections::HashSet<String>,
+}
+
+type Transfers = tokio::sync::Mutex<TransferState>;
 pub struct AppState {
     transfers: Transfers,
     pub service: Arc<XboxService>,
@@ -158,7 +167,12 @@ pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
 
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
-    state.transfers.lock().await.clear();
+    {
+        let mut transfers = state.transfers.lock().await;
+        transfers.active.clear();
+        transfers.starting.clear();
+        transfers.early_cancels.clear();
+    }
     for (label, window) in app.webview_windows() {
         if label.starts_with("stream-") {
             let _ = window.close();
@@ -292,8 +306,11 @@ pub async fn copy_screenshot(app: AppHandle, state: State<'_, AppState>, capture
 
 #[tauri::command]
 pub async fn cancel_capture(state: State<'_, AppState>, id: String) -> Result<()> {
-    if let Some(tx) = state.transfers.lock().await.get_mut(&id).and_then(Option::take) {
+    let mut transfers = state.transfers.lock().await;
+    if let Some(tx) = transfers.active.get_mut(&id).and_then(Option::take) {
         let _ = tx.send(());
+    } else if transfers.starting.contains(&id) {
+        transfers.early_cancels.insert(id);
     }
     Ok(())
 }
@@ -306,23 +323,49 @@ pub async fn download_capture(
     automatic: Option<bool>,
     progress: tauri::ipc::Channel<(u64, Option<u64>)>,
 ) -> Result<Downloaded> {
-    let name = archive_name(&state).await?;
-    let store = state.service.store();
     let id = capture.id.clone();
-    let (tx, rx) = oneshot::channel();
-    let prefs = {
-        let mut active = state.transfers.lock().await;
-        if active.contains_key(&id) {
+    {
+        let mut transfers = state.transfers.lock().await;
+        if transfers.active.contains_key(&id) || transfers.starting.contains(&id) {
             return Err(Error::msg("Already downloading this capture."));
         }
-        let archive = downloads::Archive::read(store, &name)?;
+        transfers.starting.insert(id.clone());
+        transfers.early_cancels.remove(&id);
+    }
+    let name = match archive_name(&state).await {
+        Ok(name) => name,
+        Err(error) => {
+            let mut transfers = state.transfers.lock().await;
+            transfers.starting.remove(&id);
+            transfers.early_cancels.remove(&id);
+            return Err(error);
+        }
+    };
+    let store = state.service.store();
+    let (tx, rx) = oneshot::channel();
+    let prefs = {
+        let mut transfers = state.transfers.lock().await;
+        transfers.starting.remove(&id);
+        if transfers.early_cancels.remove(&id) {
+            return Err(Error::Canceled);
+        }
+        if transfers.active.contains_key(&id) {
+            return Err(Error::msg("Already downloading this capture."));
+        }
+        let archive = match downloads::Archive::read(store, &name) {
+            Ok(archive) => archive,
+            Err(error) => {
+                transfers.early_cancels.remove(&id);
+                return Err(error);
+            }
+        };
         if let Some(path) = archive.files.get(&id).filter(|p| p.is_file()) {
             return Ok(Downloaded {
                 path: path.to_string_lossy().into_owned(),
                 capture,
             });
         }
-        active.insert(id.clone(), Some(tx));
+        transfers.active.insert(id.clone(), Some(tx));
         archive.preferences
     };
     let dir = state
@@ -341,12 +384,21 @@ pub async fn download_capture(
         Ok((path, fresh))
     };
     let result = tokio::select! {biased; _=rx=>Err(Error::Canceled),result=transfer=>result};
-    let mut active = state.transfers.lock().await;
-    active.remove(&id);
+    let mut transfers = state.transfers.lock().await;
+    transfers.active.remove(&id);
+    transfers.early_cancels.remove(&id);
+    drop(transfers);
     let (path, fresh) = result?;
-    let mut archive = downloads::Archive::read(store, &name)?;
-    archive.files.insert(id, path.clone());
-    store.save(&name, &archive)?;
+    let recorded = (|| -> Result<()> {
+        let mut archive = downloads::Archive::read(store, &name)?;
+        archive.files.insert(id.clone(), path.clone());
+        store.save(&name, &archive)?;
+        Ok(())
+    })();
+    if let Err(error) = recorded {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(error);
+    }
     Ok(Downloaded {
         path: path.to_string_lossy().into_owned(),
         capture: fresh,

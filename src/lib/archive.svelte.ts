@@ -178,11 +178,9 @@ class CaptureArchive {
             void this.enqueue(c);
           }
           if (!all) this.observe(chunk.items);
-          if (
-            seen.size === before ||
-            (!all && chunk.items.every((c) => uploaded(c) < (this.prefs.since ?? 0)))
-          )
-            break;
+          // Upload order is not guaranteed, so keep paging until the listing ends
+          // or a page adds nothing new.
+          if (seen.size === before) break;
           cursor = chunk.next;
         } while (cursor);
       }

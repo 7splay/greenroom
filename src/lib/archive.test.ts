@@ -117,3 +117,15 @@ it("selects clips on later pages while respecting game filters and deselections"
   expect(vi.mocked(api.capturePage).mock.calls.map(([kind]) => kind)).toEqual(["clip", "clip"]);
   expect(vi.mocked(api.downloadCapture).mock.calls.map(([c]) => c.id)).toEqual(["older"]);
 });
+
+it("keeps scanning backup pages after a page of older uploads", async () => {
+  archive.prefs.since = Date.parse("2026-12-12");
+  const older = { ...clip("old"), uploadedAt: "2026-12-01" };
+  const newer = { ...clip("later"), uploadedAt: "2026-12-20" };
+  vi.mocked(api.capturePage)
+    .mockResolvedValueOnce({ items: [older], next: { skip: 1, continuation: null } })
+    .mockResolvedValueOnce({ items: [newer], next: null })
+    .mockResolvedValueOnce({ items: [], next: null });
+  await archive.scan();
+  expect(vi.mocked(api.downloadCapture).mock.calls.map(([item]) => item.id)).toContain("later");
+});
