@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/7splay/greenroom/compare/v0.2.1...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* add capture backups, faster Game Pass browsing and console download tracking ([#7](https://github.com/7splay/greenroom/issues/7)) ([9660e8e](https://github.com/7splay/greenroom/commit/9660e8e81894bf1f8bee1e8849c14411b0356119))
+
 ## [0.2.1](https://github.com/7splay/greenroom/compare/v0.2.0...v0.2.1) (2026-12-23)
 
 
