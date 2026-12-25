@@ -88,3 +88,53 @@ export function watchGamepads(handler: (action: PadAction) => void): () => void 
     cancelAnimationFrame(frame);
   };
 }
+
+// A enters and confirms, B restores the original option. Preview changes
+// without emitting input/change so backup settings are saved only once.
+const finishSelect = new WeakMap<HTMLSelectElement, () => void>();
+
+export function handlePadSelect(select: HTMLSelectElement, action: PadAction): boolean {
+  const initial = select.dataset.padIndex;
+  if (initial === undefined) {
+    if (!("press" in action) || action.press !== "a" || select.matches(":disabled") || select.multiple)
+      return false;
+    select.dataset.padIndex = String(select.selectedIndex);
+    const cancel = () => {
+      if (select.dataset.padIndex !== undefined) select.selectedIndex = Number(select.dataset.padIndex);
+      cleanup();
+    };
+    const cleanup = () => {
+      finishSelect.delete(select);
+      delete select.dataset.padIndex;
+      select.removeEventListener("blur", cancel);
+      select.removeEventListener("keydown", cancel);
+      select.removeEventListener("pointerdown", cancel);
+      select.removeEventListener("change", cleanup);
+    };
+    finishSelect.set(select, cleanup);
+    select.addEventListener("blur", cancel);
+    select.addEventListener("keydown", cancel);
+    select.addEventListener("pointerdown", cancel);
+    select.addEventListener("change", cleanup);
+    return true;
+  }
+  if ("move" in action) {
+    const step = action.move === "up" || action.move === "left" ? -1 : 1;
+    for (let i = select.selectedIndex + step; i >= 0 && i < select.options.length; i += step) {
+      const option = select.options[i]!;
+      if (!option.hidden && !option.matches(":disabled")) {
+        select.selectedIndex = i;
+        break;
+      }
+    }
+  } else if (action.press === "b" || action.press === "a") {
+    const commit = action.press === "a" && select.selectedIndex !== Number(initial);
+    if (!commit) select.selectedIndex = Number(initial);
+    finishSelect.get(select)?.();
+    if (commit) {
+      select.dispatchEvent(new Event("input", { bubbles: true }));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+  return true;
+}

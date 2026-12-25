@@ -8,7 +8,7 @@
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import Logo from "./components/Logo.svelte";
   import Rail from "./components/Rail.svelte";
-  import { watchGamepads } from "./lib/gamepad";
+  import { handlePadSelect, watchGamepads } from "./lib/gamepad";
   import { keymap } from "./lib/keymap.svelte";
   import { isTextField, moveFocus, type Direction } from "./lib/nav";
   import { app, SECTIONS } from "./lib/state.svelte";
@@ -110,11 +110,12 @@
     window.addEventListener("greenroom:stream-demo", onStreamDemo);
     const unwatch = watchGamepads((action) => {
       if (!app.confirmation && app.inputCapture?.({ source: "pad", action })) return;
+      const focused = document.activeElement as HTMLElement | null;
+      if (focused instanceof HTMLSelectElement && handlePadSelect(focused, action)) return;
       if ("move" in action) {
         moveFocus(action.move);
         return;
       }
-      const focused = document.activeElement as HTMLElement | null;
       switch (action.press) {
         case "a":
           if (focused && focused !== document.body) focused.click();

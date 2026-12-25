@@ -292,6 +292,11 @@ button {
   background-size: 10px 6px;
   background-repeat: no-repeat;
 }
+select[data-pad-index] {
+  outline: 2px solid var(--green);
+  outline-offset: 3px;
+  background-color: var(--raised);
+}
 .select:hover {
   background-color: var(--hover);
 }
