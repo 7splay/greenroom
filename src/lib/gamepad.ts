@@ -91,31 +91,48 @@ export function watchGamepads(handler: (action: PadAction) => void): () => void 
 
 // A enters and confirms, B restores the original option. Preview changes
 // without emitting input/change so backup settings are saved only once.
-const finishSelect = new WeakMap<HTMLSelectElement, () => void>();
+const previews = new WeakMap<
+  HTMLSelectElement,
+  {
+    original: HTMLOptionElement;
+    cancel: () => void;
+    cleanup: () => void;
+  }
+>();
 
 export function handlePadSelect(select: HTMLSelectElement, action: PadAction): boolean {
-  const initial = select.dataset.padIndex;
-  if (initial === undefined) {
+  const preview = previews.get(select);
+  if (!preview) {
     if (!("press" in action) || action.press !== "a" || select.matches(":disabled") || select.multiple)
       return false;
-    select.dataset.padIndex = String(select.selectedIndex);
+    const original = select.options[select.selectedIndex];
+    if (!original) return false;
+    select.dataset.padIndex = "active";
     const cancel = () => {
-      if (select.dataset.padIndex !== undefined) select.selectedIndex = Number(select.dataset.padIndex);
+      const index = Array.from(select.options).indexOf(original);
+      if (index >= 0) select.selectedIndex = index;
       cleanup();
     };
     const cleanup = () => {
-      finishSelect.delete(select);
+      observer?.disconnect();
+      previews.delete(select);
       delete select.dataset.padIndex;
       select.removeEventListener("blur", cancel);
       select.removeEventListener("keydown", cancel);
       select.removeEventListener("pointerdown", cancel);
       select.removeEventListener("change", cleanup);
     };
-    finishSelect.set(select, cleanup);
+    const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(cancel);
+    observer?.observe(select, { childList: true, subtree: true });
+    previews.set(select, { original, cancel, cleanup });
     select.addEventListener("blur", cancel);
     select.addEventListener("keydown", cancel);
     select.addEventListener("pointerdown", cancel);
     select.addEventListener("change", cleanup);
+    return true;
+  }
+  if (!Array.from(select.options).includes(preview.original)) {
+    preview.cleanup();
     return true;
   }
   if ("move" in action) {
@@ -128,10 +145,10 @@ export function handlePadSelect(select: HTMLSelectElement, action: PadAction): b
       }
     }
   } else if (action.press === "b" || action.press === "a") {
-    const commit = action.press === "a" && select.selectedIndex !== Number(initial);
-    if (!commit) select.selectedIndex = Number(initial);
-    finishSelect.get(select)?.();
-    if (commit) {
+    if (action.press === "b" || select.options[select.selectedIndex] === preview.original) {
+      preview.cancel();
+    } else {
+      preview.cleanup();
       select.dispatchEvent(new Event("input", { bubbles: true }));
       select.dispatchEvent(new Event("change", { bubbles: true }));
     }
