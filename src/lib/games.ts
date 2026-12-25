@@ -87,20 +87,29 @@ export function compareEntryDates(
   return reverse ? a - b : b - a;
 }
 
-/** Date for a library row, including when history kept a different edition product id. */
+export function indexTitleDates(
+  dates: Record<string, number | null>,
+  catalogTitles: Record<string, string>,
+  ids: string[],
+) {
+  const index = new Map<string, number>();
+  for (const id of ids) {
+    const key = id.trim().toLowerCase();
+    const title = catalogTitles[key]?.trim().toLowerCase();
+    const date = dates[key];
+    if (title && date != null) index.set(title, Math.min(index.get(title) ?? date, date));
+  }
+  return index;
+}
+
 export function entryDate(
   game: Game,
   dates: Record<string, number | null>,
-  catalogTitles: Record<string, string> = {},
-): number | null | undefined {
-  const product = game.productId?.trim().toLowerCase() ?? "";
-  if (product && Object.hasOwn(dates, product)) return dates[product];
-  const title = game.titleId.trim().toLowerCase();
-  if (!title) return product ? dates[product] : undefined;
-  for (const [id, catalogTitle] of Object.entries(catalogTitles)) {
-    if (catalogTitle.trim().toLowerCase() === title && Object.hasOwn(dates, id)) return dates[id];
-  }
-  return product ? dates[product] : undefined;
+  titleDates?: ReadonlyMap<string, number>,
+) {
+  return (
+    dates[game.productId?.trim().toLowerCase() ?? ""] ?? titleDates?.get(game.titleId.trim().toLowerCase())
+  );
 }
 
 export function filterGames(
@@ -108,9 +117,9 @@ export function filterGames(
   query: GameQuery,
   playtime: Record<string, number>,
   dates: Record<string, number | null> = {},
-  catalogTitles: Record<string, string> = {},
+  titleDates?: ReadonlyMap<string, number>,
 ): Game[] {
-  const added = (game: Game) => entryDate(game, dates, catalogTitles);
+  const added = (game: Game) => entryDate(game, dates, titleDates);
   const list = matchingGames(games, query);
   const minutes = (g: Game) => playtime[g.titleId] ?? -1;
   const direction = query.reverse ? -1 : 1;

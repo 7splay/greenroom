@@ -7,6 +7,7 @@ import {
   DEFAULT_QUERY,
   DEFAULT_SOURCES,
   enrichStoreResults,
+  indexTitleDates,
   isGamePick,
   matchingGames,
   shuffled,
@@ -283,7 +284,7 @@ class GameStore {
           : null,
   );
 
-  catalogTitles = $state.raw<Record<string, string>>({});
+  private catalogTitles = $state.raw<Record<string, string>>({});
   dates = $state.raw<Record<string, number | null>>({});
   private loadingDates = $state(false);
   private failedDates = $state(false);
@@ -307,6 +308,7 @@ class GameStore {
     return this.tierExclusions?.ids ?? this.tierState(this.selectedTier).ids;
   });
 
+  readonly titleDates = $derived(indexTitleDates(this.dates, this.catalogTitles, this.indexCandidates));
   private missingDates = $derived(
     this.indexCandidates.map((id) => id.trim().toLowerCase()).filter((id) => !Object.hasOwn(this.dates, id)),
   );
@@ -931,6 +933,10 @@ class GameStore {
     void api.log(`open game from capture titleId=${titleId ?? "-"}`);
     app.go("games");
     this.query = { ...this.query, sources: { ...DEFAULT_SOURCES } };
+    if (this.query.sort === "dateAdded") {
+      this.query.sort = "lastPlayed";
+      this.query.reverse = false;
+    }
     this.saveQuery();
     this.pendingOpen = { titleId, name };
     void this.ensureSources();

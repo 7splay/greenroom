@@ -108,7 +108,7 @@
   const library = $derived(games.searchLibrary);
   function addedLabel(game: Game) {
     if (games.query.sort !== "dateAdded") return undefined;
-    const date = entryDate(game, games.dates, games.catalogTitles);
+    const date = entryDate(game, games.dates, games.titleDates);
     return date
       ? "Added " +
           new Date(date).toLocaleDateString("en-US", {
@@ -120,7 +120,7 @@
       : "Date unknown";
   }
   const libraryShown = $derived(
-    filterGames(library, games.query, games.playtime, games.dates, games.catalogTitles),
+    filterGames(library, games.query, games.playtime, games.dates, games.titleDates),
   );
   const storeShown = $derived(filterStoreGames(games.storeItems, games.storeFilter, games.storePlatform));
   const storeHidden = $derived(games.storeItems.length - storeShown.length);
@@ -242,7 +242,7 @@
         games.query,
         games.playtime,
         games.dates,
-        games.catalogTitles,
+        games.titleDates,
       );
       if (!updated.length) {
         limit = STEP;

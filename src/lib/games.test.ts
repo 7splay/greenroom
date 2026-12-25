@@ -5,6 +5,7 @@ import {
   DEFAULT_SOURCES,
   enrichStoreResults,
   entryDate,
+  indexTitleDates,
   filterGames,
   filterStoreGames,
   gameFromInstalled,
@@ -391,7 +392,10 @@ describe("lowestGamePassTier", () => {
 describe("entryDate", () => {
   it("uses the matched catalog edition when the history product id differs", () => {
     const row = game("title-1", "Halo", { productId: "HISTORY" });
-    expect(entryDate(row, { catalog: 100 }, { catalog: "title-1" })).toBe(100);
-    expect(entryDate(row, { history: 50 }, {})).toBe(50);
+    const index = indexTitleDates({ catalog: 100, other: 10 }, { catalog: "title-1", other: "title-1" }, [
+      "CATALOG",
+    ]);
+    expect(entryDate(row, { catalog: 100 }, index)).toBe(100);
+    expect(entryDate(row, { history: 50 }, index)).toBe(50);
   });
 });
