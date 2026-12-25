@@ -44,10 +44,20 @@ struct Pending {
 
 #[derive(Default)]
 struct State {
+    capture_session: u64,
+    captures: std::collections::HashMap<String, super::captures::Capture>,
     session: Option<Session>,
     identity: Option<DeviceIdentity>,
     pending: Option<Pending>,
     generation: u64,
+}
+
+impl State {
+    fn replace_session(&mut self, session: Option<Session>) {
+        self.capture_session += 1;
+        self.captures.clear();
+        self.session = session;
+    }
 }
 
 pub struct XboxService {
@@ -100,6 +110,38 @@ impl XboxService {
         self.state.lock().await.session.as_ref().map(Account::from)
     }
 
+    pub async fn capture_session(&self) -> Result<u64> {
+        let state = self.state.lock().await;
+        state
+            .session
+            .as_ref()
+            .map(|_| state.capture_session)
+            .ok_or(Error::Canceled)
+    }
+
+    pub(super) async fn remember_captures(
+        &self,
+        session: u64,
+        items: &[super::captures::Capture],
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if session != state.capture_session {
+            return Err(Error::Canceled);
+        }
+        for item in items {
+            state.captures.insert(item.id.clone(), item.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cached_capture(&self, id: &str) -> Option<super::captures::Capture> {
+        self.state.lock().await.captures.get(id).cloned()
+    }
+
+    pub(super) async fn forget_capture(&self, id: &str) {
+        self.state.lock().await.captures.remove(id);
+    }
+
     pub fn http(&self) -> &Http {
         &self.http
     }
@@ -122,7 +164,7 @@ impl XboxService {
             None => log::write("restore: saved session none"),
         }
         let account = session.as_ref().map(Account::from);
-        self.state.lock().await.session = session;
+        self.state.lock().await.replace_session(session);
         account
     }
 
@@ -131,7 +173,7 @@ impl XboxService {
         {
             let mut state = self.state.lock().await;
             state.generation += 1;
-            state.session = None;
+            state.replace_session(None);
             state.pending = None;
         }
         self.store.remove(TOKENS_FILE)?;
@@ -279,7 +321,7 @@ impl XboxService {
         }
         self.store.save(TOKENS_FILE, &session)?;
         let account = Account::from(&session);
-        state.session = Some(session);
+        state.replace_session(Some(session));
         Ok(account)
     }
 
@@ -579,6 +621,33 @@ mod tests {
             gamertag: Some("Tag".into()),
             expires_at: now + valid_for,
         }
+    }
+
+    #[tokio::test]
+    async fn capture_metadata_is_native_and_expires_on_same_account_sign_in() {
+        use crate::xbox::captures::{CaptureKind, RawCapture};
+        let store = Store::new(temp_dir("capture-session"));
+        let service = XboxService::new(store.clone());
+        store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
+        service.restore().await.unwrap();
+        let original = service.capture_session().await.unwrap();
+        let raw: RawCapture = serde_json::from_str(r#"{"contentId":"test"}"#).unwrap();
+        let mut item = raw.into_capture(CaptureKind::Clip);
+        item.media = Some("https://example.invalid/original".into());
+        service
+            .remember_captures(original, std::slice::from_ref(&item))
+            .await
+            .unwrap();
+        let mut supplied = item.clone();
+        supplied.media = Some("https://example.invalid/unrelated".into());
+        supplied.uploaded_at = Some("2099-01-01T00:00:00Z".into());
+        assert_eq!(service.fresh_capture(&supplied).await.unwrap(), item);
+        service.sign_out().await.unwrap();
+        store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
+        service.restore().await.unwrap();
+        assert_ne!(service.capture_session().await.unwrap(), original);
+        assert!(service.cached_capture(&item.id).await.is_none());
+        assert!(service.remember_captures(original, &[item]).await.is_err());
     }
 
     #[tokio::test]

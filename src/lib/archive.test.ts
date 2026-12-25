@@ -147,3 +147,38 @@ it("allows manual downloads while the archive is unreadable", async () => {
   await archive.init();
   expect(archive.manualOnly).toBe(false);
 });
+
+it("requeues settings-canceled captures but keeps user cancellations", async () => {
+  archive.prefs.since = 1;
+  archive.prefs.parallel = 1;
+  vi.mocked(api.capturePage).mockResolvedValue({ items: [], next: null });
+  let release!: () => void;
+  vi.mocked(api.downloadCapture).mockImplementationOnce(
+    (capture) =>
+      new Promise((resolve) => {
+        release = () => resolve({ capture, path: "busy.mp4" });
+      }),
+  );
+  const busy = archive.enqueue(clip("busy"));
+  archive.observe([clip("manualCancel"), clip("settingsCancel")]);
+  archive.cancel(archive.jobs.get("manualCancel")!);
+  const old = archive.jobs.get("settingsCancel")!.result;
+  await archive.configure({ kind: "screenshot" });
+  expect(await old).toBeNull();
+  await archive.configure({ kind: null });
+  archive.observe([clip("manualCancel"), clip("settingsCancel")]);
+  expect(archive.jobs.get("manualCancel")?.status).toBe("canceled");
+  expect(archive.jobs.get("settingsCancel")?.status).toBe("queued");
+  release();
+  await busy;
+  expect(await archive.jobs.get("settingsCancel")!.result).toBe("settingsCancel.mp4");
+  reset();
+});
+
+it("allows a later scan after native cancellation of a running backup", async () => {
+  archive.prefs.since = 1;
+  vi.mocked(api.downloadCapture).mockRejectedValueOnce({ kind: "canceled" });
+  expect(await archive.enqueue(clip("changed"), true)).toBeNull();
+  archive.observe([clip("changed")]);
+  expect(await archive.jobs.get("changed")?.result).toBe("changed.mp4");
+});

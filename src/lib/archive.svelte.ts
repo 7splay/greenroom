@@ -121,7 +121,11 @@ class CaptureArchive {
       if (generation !== this.generation) return;
       this.prefs = prefs;
       for (const job of this.jobs.values())
-        if (job.automatic && job.status === "queued" && !eligible(job.item, prefs)) this.cancel(job);
+        if (job.automatic && job.status === "queued" && !eligible(job.item, prefs)) {
+          this.cancel(job);
+          // A settings change is temporary. Keep only explicit cancellations suppressed.
+          this.jobs.delete(job.item.id);
+        }
       this.schedule();
       this.pump();
     } catch (error) {
@@ -248,7 +252,9 @@ class CaptureArchive {
       job.finish(result.path);
     } catch (error) {
       if (generation !== this.generation) return;
+      const userCanceled = this.jobs.get(job.item.id)?.status === "canceling";
       job.status = isCommandError(error) && error.kind === "canceled" ? "canceled" : "failed";
+      if (job.status === "canceled" && job.automatic && !userCanceled) this.jobs.delete(job.item.id);
       if (job.status === "failed") this.failedCount++;
       job.error = errorText(error);
       if (isCommandError(error) && error.kind === "signInRequired") app.fail(error);

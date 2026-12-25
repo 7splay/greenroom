@@ -39,6 +39,24 @@ pub enum Folders {
 }
 
 impl Archive {
+    pub fn check_backup(&self, capture: &Capture) -> Result<()> {
+        let prefs = self.preferences.as_ref().ok_or(Error::Canceled)?;
+        let since = prefs.since.ok_or(Error::Canceled)?;
+        let uploaded = capture
+            .uploaded_at
+            .as_ref()
+            .or(capture.date.as_ref())
+            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+            .map(|date| date.timestamp_millis());
+        if capture.state.is_some()
+            || prefs.kind.is_some_and(|kind| kind != capture.kind)
+            || !uploaded.is_some_and(|time| time >= since)
+        {
+            return Err(Error::Canceled);
+        }
+        Ok(())
+    }
+
     pub fn read(store: &Store, name: &str) -> Result<Self> {
         Ok(store
             .load(name)
@@ -299,6 +317,32 @@ mod tests {
             likes: None,
             device: None,
         }
+    }
+
+    #[test]
+    fn backup_requires_enabled_matching_preferences_and_recent_upload() {
+        let mut archive = Archive::default();
+        let mut item = capture(CaptureKind::Clip);
+        item.uploaded_at = Some("2026-03-15T12:00:00Z".into());
+        assert!(archive.check_backup(&item).is_err());
+        archive.preferences = Some(Preferences {
+            since: None,
+            kind: None,
+            minutes: 5,
+            parallel: 2,
+            folders: Folders::Flat,
+            date_first: false,
+            notify: true,
+        });
+        assert!(archive.check_backup(&item).is_err());
+        archive.preferences.as_mut().unwrap().since = Some(1);
+        assert!(archive.check_backup(&item).is_ok());
+        item.kind = CaptureKind::Screenshot;
+        archive.preferences.as_mut().unwrap().kind = Some(CaptureKind::Clip);
+        assert!(archive.check_backup(&item).is_err());
+        item.kind = CaptureKind::Clip;
+        archive.preferences.as_mut().unwrap().since = Some(i64::MAX);
+        assert!(archive.check_backup(&item).is_err());
     }
 
     #[test]

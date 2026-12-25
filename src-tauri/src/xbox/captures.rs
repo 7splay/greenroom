@@ -297,6 +297,7 @@ impl RawCapture {
 impl XboxService {
     /// One page of captures of one kind.
     pub async fn capture_page(&self, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
+        let session = self.capture_session().await?;
         let url = format!("https://mediahub.xboxlive.com/{}/search", kind.endpoint());
         let step = format!("captures {}", kind.endpoint());
         let body = |s: &super::xal::Session| search_body(&s.xuid, cursor);
@@ -321,10 +322,9 @@ impl XboxService {
             if token.is_some() { "yes" } else { "none" },
             if next.is_some() { "yes" } else { "end" },
         ));
-        Ok(CaptureChunk {
-            items: page.values.into_iter().map(|c| c.into_capture(kind)).collect(),
-            next,
-        })
+        let items: Vec<_> = page.values.into_iter().map(|c| c.into_capture(kind)).collect();
+        self.remember_captures(session, &items).await?;
+        Ok(CaptureChunk { items, next })
     }
 
     /// All captures of one kind, following pages until exhausted.
@@ -360,6 +360,7 @@ impl XboxService {
         })
         .await?;
         log::write(format!("deleted one {}", capture.kind.endpoint()));
+        self.forget_capture(&capture.id).await;
         Ok(())
     }
 }
@@ -377,13 +378,12 @@ impl Capture {
 impl XboxService {
     /// Same capture with a fresh media link when the current one has expired.
     pub async fn fresh_capture(&self, capture: &Capture) -> Result<Capture> {
-        if !capture.media_expired() && capture.media.is_some() {
-            return Ok(capture.clone());
+        // A renderer may identify a capture, but only Xbox supplies its URL and metadata.
+        if let Some(item) = self.cached_capture(&capture.id).await {
+            if item.kind == capture.kind && !item.media_expired() && item.media.is_some() {
+                return Ok(item);
+            }
         }
-        log::write(format!(
-            "media link expired for {}; refetching list",
-            capture.kind.endpoint()
-        ));
         self.captures(capture.kind)
             .await?
             .into_iter()

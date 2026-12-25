@@ -357,10 +357,11 @@ pub async fn copy_screenshot(app: AppHandle, state: State<'_, AppState>, capture
     if capture.kind != CaptureKind::Screenshot {
         return Err(Error::msg("Select a screenshot to copy."));
     }
-    let name = archive_name(&state).await?;
+    let session = state.service.capture_session().await?;
     let fresh = state.service.fresh_capture(&capture).await?;
     let image = downloads::screenshot(state.service.http().client(), &fresh).await?;
-    if archive_name(&state).await? != name {
+    let _guard = state.transfers.lock().await;
+    if state.service.capture_session().await? != session {
         return Err(Error::Canceled);
     }
     app.clipboard().write_image(&image).map_err(|_| {
@@ -395,11 +396,18 @@ pub async fn download_capture(
     let automatic = automatic.unwrap_or_default();
     let store = state.service.store();
     let transfer = async {
+        let session = state.service.capture_session().await?;
         let name = archive_name(&state).await?;
+        let fresh = state.service.fresh_capture(&capture).await?;
         let archive = {
             let _guard = state.transfers.lock().await;
             match downloads::Archive::read(store, &name) {
-                Ok(archive) => Some(archive),
+                Ok(archive) => {
+                    if automatic {
+                        archive.check_backup(&fresh)?;
+                    }
+                    Some(archive)
+                }
                 Err(error) if automatic => return Err(error),
                 Err(_) => {
                     log::write("manual download: archive unavailable, preserving original file");
@@ -412,7 +420,7 @@ pub async fn download_capture(
             .and_then(|a| a.files.get(&id))
             .filter(|p| p.is_file())
         {
-            return Ok((path.clone(), capture, name, false, false));
+            return Ok((path.clone(), fresh, name, false, false, session));
         }
         let mut config = state.config();
         if automatic {
@@ -424,7 +432,6 @@ pub async fn download_capture(
             }
         }
         let dir = config.capture_dir(automatic, app.path().download_dir().ok());
-        let fresh = state.service.fresh_capture(&capture).await?;
         let path = downloads::download(
             state.service.http().client(),
             &fresh,
@@ -433,12 +440,13 @@ pub async fn download_capture(
             &progress,
         )
         .await?;
-        Ok((path, fresh, name, true, archive.is_some()))
+        Ok((path, fresh, name, true, archive.is_some(), session))
     };
     let result = tokio::select! {biased; _=rx=>Err(Error::Canceled),result=transfer=>result};
     let mut transfers = state.transfers.lock().await;
     let current = transfers.finish(&id, &owner);
-    let (path, fresh, name, created, record) = result?;
+    let (path, fresh, name, created, record, session) = result?;
+    let current = current && state.service.capture_session().await.ok() == Some(session);
     // Serialize the entire read-modify-save with other completions and preference changes.
     let recorded = (|| -> Result<()> {
         if !current {
@@ -446,6 +454,9 @@ pub async fn download_capture(
         }
         if record {
             let mut archive = downloads::Archive::read(store, &name)?;
+            if automatic {
+                archive.check_backup(&fresh)?;
+            }
             archive.files.insert(id, path.clone());
             store.save(&name, &archive)?;
         }
