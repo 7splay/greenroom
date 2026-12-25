@@ -12,23 +12,29 @@ const fresh = (): Record<CaptureKind, Feed> => ({
 /** Clips and screenshots, loaded a page (100 per kind) at a time. */
 class CaptureStore {
   items = $state<Capture[]>([]);
+  onNewPage?: (items: Capture[]) => void;
   loading = $state(false);
   loaded = $state(false);
   feeds = $state(fresh());
-  private epoch = 0;
-  /** Bumped on sign-out only; a refresh doesn't cancel deletes. */
+  private paging = false;
+  private refreshAfterPage = false;
+  /** Invalidate pending reads and writes on sign-out. */
   private session = 0;
   /** Ids being deleted right now; pages loaded meanwhile leave them out. */
   private deleting = new Set<string>();
+  // A delete can finish while an older read is still in flight.
+  private readExclusions?: Set<string>;
 
   constructor() {
     app.onSignOut(() => {
-      this.epoch++;
       this.session++;
+      this.deleting.clear();
+      this.readExclusions = undefined;
       this.items = [];
       this.feeds = fresh();
       this.loaded = false;
       this.loading = false;
+      this.paging = this.refreshAfterPage = false;
     });
   }
 
@@ -36,28 +42,36 @@ class CaptureStore {
     return KINDS.some((k) => !this.feeds[k].done);
   }
 
-  async refresh() {
-    if (this.loading) return;
-    this.epoch++;
-    this.feeds = fresh();
-    await this.load(true);
+  async refresh(background = false) {
+    if (background && this.deleting.size) return;
+    if (this.loading) {
+      // A first-page request already in flight can serve multiple tab changes.
+      if (this.paging) this.refreshAfterPage = true;
+      return;
+    }
+    await this.load("refresh", background);
   }
 
   /** Next page of each kind that has more. */
   async loadMore() {
     if (this.loading || !this.hasMore) return;
-    await this.load(false);
+    await this.load("more");
   }
 
-  private async load(reset: boolean) {
-    const epoch = this.epoch;
+  private async load(mode: "refresh" | "more", background = false) {
+    const reset = mode === "refresh";
+    const feeds = reset ? fresh() : this.feeds;
+    this.paging = !reset;
+    const epoch = this.session;
+    const excluded = new Set(this.deleting);
+    this.readExclusions = excluded;
     this.loading = true;
     const failures: string[] = [];
     try {
       const results = await Promise.all(
-        KINDS.filter((k) => !this.feeds[k].done).map(async (kind) => {
+        KINDS.filter((k) => !feeds[k].done).map(async (kind) => {
           try {
-            return { kind, chunk: await api.capturePage(kind, this.feeds[kind].cursor) };
+            return { kind, chunk: await api.capturePage(kind, feeds[kind].cursor) };
           } catch (error) {
             if (typeof error === "object" && error && "kind" in error && error.kind !== "message")
               throw error;
@@ -66,27 +80,57 @@ class CaptureStore {
           }
         }),
       );
-      if (epoch !== this.epoch) return;
-      let items = reset ? [] : this.items;
+      if (epoch !== this.session) return;
+      let items = this.items;
       for (const result of results) {
         if (!result) continue;
-        items = mergeCaptures(
-          items,
-          result.chunk.items.filter((c) => !this.deleting.has(c.id)),
-        );
-        // Empty page = end, even if a stale continuation token sneaks through.
+        const incoming = result.chunk.items.filter((c) => !excluded.has(c.id));
+        if (reset) this.onNewPage?.(incoming);
         const next = result.chunk.items.length ? result.chunk.next : null;
+        if (reset) {
+          // Keep the loaded tail and its cursor only when the new page overlaps it.
+          const ids = new Set(incoming.map((c) => c.id));
+          const previous = items.filter((c) => c.kind === result.kind);
+          let overlap = previous.length - 1;
+          while (overlap >= 0 && !ids.has(previous[overlap]!.id)) overlap--;
+          items = items.filter((c) => c.kind !== result.kind);
+          if (next && overlap >= 0 && overlap + 1 < previous.length) {
+            items = mergeCaptures(items, mergeCaptures(incoming, previous.slice(overlap + 1)));
+            // The retained cursor can point past items removed since it was issued.
+            // Skip offsets count the captures still listed, so continue after the
+            // captures of this kind that are still loaded.
+            const kept = items.filter((c) => c.kind === result.kind).length;
+            const previousFeed = this.feeds[result.kind];
+            this.feeds[result.kind] = {
+              cursor: previousFeed.cursor
+                ? { ...previousFeed.cursor, skip: kept }
+                : { continuation: null, skip: kept },
+              done: previousFeed.done,
+            };
+            continue;
+          }
+        }
+        items = mergeCaptures(items, incoming);
         this.feeds[result.kind] = { cursor: next, done: !next };
       }
       this.items = items;
+      const firstLoad = !this.loaded;
       this.loaded = true;
-      if (failures.length) app.fail(failures.join("\n"));
-      else if (reset && !items.length)
+      if (failures.length) {
+        if (!background) app.fail(failures.join("\n"));
+      } else if (reset && !items.length && firstLoad)
         app.notify("No captures returned. Clips that were never uploaded from the console can't be shown.");
     } catch (error) {
-      if (epoch === this.epoch) app.fail(error);
+      if (epoch === this.session) app.fail(error);
     } finally {
-      if (epoch === this.epoch) this.loading = false;
+      if (epoch === this.session) {
+        this.readExclusions = undefined;
+        this.loading = this.paging = false;
+        if (this.refreshAfterPage) {
+          this.refreshAfterPage = false;
+          await this.refresh();
+        }
+      }
     }
   }
 
@@ -109,7 +153,10 @@ class CaptureStore {
   async remove(targets: Capture[]): Promise<number> {
     if (!targets.length) return 0;
     const session = this.session;
-    for (const c of targets) this.deleting.add(c.id);
+    for (const c of targets) {
+      this.deleting.add(c.id);
+      this.readExclusions?.add(c.id);
+    }
     this.items = withoutIds(this.items, this.deleting);
     const deletedIds: string[] = [];
     const messages: string[] = [];
@@ -123,12 +170,13 @@ class CaptureStore {
     } catch (error) {
       thrown = error;
     } finally {
-      for (const c of targets) this.deleting.delete(c.id);
+      if (session === this.session) for (const c of targets) this.deleting.delete(c.id);
     }
     if (thrown) app.fail(thrown);
     const deleted = new Set(deletedIds);
     if (session !== this.session) return deleted.size;
     const kept = targets.filter((c) => !deleted.has(c.id));
+    for (const c of kept) this.readExclusions?.delete(c.id);
     if (kept.length) {
       this.items = mergeCaptures(this.items, kept);
       if (!thrown)

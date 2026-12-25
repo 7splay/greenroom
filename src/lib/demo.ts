@@ -1,10 +1,10 @@
-/**
- * Sample data for `npm run dev:demo`: lets you work on the UI in a browser or the app
- * without signing in. Never used in release builds.
- */
+import { version } from "../../package.json";
+import sampleClip from "../assets/demo.webm?url";
 import type { InvokeArgs } from "@tauri-apps/api/core";
 import type {
   Achievement,
+  Archive,
+  BackupPreferences,
   Capture,
   Console,
   Game,
@@ -119,6 +119,7 @@ const GAME_PASS: Game[] = [
   },
 ];
 
+const catalog = [...new Map([...GAMES, ...GAME_PASS].map((game) => [game.productId, game])).values()];
 const PLAYTIME = Object.fromEntries(GAMES.map((g, i) => [g.titleId, ((i * 7919) % 9000) + 45]));
 
 let CAPTURES: Capture[] = Array.from({ length: 64 }, (_, i) => {
@@ -132,13 +133,13 @@ let CAPTURES: Capture[] = Array.from({ length: 64 }, (_, i) => {
     titleId: game.titleId,
     titleName: game.name,
     date: new Date(now - i * day * 1.3).toISOString(),
-    durationSeconds: clip ? 30 + i * 4 : null,
-    width: 1920,
-    height: 1080,
+    durationSeconds: clip ? 8 : null,
+    width: clip ? 960 : 1920,
+    height: clip ? 540 : 1080,
     thumbnail: art(game.name.split(" ")[0] ?? "", hue, 480, 270),
-    media: clip ? null : art(game.name, hue, 1920, 1080),
+    media: clip ? sampleClip : art(game.name, hue, 1920, 1080),
     mediaExpiry: null,
-    state: i === 0 ? "PendingUpload" : null,
+    state: i === 15 ? "PendingUpload" : null,
     restricted: false,
     views: i % 4 === 0 ? 12 + i : 0,
     likes: i % 8 === 0 ? 2 : 0,
@@ -266,13 +267,34 @@ function demoStoreMarket(): string {
   }
 }
 
+const archive: Archive = { files: {}, preferences: null };
 const settings: Settings = {
-  version: "0.1.0-demo",
+  version: version + "-demo",
   downloadDirectory: "~/Downloads",
   customDownloadDirectory: false,
+  backupDirectory: null,
   dataDirectory: "~/.local/share/io.github.7splay.Greenroom",
   storeMarket: demoStoreMarket(),
 };
+
+const transfers = new Map<string, AbortController>();
+const saved = new Map<string, Capture>();
+
+async function png(capture: Capture): Promise<Blob> {
+  const img = new Image();
+  img.src = capture.media ?? "";
+  await img.decode();
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  canvas.getContext("2d")!.drawImage(img, 0, 0);
+  return new Promise((resolve, reject) =>
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error("Could not prepare screenshot."))),
+      "image/png",
+    ),
+  );
+}
 
 const wait = <T>(value: T, ms = 250) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
 
@@ -302,14 +324,20 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       CAPTURES = CAPTURES.filter((c) => !ids.includes(c.id));
       return respond({ deleted: ids, failed: [] }, 500);
     }
-    case "remote_command":
+    case "remote_command": {
+      const device = CONSOLES.find((c) => c.id === args.deviceId);
+      if (device && String(args.action).startsWith("power.")) {
+        device.powerState = args.action === "power.turnOff" ? "ConnectedStandby" : "On";
+      }
+      return respond({ opId: "demo-op" }, 120);
+    }
     case "launch_app":
       return respond({ opId: "demo-op" }, 120);
     case "install_app": {
       if (!consoleData) return respond(null);
       const { queue } = consoleData;
       const pid = String(args.productId ?? "");
-      const match = [...GAMES, ...GAME_PASS].find((g) => g.productId === pid);
+      const match = catalog.find((g) => g.productId === pid);
       if (match && !queue.some((e) => e.productId === pid)) {
         queue.push({
           eventType: "InstallStarted",
@@ -318,7 +346,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
           instanceId: `{DE000000-0000-0000-0000-000000000001}#${pid}`,
           titleId: match.titleId,
           name: match.name,
-          totalBytes: 36e9,
+          totalBytes: match.consoleInstallBytes ?? 36e9,
           streamedBytes: 0,
           readyToPlayBytes: 12e9,
           transferState: "Queued",
@@ -370,6 +398,50 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     }
     case "installed_apps":
       return respond([...(consoleData?.apps ?? [])]);
+    case "capture_archive":
+      if (args.preferences) archive.preferences = { ...(args.preferences as BackupPreferences) };
+      return respond(structuredClone(archive));
+    case "download_capture": {
+      const capture = args.capture as Capture;
+      const report = args.report as (bytes: number, total: number) => void;
+      const path = capture.id + (capture.kind === "clip" ? ".webm" : ".png");
+      if (saved.has(path)) return respond({ path, capture }, 0);
+      const controller = new AbortController();
+      transfers.set(String(args.transferId), controller);
+      try {
+        const total = capture.kind === "clip" ? 640000 : 96000;
+        for (let i = 1; i <= 16; i++) {
+          await wait(null, 125);
+          if (controller.signal.aborted) throw { kind: "canceled" };
+          report((total * i) / 16, total);
+        }
+        saved.set(path, capture);
+        archive.files[capture.id] = path;
+        return { path, capture } as T;
+      } finally {
+        transfers.delete(String(args.transferId));
+      }
+    }
+    case "copy_screenshot": {
+      if (!navigator.clipboard?.write || !globalThis.ClipboardItem)
+        throw new Error("Image copy requires a browser with clipboard access on localhost or HTTPS.");
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png(args.capture as Capture) })]);
+      return undefined as T;
+    }
+    case "cancel_capture":
+      transfers.get(String(args.transferId))?.abort();
+      return respond(null, 0);
+    case "reveal_path": {
+      const path = String(args.path);
+      const capture = saved.get(path);
+      if (!capture) throw new Error("Sample unavailable. Try downloading it again.");
+      const link = document.createElement("a");
+      link.download = path;
+      link.href = capture.kind === "clip" ? sampleClip : URL.createObjectURL(await png(capture));
+      link.click();
+      if (capture.kind === "screenshot") setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      return undefined as T;
+    }
     case "fresh_capture":
       return respond(args.capture);
     case "list_games":
@@ -383,6 +455,22 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
         120,
       );
     }
+    case "game_pass_dates":
+      return respond(
+        {
+          titleIds: Object.fromEntries(
+            GAME_PASS.flatMap((game) =>
+              game.productId ? [[game.productId.toLowerCase(), game.titleId]] : [],
+            ),
+          ),
+          dates: Object.fromEntries(
+            GAME_PASS.flatMap((game, i) =>
+              game.productId ? [[game.productId.toLowerCase(), Date.now() - (i * i + 1) * 86400000]] : [],
+            ),
+          ),
+        },
+        120,
+      );
     case "game_pass_products": {
       const ids = new Set((args.ids as string[] | undefined) ?? []);
       return respond(
@@ -394,7 +482,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       const q = String(args.query ?? "")
         .trim()
         .toLowerCase();
-      const hits = [...GAMES, ...GAME_PASS]
+      const hits = catalog
         .filter((g) => !q || g.name.toLowerCase().includes(q))
         .slice(0, 12)
         .map((g, i) => ({
@@ -426,7 +514,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     case "achievements":
       return respond(ACHIEVEMENTS);
     case "list_consoles":
-      return respond(CONSOLES);
+      return respond(structuredClone(CONSOLES));
     case "get_keymap": {
       try {
         const raw = globalThis.localStorage?.getItem("greenroom.keymap");
@@ -480,7 +568,13 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     case "open_store_page": {
       const pid = String(args.productId ?? "").trim();
       if (/^[A-Za-z0-9]{1,32}$/.test(pid)) {
-        globalThis.open?.(`https://www.xbox.com/en-US/games/store/_/${pid}`, "_blank", "noopener,noreferrer");
+        const game = catalog.find((g) => g.productId === pid);
+        if (game)
+          globalThis.open?.(
+            `https://www.xbox.com/en-US/search?q=${encodeURIComponent(game.name)}`,
+            "_blank",
+            "noopener,noreferrer",
+          );
       }
       return respond(undefined, 0);
     }
@@ -488,7 +582,6 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       return respond(0);
     case "sign_out":
     case "log_ui":
-    case "reveal_path":
     case "reveal_log":
       return respond(undefined, 0);
     default:

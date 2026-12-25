@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { sticky } from "../lib/sticky";
+  import Transfers from "../components/Transfers.svelte";
+  import { autoRefresh } from "../lib/auto-refresh";
   import { onMount } from "svelte";
   import CaptureGrid from "../components/CaptureGrid.svelte";
   import Icon from "../components/Icon.svelte";
@@ -37,44 +40,66 @@
     if (!shown.length) selecting = false;
   });
 
+  function resetScroll() {
+    document.querySelector("main")?.scrollTo({ top: 0 });
+  }
+
   onMount(() => {
-    captures.ensure();
+    void captures.refresh();
     const refresh = () => void captures.refresh();
+    const stop = autoRefresh(30_000, () => {
+      if (!selecting && !captures.loading) void captures.refresh(true);
+    });
     window.addEventListener("app:refresh", refresh);
-    return () => window.removeEventListener("app:refresh", refresh);
+    return () => {
+      stop();
+      window.removeEventListener("app:refresh", refresh);
+    };
   });
 </script>
 
-<PageHeader title="Captures">
-  <select class="select" bind:value={game} aria-label="Game">
-    <option value="all">All games</option>
-    {#each games as name (name)}<option value={name}>{name}</option>{/each}
-  </select>
-  <button
-    class="btn"
-    aria-pressed={selecting}
-    onclick={() => (selecting = !selecting)}
-    disabled={!shown.length}
-  >
-    <Icon name="select" size={17} /> Select
-  </button>
-  <button
-    class="btn icon-only"
-    title="Refresh (Ctrl+R)"
-    onclick={() => captures.refresh()}
-    disabled={captures.loading}
-  >
-    <Icon name="refresh" size={18} />
-  </button>
-</PageHeader>
-
-<div class="tabs" role="tablist" aria-label="Type">
-  {#each [["all", "All"], ["clip", "Clips"], ["screenshot", "Screenshots"]] as [value, label] (value)}
-    <button role="tab" aria-selected={type === value} onclick={() => (type = value as TypeFilter)}>
-      {label}{#if captures.loaded}<span class="count">{counts[value as TypeFilter]}</span>{/if}
+<div class="sticky-filters" use:sticky={"captures"}>
+  <PageHeader title="Captures">
+    <select class="select" bind:value={game} onchange={resetScroll} aria-label="Game">
+      <option value="all">All games</option>
+      {#each games as name (name)}<option value={name}>{name}</option>{/each}
+    </select>
+    <button
+      class="btn"
+      aria-pressed={selecting}
+      onclick={() => (selecting = !selecting)}
+      disabled={!shown.length}
+    >
+      <Icon name="select" size={17} /> Select
     </button>
-  {/each}
+    <button
+      class="btn icon-only"
+      title="Refresh (Ctrl+R)"
+      onclick={() => captures.refresh()}
+      disabled={captures.loading}
+    >
+      <Icon name="refresh" size={18} />
+    </button>
+  </PageHeader>
+
+  <div class="tabs" role="tablist" aria-label="Type">
+    {#each [["all", "All"], ["clip", "Clips"], ["screenshot", "Screenshots"]] as [value, label] (value)}
+      <button
+        role="tab"
+        aria-selected={type === value}
+        onclick={() => {
+          if (type === value) return;
+          type = value as TypeFilter;
+          resetScroll();
+          void captures.refresh();
+        }}
+      >
+        {label}{#if captures.loaded}<span class="count">{counts[value as TypeFilter]}</span>{/if}
+      </button>
+    {/each}
+  </div>
 </div>
+<Transfers />
 
 <div class="body">
   {#if captures.loading && !captures.loaded}
@@ -96,7 +121,14 @@
       <LoadMore onmore={() => captures.loadMore()} loading={captures.loading} />
     {/if}
   {:else}
-    <CaptureGrid items={shown} bind:selecting {ongame} />
+    {#key JSON.stringify([game, type])}
+      <CaptureGrid
+        items={shown}
+        bind:selecting
+        {ongame}
+        scope={{ kind: type === "all" ? null : type, game: game === "all" ? null : game }}
+      />
+    {/key}
   {/if}
 </div>
 

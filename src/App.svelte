@@ -1,11 +1,14 @@
 <script lang="ts">
+  import { demoMode } from "./lib/api";
+  import { archive } from "./lib/archive.svelte";
+  import { autoRefresh } from "./lib/auto-refresh";
   import { updates } from "./lib/updates.svelte";
   import { onMount } from "svelte";
   import Banners from "./components/Banners.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import Logo from "./components/Logo.svelte";
   import Rail from "./components/Rail.svelte";
-  import { watchGamepads } from "./lib/gamepad";
+  import { handlePadSelect, watchGamepads } from "./lib/gamepad";
   import { keymap } from "./lib/keymap.svelte";
   import { isTextField, moveFocus, type Direction } from "./lib/nav";
   import { app, SECTIONS } from "./lib/state.svelte";
@@ -88,9 +91,16 @@
     }
   }
 
+  $effect(() => {
+    if (app.account) void archive.init();
+  });
+
   onMount(() => {
     if (streamDemoMode) return;
     void app.restore();
+    const stopProfile = autoRefresh(300_000, () => {
+      if (app.account) void app.loadProfile();
+    });
     if (updates.enabled) void updates.refresh(true);
     void keymap.load();
     const onStreamDemo = (event: Event) => {
@@ -100,11 +110,12 @@
     window.addEventListener("greenroom:stream-demo", onStreamDemo);
     const unwatch = watchGamepads((action) => {
       if (!app.confirmation && app.inputCapture?.({ source: "pad", action })) return;
+      const focused = document.activeElement as HTMLElement | null;
+      if (focused instanceof HTMLSelectElement && handlePadSelect(focused, action)) return;
       if ("move" in action) {
         moveFocus(action.move);
         return;
       }
-      const focused = document.activeElement as HTMLElement | null;
       switch (action.press) {
         case "a":
           if (focused && focused !== document.body) focused.click();
@@ -126,6 +137,7 @@
     });
     return () => {
       window.removeEventListener("greenroom:stream-demo", onStreamDemo);
+      stopProfile();
       unwatch();
     };
   });
@@ -144,6 +156,9 @@
     {/if}
     <main>
       <Banners />
+      {#if demoMode && app.account}<div class="demo">
+          Browser demo · Sample data only · Console actions and downloads are simulated
+        </div>{/if}
       {#if !app.ready}
         <div class="loading">
           <Logo size={56} />
@@ -169,6 +184,12 @@
 {/if}
 
 <style>
+  .demo {
+    background: var(--surface);
+    color: var(--muted);
+    padding: 6px var(--gutter);
+    font-size: 13px;
+  }
   .shell {
     position: relative;
     height: 100%;

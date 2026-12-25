@@ -1,9 +1,11 @@
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { demoInvoke } from "./demo";
+import { Channel, isTauri, invoke as tauriInvoke } from "@tauri-apps/api/core";
+
 import type { KeymapData } from "./keymap";
 
-/** `npm run dev:demo` swaps every command for sample data. */
-const invoke: typeof tauriInvoke = import.meta.env.VITE_DEMO === "1" ? demoInvoke : tauriInvoke;
+export const demoMode = import.meta.env.VITE_DEMO === "1" || !isTauri();
+const invoke: typeof tauriInvoke = demoMode
+  ? async (command, args) => (await import("./demo")).demoInvoke(command, args)
+  : tauriInvoke;
 
 export type Account = { xuid: string; gamertag: string | null };
 export type Profile = { gamertag: string | null; gamerscore: number | null; gamerpic: string | null };
@@ -16,6 +18,7 @@ export type Capture = {
   titleId: string | null;
   titleName: string;
   date: string | null;
+  uploadedAt?: string | null;
   durationSeconds: number | null;
   width: number | null;
   height: number | null;
@@ -30,6 +33,16 @@ export type Capture = {
   device: string | null;
 };
 export type PageCursor = { continuation: string | null; skip: number };
+export type BackupPreferences = {
+  since: number | null;
+  kind: CaptureKind | null;
+  minutes: number;
+  parallel: number;
+  folders: "flat" | "game" | "month" | "gameMonth";
+  dateFirst: boolean;
+  notify: boolean;
+};
+export type Archive = { files: Record<string, string>; preferences: BackupPreferences | null };
 export type CaptureChunk = { items: Capture[]; next: PageCursor | null };
 export type DeleteOutcome = { deleted: string[]; failed: Array<{ id: string; message: string }> };
 
@@ -145,6 +158,7 @@ export type Settings = {
   version: string;
   downloadDirectory: string;
   customDownloadDirectory: boolean;
+  backupDirectory: string | null;
   dataDirectory: string;
   storeMarket: string;
 };
@@ -183,11 +197,31 @@ export const api = {
   installApp: (deviceId: string, productId: string) =>
     invoke<CommandSent>("install_app", { deviceId, productId }),
   freshCapture: (capture: Capture) => invoke<Capture>("fresh_capture", { capture }),
-  downloadCapture: (capture: Capture) =>
-    invoke<{ path: string; capture: Capture }>("download_capture", { capture }),
+  archive: (preferences?: BackupPreferences) => invoke<Archive>("capture_archive", { preferences }),
+  copyScreenshot: (capture: Capture) => invoke<void>("copy_screenshot", { capture }),
+  cancelCapture: (id: string, transferId = id) => invoke<void>("cancel_capture", { id, transferId }),
+  downloadCapture: (
+    capture: Capture,
+    report: (bytes: number, total: number | null) => void,
+    automatic = false,
+    transferId = capture.id,
+  ) => {
+    if (demoMode)
+      return invoke<{ path: string; capture: Capture }>("download_capture", { capture, report, transferId });
+    const progress = new Channel<[number, number | null]>();
+    progress.onmessage = ([bytes, total]) => report(bytes, total);
+    return invoke<{ path: string; capture: Capture }>("download_capture", {
+      capture,
+      progress,
+      automatic,
+      transferId,
+    });
+  },
   reveal: (path: string) => invoke<void>("reveal_path", { path }),
   listGames: () => invoke<Game[]>("list_games"),
   gamePassIds: (tier: "essential" | "premium" | "ultimate") => invoke<string[]>("game_pass_ids", { tier }),
+  gamePassDates: (ids: string[]) =>
+    invoke<{ dates: Record<string, number>; titleIds: Record<string, string> }>("game_pass_dates", { ids }),
   gamePassProducts: (ids: string[]) => invoke<Game[]>("game_pass_products", { ids }),
   searchStore: (query: string) => invoke<Game[]>("search_store", { query }),
   openStorePage: (productId: string) => invoke<void>("open_store_page", { productId }),
@@ -200,6 +234,8 @@ export const api = {
   getKeymap: () => invoke<KeymapData>("get_keymap"),
   saveKeymap: (keymap: KeymapData) => invoke<KeymapData>("save_keymap", { keymap }),
   settings: () => invoke<Settings>("settings"),
+  chooseBackupDirectory: () => invoke<Settings | null>("choose_download_directory", { backup: true }),
+  resetBackupDirectory: () => invoke<Settings>("reset_download_directory", { backup: true }),
   chooseDownloadDirectory: () => invoke<Settings | null>("choose_download_directory"),
   resetDownloadDirectory: () => invoke<Settings>("reset_download_directory"),
   setStoreMarket: (market: string) => invoke<Settings>("set_store_market", { market }),

@@ -1,6 +1,6 @@
 import type { Game, InstalledApp } from "./api";
 
-export type GameSort = "lastPlayed" | "timePlayed" | "name" | "completion" | "achievements";
+export type GameSort = "dateAdded" | "lastPlayed" | "timePlayed" | "name" | "completion" | "achievements";
 export type StatusFilter = "all" | "hasData" | "noData" | "completed" | "inProgress" | "notStarted";
 /** Game Pass subscription tiers; each is its own independent filter chip. */
 export type GamePassTier = "essential" | "premium" | "ultimate";
@@ -25,6 +25,7 @@ export type GameQuery = {
   platform: string; // "all" or one of PLATFORMS
   status: StatusFilter;
   reverse: boolean;
+  excludeLowerTiers: boolean;
   sources: LibrarySources;
 };
 
@@ -42,6 +43,7 @@ export const DEFAULT_QUERY: GameQuery = {
   platform: "all",
   status: "all",
   reverse: false,
+  excludeLowerTiers: false,
   sources: { ...DEFAULT_SOURCES },
 };
 
@@ -66,11 +68,58 @@ export function matchingGames(games: Game[], query: GameQuery): Game[] {
       (query.status === "all" ||
         (query.status === "hasData" && g.hasAchievements) ||
         (query.status === "noData" && !g.hasAchievements) ||
+        // Game Pass products absent from title history have no achievement summary.
+        (query.status === "notStarted" &&
+          g.isGamePass === true &&
+          g.completion === "none" &&
+          !g.lastPlayed &&
+          !g.hasAchievements) ||
         g.completion === query.status),
   );
 }
 
-export function filterGames(games: Game[], query: GameQuery, playtime: Record<string, number>): Game[] {
+export function compareEntryDates(
+  a: number | null | undefined,
+  b: number | null | undefined,
+  reverse: boolean,
+) {
+  if (a == null || b == null) return Number(a == null) - Number(b == null);
+  return reverse ? a - b : b - a;
+}
+
+export function indexTitleDates(
+  dates: Record<string, number | null>,
+  catalogTitles: Record<string, string>,
+  ids: string[],
+) {
+  const index = new Map<string, number>();
+  for (const id of ids) {
+    const key = id.trim().toLowerCase();
+    const title = catalogTitles[key]?.trim().toLowerCase();
+    const date = dates[key];
+    if (title && date != null) index.set(title, Math.min(index.get(title) ?? date, date));
+  }
+  return index;
+}
+
+export function entryDate(
+  game: Game,
+  dates: Record<string, number | null>,
+  titleDates?: ReadonlyMap<string, number>,
+) {
+  return (
+    dates[game.productId?.trim().toLowerCase() ?? ""] ?? titleDates?.get(game.titleId.trim().toLowerCase())
+  );
+}
+
+export function filterGames(
+  games: Game[],
+  query: GameQuery,
+  playtime: Record<string, number>,
+  dates: Record<string, number | null> = {},
+  titleDates?: ReadonlyMap<string, number>,
+): Game[] {
+  const added = (game: Game) => entryDate(game, dates, titleDates);
   const list = matchingGames(games, query);
   const minutes = (g: Game) => playtime[g.titleId] ?? -1;
   const direction = query.reverse ? -1 : 1;
@@ -78,6 +127,7 @@ export function filterGames(games: Game[], query: GameQuery, playtime: Record<st
   const numeric = (a: number, b: number) => Number(a < 0) - Number(b < 0) || direction * (b - a);
   const played = (game: Game) => time(game.lastPlayed) || -1;
   const compare: Record<GameSort, (a: Game, b: Game) => number> = {
+    dateAdded: (a, b) => compareEntryDates(added(a), added(b), query.reverse) || byName(a, b),
     lastPlayed: (a, b) => numeric(played(a), played(b)) || byName(a, b),
     timePlayed: (a, b) => numeric(minutes(a), minutes(b)) || byName(a, b),
     name: (a, b) => direction * byName(a, b),
@@ -419,15 +469,20 @@ export function enrichStoreResults(results: Game[], played: Game[]): Game[] {
   const out: Array<{ game: Game; direct: boolean }> = [];
   const indexByTitle = new Map<string, number>();
 
+  // Index once per result set instead of scanning the full account history for each game.
+  const titles = new Map<string, Game>();
+  const products = new Map<string, Game>();
+  for (const game of played) {
+    if (!game.isGame) continue;
+    const title = game.titleId.trim().toLowerCase();
+    const product = game.productId?.trim().toLowerCase();
+    if (!titles.has(title)) titles.set(title, game);
+    if (product && !products.has(product)) products.set(product, game);
+  }
   for (const hit of results) {
     if (!hit.isGame) continue;
-    const hitTitle = hit.titleId.trim().toLowerCase();
-    const hitProduct = hit.productId?.trim().toLowerCase() ?? "";
-    const byTitle = played.find((g) => g.isGame && g.titleId.trim().toLowerCase() === hitTitle);
-    const byProduct =
-      !byTitle && hitProduct
-        ? played.find((g) => g.isGame && g.productId?.trim().toLowerCase() === hitProduct)
-        : undefined;
+    const byTitle = titles.get(hit.titleId.trim().toLowerCase());
+    const byProduct = products.get(hit.productId?.trim().toLowerCase() ?? "");
     // Only fall back to exact name matching when the Store SKU lacks a numeric XboxTitleId
     // (e.g. bundles like Halo MCC whose Display Catalog AlternateIds omit XboxTitleId).
     const byName =
@@ -495,6 +550,36 @@ export function filterStoreGames(
     return byKind.filter((g) => !g.platforms.length || g.platforms.some((p) => p.startsWith("Xbox")));
   }
   return byKind.filter((g) => g.platforms.includes(platform));
+}
+
+type TierIndex = { ids: string[]; loaded: boolean; failed: boolean; loading: boolean };
+
+// Compare complete product indexes, even when only one page of cover art has loaded.
+export function tierDifference(tier: "premium" | "ultimate", catalogs: Record<GamePassTier, TierIndex>) {
+  const gamePassUltimate = tier === "ultimate";
+  const { essential, premium, ultimate } = catalogs;
+  const selected = gamePassUltimate ? ultimate : premium;
+  const lower = gamePassUltimate ? [essential, premium] : [essential];
+  const required = [selected, ...lower];
+  if (required.some((t) => !t.loaded)) {
+    return {
+      status: required.some((t) => !t.loaded && t.failed && !t.loading)
+        ? ("failed" as const)
+        : ("loading" as const),
+      ids: [],
+      products: new Set<string>(),
+    };
+  }
+  const key = (id: string) => id.trim().toLowerCase();
+  const excluded = new Set(lower.flatMap((t) => t.ids.map(key)));
+  const products = new Set<string>();
+  const ids = selected.ids.filter((id) => {
+    const product = key(id);
+    if (!product || excluded.has(product) || products.has(product)) return false;
+    products.add(product);
+    return true;
+  });
+  return { status: "ready" as const, ids, products };
 }
 
 export type GamePassTierSets = {

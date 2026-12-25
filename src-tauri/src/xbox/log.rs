@@ -149,7 +149,13 @@ pub fn log_response(
         safe_url(url),
         ms(started),
         body.len(),
-        shape(body)
+        // The catalog is keyed by product ID. Expanding every key here can
+        // produce megabytes of redundant diagnostics on the request path.
+        if step == "gamepass entry dates" {
+            "catalog".into()
+        } else {
+            shape(body)
+        }
     );
     if !(200..300).contains(&status) {
         line.push_str(" ERROR");

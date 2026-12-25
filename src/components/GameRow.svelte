@@ -7,11 +7,13 @@
   let {
     game,
     minutes,
+    added,
     gpTier = null,
     onopen,
   }: {
     game: Game;
     minutes: number | undefined;
+    added?: string;
     gpTier?: GamePassBadge | null;
     onopen: (game: Game) => void;
   } = $props();
@@ -32,7 +34,7 @@
       </span>
     {:else}—{/if}
   </span>
-  <span class="when">{relativeTime(game.lastPlayed)}</span>
+  <span class="when">{added ?? relativeTime(game.lastPlayed)}</span>
 </button>
 
 <style>

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Game, InstalledApp, InstallEvent } from "./api";
-import { remainingTime, sampleDownload } from "./downloads";
+import {
+  currentTransfer,
+  installDrive,
+  projectedStorage,
+  storageBaseline,
+  remainingTime,
+  sampleDownload,
+} from "./downloads";
 import { defaultBindings } from "./keymap";
 import {
   activeInstalls,
@@ -12,6 +19,7 @@ import {
   installButtonText,
   installedArt,
   installedLastPlayed,
+  recentInstalledApps,
   installPrompt,
   installStatusText,
   manageBlocked,
@@ -109,7 +117,7 @@ describe("installedArt", () => {
       lastActive: "2019-01-01T00:00:00Z",
       instanceId: null,
     };
-    expect(installedLastPlayed(halo, withDates)).toBe("2026-12-10T00:00:00Z");
+    expect(installedLastPlayed(halo, withDates, Date.UTC(2026, 11, 25))).toBe("2026-12-10T00:00:00Z");
     expect(installedLastPlayed(forza, withDates)).toBeNull();
   });
 });
@@ -176,7 +184,7 @@ describe("prompts", () => {
   it("names the game, console and size", () => {
     const prompt = uninstallPrompt({ name: "Halo", sizeBytes: 42.5e9 }, "Living room");
     expect(prompt.title).toBe("Uninstall Halo from Living room?");
-    expect(prompt.body).toContain("42.5 GB");
+    expect(prompt.body).toContain("39.6 GB");
     expect(prompt.danger).toBe(true);
     expect(uninstallPrompt({ name: "Halo", sizeBytes: null }, "X").body).not.toContain("frees");
     expect(installPrompt("Halo", "Living room").title).toBe("Install Halo on Living room?");
@@ -279,7 +287,7 @@ describe("activeInstalls and installStatusText", () => {
           transferState: "Downloading",
         }),
       ),
-    ).toBe("Downloading · 50% · 25.0 GB / 50.0 GB");
+    ).toBe("Downloading · 50% · 23.3 GB / 46.6 GB");
 
     expect(
       installStatusText(
@@ -292,7 +300,7 @@ describe("activeInstalls and installStatusText", () => {
           transferState: "Downloading",
         }),
       ),
-    ).toBe("Ready to start · 40% · 20.0 GB / 50.0 GB");
+    ).toBe("Ready to start · 40% · 18.6 GB / 46.6 GB");
 
     expect(
       installStatusText(
@@ -446,5 +454,87 @@ describe("consoleInstallState after sending an install", () => {
 
     forgetPendingInstall(submissions, findPendingInstall(submissions, "XboxA", packageIdentity));
     expect(submissions.size).toBe(0);
+  });
+});
+
+describe("console storage", () => {
+  const drive = { name: "Internal", isDefault: true, totalBytes: 364e9, freeBytes: 128.4e9 };
+  const active = installEvent({ name: "Split Fiction", totalBytes: 91.1e9, streamedBytes: 1.6e9 });
+  it("uses the full size even as the transfer advances and counts a reservation only once", () => {
+    const idle = storageBaseline(undefined, drive, undefined);
+    const start = storageBaseline(idle, drive, active);
+    expect(projectedStorage(drive, start, active)).toEqual({
+      after: 37.3e9,
+      additional: 91.1e9,
+      uncertain: false,
+    });
+    const later = { ...active, streamedBytes: 90e9 };
+    const updated = { ...drive, freeBytes: 37.3e9 };
+    expect(projectedStorage(updated, storageBaseline(start, updated, later), later)).toEqual({
+      after: 37.3e9,
+      additional: 0,
+      uncertain: false,
+    });
+  });
+  it("marks estimates first seen mid-transfer and discards stale idle readings", () => {
+    const idle = storageBaseline(undefined, drive, undefined, 0);
+    const start = storageBaseline(idle, drive, active, 600000);
+    expect(projectedStorage(drive, start, active)?.uncertain).toBe(true);
+    expect(projectedStorage(drive, start, { ...active, totalBytes: null })).toBeUndefined();
+    expect(projectedStorage(drive, start, undefined)).toBeUndefined();
+  });
+  it("ignores waiting items and avoids projecting onto ambiguous drives", () => {
+    const queued = installEvent({ name: "Later", transferState: "Queued" });
+    expect(currentTransfer([queued, active])).toBe(active);
+    expect(currentTransfer([queued])).toBeUndefined();
+    const card = { ...drive, name: "Card", isDefault: false };
+    expect(installDrive([card, drive])).toBe(drive);
+    expect(installDrive([card, { ...drive, isDefault: false }])).toBeUndefined();
+    expect(projectedStorage(card, storageBaseline(undefined, drive, active), active)).toBeUndefined();
+  });
+  it("caps the bar at the free space when the install would exceed capacity", () => {
+    const small = { ...drive, freeBytes: 50e9 };
+    expect(projectedStorage(small, storageBaseline(undefined, small, active), active)).toMatchObject({
+      after: -41.1e9,
+      additional: 50e9,
+    });
+  });
+});
+
+it("uses the same newest valid activity for ordering and labeling installed games", () => {
+  const now = Date.UTC(2026, 11, 25);
+  const animal = {
+    name: "Party Animals",
+    titleId: "10",
+    isGame: true,
+    productId: null,
+    sizeBytes: null,
+    instanceId: null,
+    lastActive: "2026-12-24T23:59:00Z",
+  };
+  const other = { ...animal, name: "Other", titleId: "11", lastActive: "2026-12-01T00:00:00Z" };
+  const history = [
+    game({ ...animal, lastPlayed: "2026-12-10T00:00:00Z" }),
+    game({ ...other, lastPlayed: "2026-12-22T00:00:00Z" }),
+  ];
+  expect(recentInstalledApps([other, animal], history, now).map((row) => row.played)).toEqual([
+    animal.lastActive,
+    history[1]!.lastPlayed,
+  ]);
+  for (const lastActive of ["invalid", "2099-01-01", "2019-01-01"])
+    expect(installedLastPlayed({ ...animal, lastActive }, history, now)).toBe(history[0]!.lastPlayed);
+});
+
+describe("storage freed during an install", () => {
+  const drive = { name: "Internal", isDefault: true, totalBytes: 364e9, freeBytes: 100e9 };
+  const active = installEvent({ name: "Game", totalBytes: 60e9, streamedBytes: 1e9 });
+  it("does not count space freed by an uninstall as reserved", () => {
+    const idle = storageBaseline(undefined, drive, undefined, 0);
+    const start = storageBaseline(idle, drive, active, 1);
+    const reserved = { ...drive, freeBytes: 40e9 };
+    const during = storageBaseline(start, reserved, active, 2);
+    const freed = { ...drive, freeBytes: 60e9 };
+    const after = storageBaseline(during, freed, active, 3);
+    expect(projectedStorage(freed, after, active)).toMatchObject({ after: 60e9, additional: 0 });
   });
 });

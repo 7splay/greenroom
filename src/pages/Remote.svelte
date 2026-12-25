@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoRefresh } from "../lib/auto-refresh";
   import { onMount, tick, untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import Cover from "../components/Cover.svelte";
@@ -22,7 +23,7 @@
     cancelInstallPrompt,
     consoleInstallState,
     installedArt,
-    installedLastPlayed,
+    recentInstalledApps,
     findPendingInstall,
     forgetPendingInstall,
     installStatusText,
@@ -176,6 +177,7 @@
   }
 
   function refreshGames() {
+    void games.refresh(true, "history");
     void loadApps();
     void loadInstallEvents();
   }
@@ -337,7 +339,6 @@
   $effect(() => {
     if (tab !== "apps" || !enabled) return;
     untrack(() => {
-      games.ensure();
       refreshGames();
     });
   });
@@ -385,8 +386,15 @@
     const refresh = () => {
       if (tab === "apps" && enabled) refreshGames();
     };
+    const stop = autoRefresh(60_000, () => {
+      if (tab === "apps" && enabled && !busy) {
+        void games.refresh(true, "history");
+        void loadApps();
+      }
+    });
     window.addEventListener("app:refresh", refresh);
     return () => {
+      stop();
       closed = true;
       unregister();
       window.removeEventListener("app:refresh", refresh);
@@ -395,10 +403,7 @@
     };
   });
 
-  const appMeta = (item: InstalledApp) => {
-    const played = installedLastPlayed(item, games.items);
-    return [formatBytes(item.sizeBytes), played ? relativeTime(played) : null].filter(Boolean).join(" · ");
-  };
+  const recentApps = $derived(recentInstalledApps(apps, games.items));
 
   const FACE: Array<{ key: "Y" | "X" | "B" | "A"; action: ControlAction; area: string }> = [
     { key: "Y", action: "y", area: "y" },
@@ -840,14 +845,18 @@
         <span class="muted">No installed games reported.</span>
       {:else}
         <ul class="apps">
-          {#each apps.slice(0, appsLimit) as item (item.instanceId ?? item.productId ?? item.titleId ?? item.name)}
+          {#each recentApps.slice(0, appsLimit) as { item, played } (item.instanceId ?? item.productId ?? item.titleId ?? item.name)}
             <li>
               <div class="app-icon">
                 <Cover src={installedArt(item, games.items)} placeholder="games" />
               </div>
               <div class="text">
                 <strong>{item.name}</strong>
-                <span class="sub">{appMeta(item)}</span>
+                <span class="sub">
+                  {[formatBytes(item.sizeBytes), played ? relativeTime(played) : null]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
               </div>
               <button
                 class="btn"

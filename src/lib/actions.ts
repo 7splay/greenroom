@@ -5,8 +5,7 @@ import { captures } from "./captures.svelte";
 import { formatDate, safeUrl } from "./format";
 import { app } from "./state.svelte";
 
-const downloaded = new Map<string, string>();
-const inFlight = new Set<string>();
+import { archive } from "./archive.svelte";
 
 export async function fresh(capture: Capture): Promise<Capture> {
   if (!mediaExpired(capture) && capture.media) return capture;
@@ -15,34 +14,21 @@ export async function fresh(capture: Capture): Promise<Capture> {
   return updated;
 }
 
-export async function download(capture: Capture): Promise<string | null> {
-  const existing = downloaded.get(capture.id);
-  if (existing) return existing;
-  if (inFlight.has(capture.id)) return null;
-  inFlight.add(capture.id);
+export function download(capture: Capture) {
+  return archive.enqueue(capture);
+}
+
+export async function copyImage(capture: Capture) {
   try {
-    const result = await api.downloadCapture(capture);
-    captures.replace(result.capture);
-    downloaded.set(capture.id, result.path);
-    app.notify(`Saved ${result.path.split(/[\\/]/).pop()}.`);
-    return result.path;
+    await api.copyScreenshot(capture);
+    app.notify("Image copied to clipboard.");
   } catch (error) {
     app.fail(error);
-    return null;
-  } finally {
-    inFlight.delete(capture.id);
   }
 }
 
-/** Desktop webviews have no share sheet: save the file and show it in the file manager. */
-export async function share(capture: Capture) {
-  void api.log(`share file requested kind=${capture.kind}`);
-  const path = await download(capture);
-  if (path) await api.reveal(path).catch((e) => app.fail(e));
-}
-
 export async function reveal(capture: Capture) {
-  const path = downloaded.get(capture.id) ?? (await download(capture));
+  const path = await download(capture);
   if (path) await api.reveal(path).catch((e) => app.fail(e));
 }
 
@@ -63,7 +49,7 @@ export async function copyLink(capture: Capture) {
 }
 
 export function isDownloaded(capture: Capture): boolean {
-  return downloaded.has(capture.id);
+  return archive.files.has(capture.id);
 }
 
 /**

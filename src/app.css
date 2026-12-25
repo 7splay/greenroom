@@ -292,6 +292,11 @@ button {
   background-size: 10px 6px;
   background-repeat: no-repeat;
 }
+select[data-pad-index] {
+  outline: 2px solid var(--green);
+  outline-offset: 3px;
+  background-color: var(--raised);
+}
 .select:hover {
   background-color: var(--hover);
 }
@@ -357,4 +362,19 @@ button {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+
+.sticky-filters {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  flex: none;
+  background: var(--bg);
+}
+
+main {
+  scroll-padding-top: calc(
+    var(--games-height, 0px) + var(--captures-height, 0px) + var(--achievements-height, 0px) +
+      var(--selection-height, 0px) + 6px
+  );
 }

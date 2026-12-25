@@ -1,10 +1,13 @@
-import { SvelteMap } from "svelte/reactivity";
+import type { StorageBaseline } from "./downloads";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { api, errorText, type Game, type InstalledApp } from "./api";
 import {
   availableLibraryCount,
+  compareEntryDates,
   DEFAULT_QUERY,
   DEFAULT_SOURCES,
   enrichStoreResults,
+  indexTitleDates,
   isGamePick,
   matchingGames,
   shuffled,
@@ -13,6 +16,7 @@ import {
   mergeInstalledGames,
   mergeLibrary,
   normalizeSources,
+  tierDifference,
   toggleSource,
   type GamePassBadge,
   type GamePassTier,
@@ -47,8 +51,8 @@ function savedStorePlatform(): StorePlatform {
 type TierState = {
   ids: string[];
   items: Game[];
-  /** Index into `ids` for the next hydrate page. */
-  next: number;
+  /** Already requested products, including unavailable editions. */
+  fetched: string[];
   loading: boolean;
   hydrating: boolean;
   loaded: boolean;
@@ -56,7 +60,7 @@ type TierState = {
 };
 
 function emptyTier(): TierState {
-  return { ids: [], items: [], next: 0, loading: false, hydrating: false, loaded: false, failed: false };
+  return { ids: [], items: [], fetched: [], loading: false, hydrating: false, loaded: false, failed: false };
 }
 
 function savedQuery(): GameQuery {
@@ -83,6 +87,7 @@ function savedQuery(): GameQuery {
 
 class GameStore {
   items = $state<Game[]>([]);
+  storageReports = new SvelteMap<string, StorageBaseline>();
   // Keep sent installs across detail page visits, scoped to this sign-in.
   pendingInstalls = new SvelteMap<string, PendingInstall>();
   installedApps = $state<InstalledApp[]>([]);
@@ -118,11 +123,14 @@ class GameStore {
     app.onSignOut(() => {
       this.epoch++;
       this.catalogEpoch++;
+      this.resetDates();
       this.items = [];
       this.installedApps = [];
+      this.storageReports.clear();
       this.pendingInstalls = new SvelteMap();
       this.playtime = {};
       this.playtimeRequested.clear();
+      this.playtimeRun = 0;
       this.loaded = false;
       this.loading = false;
       this.failed = false;
@@ -142,11 +150,12 @@ class GameStore {
   }
 
   get searchingStore(): boolean {
-    return this.query.search.trim().length > 0;
+    return !this.gamePassSelected && this.query.search.trim().length > 0;
   }
 
   /** Drops cached Game Pass lists and Store search hits (e.g. after changing Store region). */
   resetCatalog() {
+    this.resetDates();
     this.catalogEpoch++;
     this.storeRun++;
     this.essentialState = emptyTier();
@@ -191,13 +200,11 @@ class GameStore {
     return enrichStoreResults(this.storeResults, this.items);
   }
   /** Normalized productId sets per Game Pass tier for lowest-tier badge lookup. */
-  get tierIdSets() {
-    return {
-      essential: new Set(this.essentialState.ids.map((id) => id.trim().toLowerCase())),
-      premium: new Set(this.premiumState.ids.map((id) => id.trim().toLowerCase())),
-      ultimate: new Set(this.ultimateState.ids.map((id) => id.trim().toLowerCase())),
-    };
-  }
+  readonly tierIdSets = $derived({
+    essential: new Set(this.essentialState.ids.map((id) => id.trim().toLowerCase())),
+    premium: new Set(this.premiumState.ids.map((id) => id.trim().toLowerCase())),
+    ultimate: new Set(this.ultimateState.ids.map((id) => id.trim().toLowerCase())),
+  });
 
   gamePassTier(game: Game): GamePassBadge | null {
     return lowestGamePassTier(game, this.tierIdSets);
@@ -232,7 +239,7 @@ class GameStore {
             loaded: true,
             failed: false,
           });
-          if (this.gamePassOnly && latest.next === 0 && ids.length > 0 && !latest.hydrating) {
+          if (this.gamePassOnly && !latest.fetched.length && ids.length > 0 && !latest.hydrating) {
             const s = this.query.sources;
             const selected =
               (tier === "essential" && s.gamePassEssential) ||
@@ -244,7 +251,7 @@ class GameStore {
         .catch((error) => {
           if (epoch !== this.catalogEpoch) return;
           const latest = this.tierState(tier);
-          this.setTierState(tier, { ...latest, loading: false });
+          this.setTierState(tier, { ...latest, loading: false, failed: true });
           void api.log(`gamepass tier index ${tier} unavailable: ${errorText(error)}`);
         });
     }
@@ -260,33 +267,191 @@ class GameStore {
     return this.ultimateState.items;
   }
 
+  private catalogs = $derived({
+    essential: this.essentialState,
+    premium: this.premiumState,
+    ultimate: this.ultimateState,
+  });
+  private premiumOnly = $derived(tierDifference("premium", this.catalogs));
+  private ultimateOnly = $derived(tierDifference("ultimate", this.catalogs));
+  private tierExclusions = $derived(
+    !this.query.excludeLowerTiers
+      ? null
+      : this.query.sources.gamePassUltimate
+        ? this.ultimateOnly
+        : this.query.sources.gamePassPremium
+          ? this.premiumOnly
+          : null,
+  );
+
+  private catalogTitles = $state.raw<Record<string, string>>({});
+  dates = $state.raw<Record<string, number | null>>({});
+  private loadingDates = $state(false);
+  private failedDates = $state(false);
+
+  private resetDates() {
+    this.dates = {};
+    this.catalogTitles = {};
+    this.loadingDates = false;
+    this.failedDates = false;
+  }
+
+  private historyFilter = $derived(
+    this.gamePassOnly &&
+      (this.query.status === "inProgress" ||
+        this.query.status === "completed" ||
+        this.query.status === "hasData"),
+  );
+
+  private indexCandidates = $derived.by(() => {
+    if (!this.gamePassSelected || (!this.historyFilter && this.query.sort !== "dateAdded")) return [];
+    return this.tierExclusions?.ids ?? this.tierState(this.selectedTier).ids;
+  });
+
+  readonly titleDates = $derived(indexTitleDates(this.dates, this.catalogTitles, this.indexCandidates));
+  private missingDates = $derived(
+    this.indexCandidates.map((id) => id.trim().toLowerCase()).filter((id) => !Object.hasOwn(this.dates, id)),
+  );
+
+  get checkingEditions() {
+    return (
+      this.historyFilter &&
+      this.query.sort !== "dateAdded" &&
+      !this.failedDates &&
+      this.missingDates.length > 0
+    );
+  }
+
+  get datesFailed() {
+    return this.query.sort === "dateAdded" && this.failedDates && this.missingDates.length > 0;
+  }
+
+  async ensureDates() {
+    const ids = this.missingDates;
+    if (!ids.length || this.loadingDates || this.failedDates) return;
+    const epoch = this.catalogEpoch;
+    this.loadingDates = true;
+    try {
+      const { dates, titleIds } = await api.gamePassDates(ids.map((id) => id.toUpperCase()));
+      if (epoch !== this.catalogEpoch) return;
+      this.catalogTitles = { ...this.catalogTitles, ...titleIds };
+      this.dates = { ...this.dates, ...Object.fromEntries(ids.map((id) => [id, dates[id] ?? null])) };
+    } catch {
+      if (epoch === this.catalogEpoch) this.failedDates = true;
+    } finally {
+      if (epoch === this.catalogEpoch) this.loadingDates = false;
+    }
+  }
+
+  private difference = $derived.by(() => {
+    const base = this.tierExclusions;
+    if (!this.indexCandidates.length) return base;
+    const byDate = this.query.sort === "dateAdded";
+    if (byDate && this.missingDates.length)
+      return { status: this.datesFailed ? "failed" : "loading", ids: [], products: new Set<string>() };
+    const dates = this.dates;
+    const reverse = this.query.reverse;
+    let candidates = this.indexCandidates;
+    const status = this.query.status;
+    if (this.historyFilter) {
+      if (!this.loaded && !this.failed) return { status: "loading", ids: [], products: new Set<string>() };
+      // The date index already identifies most titles. Keep unknown editions
+      // eligible for the full Store lookup and its alternate matching rules.
+      const history = this.items.filter((g) =>
+        status === "hasData" ? g.hasAchievements : g.completion === status,
+      );
+      const titles = new Set(history.map((g) => g.titleId));
+      const products = new Set(history.map((g) => g.productId?.trim().toLowerCase()));
+      const pending = this.checkingEditions;
+      candidates = candidates.filter((id) => {
+        const product = id.trim().toLowerCase();
+        const title = this.catalogTitles[product];
+        // Start with exact history matches while the edition index is in flight.
+        // On index failure, fall back to ordinary paging for unresolved IDs.
+        return (
+          products.has(product) || (title ? titles.has(title) : !pending || Object.hasOwn(dates, product))
+        );
+      });
+    }
+    const ids = byDate
+      ? [...candidates].sort((a, b) =>
+          compareEntryDates(dates[a.trim().toLowerCase()], dates[b.trim().toLowerCase()], reverse),
+        )
+      : candidates;
+    return { status: "ready", ids, products: new Set(ids.map((id) => id.trim().toLowerCase())) };
+  });
+
+  get comparisonFailed() {
+    return this.difference?.status === "failed";
+  }
+
   /** Intersection (AND) of every currently selected source. */
-  get libraryItems(): Game[] {
+  readonly libraryItems = $derived.by((): Game[] => {
     const s = this.query.sources;
-    return mergeLibrary(
+    const diff = this.difference;
+    if (diff && diff.status !== "ready") return [];
+    let products = diff?.products;
+    // Previously cached cards can be far down the new order. Show only the
+    // continuous loaded portion so subsequent pages never jump ahead of them.
+    if (this.gamePassOnly && this.query.sort === "dateAdded" && diff && !this.query.search.trim()) {
+      const fetched = new Set(this.tierState(this.selectedTier).fetched);
+      products = new SvelteSet<string>();
+      for (const id of diff.ids) {
+        if (!fetched.has(id)) break;
+        products.add(id.trim().toLowerCase());
+      }
+    }
+    const rows = (items: Game[]) =>
+      products ? items.filter((g) => products.has(g.productId?.trim().toLowerCase() ?? "")) : items;
+    const merged = mergeLibrary(
       this.query.sources,
       {
         played: this.items,
         installed: this.installed,
-        essential: this.essentialState.items,
-        premium: this.premiumState.items,
-        ultimate: this.ultimateState.items,
+        essential: rows(this.essentialState.items),
+        premium: rows(this.premiumState.items),
+        ultimate: rows(this.ultimateState.items),
       },
       {
-        essential: s.gamePassEssential && this.essentialState.loaded ? this.essentialState.ids : undefined,
-        premium: s.gamePassPremium && this.premiumState.loaded ? this.premiumState.ids : undefined,
-        ultimate: s.gamePassUltimate && this.ultimateState.loaded ? this.ultimateState.ids : undefined,
+        essential: s.gamePassEssential && this.essentialState.loaded ? this.activeTierIds : undefined,
+        premium: s.gamePassPremium && this.premiumState.loaded ? this.activeTierIds : undefined,
+        ultimate: s.gamePassUltimate && this.ultimateState.loaded ? this.activeTierIds : undefined,
       },
     );
-  }
+    if (!this.gamePassOnly || !this.items.length) return merged;
+    const enriched = enrichStoreResults(merged, this.items);
+    if (!this.historyFilter || !diff) return enriched;
+    // Render known matches from title history immediately. Replace them with
+    // Store cards as pricing and edition-specific artwork arrive.
+    const shown = new Set(enriched.map((g) => g.titleId));
+    const known = this.items.filter(
+      (g) => g.isGame && !shown.has(g.titleId) && diff.products.has(g.productId?.trim().toLowerCase() ?? ""),
+    );
+    return [...enriched, ...known.map((g) => ({ ...g, isGamePass: true }))];
+  });
 
-  private get activeTierIds(): readonly string[] {
+  private get activeTierIds(): string[] {
+    if (this.difference) return this.difference.ids;
     const s = this.query.sources;
     if (s.gamePassEssential) return this.essentialState.ids;
     if (s.gamePassPremium) return this.premiumState.ids;
     if (s.gamePassUltimate) return this.ultimateState.ids;
     return [];
   }
+
+  // Store search can find a name before its catalog page has been opened.
+  // Never admit a Store hit without a matching product in the active tier.
+  readonly searchLibrary = $derived.by(() => {
+    const library = this.libraryItems;
+    if (!this.gamePassOnly || !this.query.search.trim() || this.storeQuery !== this.query.search.trim())
+      return library;
+    const ids = new Set(this.activeTierIds.map((id) => id.trim().toLowerCase()));
+    const titles = new Set(library.map((game) => game.titleId));
+    const hits = this.storeItems.filter(
+      (game) => game.productId && ids.has(game.productId.trim().toLowerCase()) && !titles.has(game.titleId),
+    );
+    return hits.length ? [...library, ...hits.map((hit) => ({ ...hit, isGamePass: true }))] : library;
+  });
 
   /** Sample the full tier without advancing the user's browsing position. */
   async pickTierGame(previous: string | null, cancelled: () => boolean): Promise<Game | undefined> {
@@ -302,7 +467,9 @@ class GameStore {
       }
       if (cancelled() || epoch !== this.catalogEpoch) return;
       const batchGames = batch.flatMap((id) => known.get(id) ?? []);
-      const matches = matchingGames(batchGames, this.query).filter(isGamePick);
+      const matches = matchingGames(enrichStoreResults(batchGames, this.items), this.query).filter(
+        isGamePick,
+      );
       fallback ??= matches[0];
       const pick = matches.find((game) => game.titleId !== previous);
       if (pick) return pick;
@@ -312,11 +479,16 @@ class GameStore {
 
   /** Size of the active library (total SIGLS count when browsing a Game Pass tier alone). */
   get availableCount(): number {
-    if (this.gamePassOnly) return Math.max(this.libraryItems.length, this.activeTierIds.length);
+    if (this.gamePassOnly)
+      return this.tierExclusions?.ids.length ?? this.tierState(this.selectedTier).ids.length;
     return availableLibraryCount(this.libraryItems);
   }
 
   sourceCount(key: keyof LibrarySources): number | null {
+    if (this.query.excludeLowerTiers && (key === "gamePassUltimate" || key === "gamePassPremium")) {
+      const exclusive = key === "gamePassUltimate" ? this.ultimateOnly : this.premiumOnly;
+      return exclusive.status === "ready" ? exclusive.ids.length : null;
+    }
     switch (key) {
       case "played":
         return this.loaded ? this.items.filter((g) => g.isGame).length : null;
@@ -332,6 +504,7 @@ class GameStore {
   }
 
   get catalogLoading(): boolean {
+    if (this.difference?.status === "loading") return true;
     const s = this.query.sources;
     return (
       (s.played && this.loading && !this.loaded) ||
@@ -343,9 +516,10 @@ class GameStore {
   }
 
   get catalogFailed(): boolean {
+    if (this.comparisonFailed || this.pageFailed) return true;
     const s = this.query.sources;
     return (
-      (s.played && this.failed && !this.loaded) ||
+      ((s.played || this.historyFilter) && this.failed && !this.loaded) ||
       (s.installed && this.installedFailed && !this.installedLoaded) ||
       (s.gamePassEssential && this.essentialState.failed && !this.essentialState.loaded) ||
       (s.gamePassPremium && this.premiumState.failed && !this.premiumState.loaded) ||
@@ -354,6 +528,7 @@ class GameStore {
   }
 
   get catalogReady(): boolean {
+    if (this.difference && this.difference.status !== "ready") return false;
     const s = this.query.sources;
     if (s.played && !this.loaded) return false;
     if (s.installed && !this.installedLoaded) return false;
@@ -388,17 +563,29 @@ class GameStore {
     return this.gamePassSelected && !s.played && !s.installed;
   }
 
-  /**
-   * True when browsing Game Pass alone and the active tier still has product ids left to hydrate.
-   */
-  get hasMoreGamePass(): boolean {
-    if (!this.gamePassOnly) return false;
+  get pageFailed() {
     const s = this.query.sources;
-    return (
-      (s.gamePassEssential && this.essentialState.next < this.essentialState.ids.length) ||
-      (s.gamePassPremium && this.premiumState.next < this.premiumState.ids.length) ||
-      (s.gamePassUltimate && this.ultimateState.next < this.ultimateState.ids.length)
-    );
+    const tier = s.gamePassEssential
+      ? this.essentialState
+      : s.gamePassPremium
+        ? this.premiumState
+        : this.ultimateState;
+    return this.gamePassOnly && tier.loaded && tier.failed;
+  }
+
+  private get selectedTier(): GamePassTier {
+    const s = this.query.sources;
+    return s.gamePassEssential ? "essential" : s.gamePassPremium ? "premium" : "ultimate";
+  }
+
+  private remainingIds = $derived.by(() => {
+    if (!this.gamePassOnly || this.pageFailed) return [];
+    const fetched = new Set(this.tierState(this.selectedTier).fetched);
+    return this.activeTierIds.filter((id) => !fetched.has(id));
+  });
+
+  get hasMoreGamePass(): boolean {
+    return this.remainingIds.length > 0;
   }
 
   saveQuery() {
@@ -414,28 +601,43 @@ class GameStore {
   toggleSource(key: keyof LibrarySources) {
     const sources = toggleSource(this.query.sources, key);
     this.query = { ...this.query, sources };
+    if (!this.gamePassSelected && this.query.sort === "dateAdded") {
+      this.query.sort = "lastPlayed";
+      this.query.reverse = false;
+    }
     this.saveQuery();
     void this.ensureSources();
+    if (key === "installed" && sources.installed && this.installedLoaded) void this.refreshInstalled();
+    if (sources.played && this.loaded && (key === "played" || !sources[key])) void this.refresh(true);
   }
 
-  async refresh() {
+  // Revalidate personal data without resetting the paged Game Pass catalog.
+  refreshLibrary() {
+    const { played, installed } = this.query.sources;
+    if (played || installed) void this.refresh(true);
+    if (installed) void this.refreshInstalled();
+  }
+
+  async refresh(background = false, scope: "all" | "history" = "all") {
     if (this.loading) return;
     const epoch = this.epoch;
+    const initial = !this.loaded;
     this.loading = true;
     this.failed = false;
     try {
       const games = await api.listGames();
       if (epoch !== this.epoch) return;
-      await warmImages(
+      void warmImages(
         games.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
         { limit: GAMES_ART_PRELOAD },
       );
       if (epoch !== this.epoch) return;
       this.items = games;
       this.loaded = true;
-      if (!games.length) app.notify("No games returned.");
+      if (!games.length && !background) app.notify("No games returned.");
       this.resolvePendingOpen();
-      void this.loadPlaytime(games);
+      if (scope === "all" || this.playtimeRun === 0) void this.loadPlaytime(games);
+      if (background || initial) return;
       // Only refresh catalogs the user still has selected — never pull Game Pass while on Played alone.
       const s = this.query.sources;
       if (s.installed && this.installedLoaded) void this.refreshInstalled();
@@ -455,7 +657,7 @@ class GameStore {
 
   async refreshTier(tier: GamePassTier) {
     const current = this.tierState(tier);
-    if (current.loading) return;
+    if (current.loading || current.hydrating) return;
     const epoch = this.catalogEpoch;
     this.setTierState(tier, { ...emptyTier(), loading: true });
     try {
@@ -464,7 +666,7 @@ class GameStore {
       this.setTierState(tier, {
         ids,
         items: [],
-        next: 0,
+        fetched: [],
         loading: false,
         hydrating: false,
         loaded: true,
@@ -485,69 +687,57 @@ class GameStore {
 
   async hydrateTier(tier: GamePassTier, count = GAME_PASS_PAGE): Promise<number> {
     const state = this.tierState(tier);
-    if (!state.loaded || state.hydrating || state.next >= state.ids.length) return 0;
+    if (!state.loaded || state.hydrating || tier !== this.selectedTier) return 0;
     const epoch = this.catalogEpoch;
-    const slice = state.ids.slice(state.next, state.next + count);
+    const slice = this.remainingIds.slice(0, count);
     if (!slice.length) return 0;
     this.setTierState(tier, { ...state, hydrating: true });
     try {
-      const games = await api.gamePassProducts(slice);
+      const products = new SvelteMap<string, Game>();
+      for (const other of ["essential", "premium", "ultimate"] as const) {
+        if (other === tier) continue;
+        for (const row of this.tierState(other).items) {
+          if (row.productId) products.set(row.productId.toLowerCase(), row);
+        }
+      }
+      const missing = slice.filter((id) => !products.has(id.toLowerCase()));
+      if (missing.length) {
+        for (const row of await api.gamePassProducts(missing)) {
+          if (row.productId) products.set(row.productId.toLowerCase(), row);
+        }
+      }
       if (epoch !== this.catalogEpoch) return 0;
-      await warmImages(
-        games.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
-        { limit: GAMES_ART_PRELOAD },
-      );
-      if (epoch !== this.catalogEpoch) return 0;
+      const games = slice.flatMap((id) => products.get(id.toLowerCase()) ?? []);
+      if (!this.query.search.trim())
+        void warmImages(games.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))));
       const latest = this.tierState(tier);
-      const known = new Set(
-        latest.items.flatMap((g) =>
-          [g.productId?.trim().toLowerCase(), g.titleId.toLowerCase()].filter((id): id is string => !!id),
-        ),
-      );
-      const added = games.filter((g) => {
-        const product = g.productId?.trim().toLowerCase();
-        const title = g.titleId.toLowerCase();
-        return !((product && known.has(product)) || known.has(title));
-      });
+      // Preserve alternate products until tier exclusion has run. mergeLibrary
+      // deduplicates titles after removing products from the lower tiers.
       this.setTierState(tier, {
         ...latest,
-        items: [...latest.items, ...added],
-        next: latest.next + slice.length,
+        items: [...latest.items, ...games],
+        fetched: [...latest.fetched, ...slice],
         hydrating: false,
       });
-      return added.length;
+      return games.length;
     } catch (error) {
-      if (epoch === this.catalogEpoch) app.fail(error);
-      return 0;
-    } finally {
-      const latest = this.tierState(tier);
-      if (latest.hydrating) {
-        this.setTierState(tier, {
-          ...latest,
-          next: epoch === this.catalogEpoch ? Math.max(latest.next, state.next + slice.length) : latest.next,
-          hydrating: false,
-        });
+      if (epoch === this.catalogEpoch) {
+        this.setTierState(tier, { ...this.tierState(tier), hydrating: false, failed: true });
+        app.fail(error);
       }
+      return 0;
     }
   }
 
-  /** Hydrate the next page of the active Game Pass tier when browsing Game Pass alone. */
-  async loadMoreGamePass(): Promise<number> {
-    if (!this.gamePassOnly) return 0;
-    const before = this.libraryItems.length;
-    let guard = 0;
-    while (this.hasMoreGamePass && guard < 10) {
-      guard += 1;
-      const s = this.query.sources;
-      const jobs: Array<Promise<number>> = [];
-      if (s.gamePassEssential) jobs.push(this.hydrateTier("essential"));
-      if (s.gamePassPremium) jobs.push(this.hydrateTier("premium"));
-      if (s.gamePassUltimate) jobs.push(this.hydrateTier("ultimate"));
-      if (!jobs.length) break;
-      await Promise.all(jobs);
-      if (this.libraryItems.length > before) break;
-    }
-    return this.libraryItems.length - before;
+  // Advance one page at a time so navigation or a filter change stops the scan.
+  async searchNextPage() {
+    if (!this.hasMoreGamePass || this.gamePassHydrating || !this.catalogReady) return;
+    await this.hydrateTier(this.selectedTier);
+  }
+
+  async loadMoreGamePass() {
+    if (!this.hasMoreGamePass) return 0;
+    return this.hydrateTier(this.selectedTier);
   }
 
   async refreshInstalled() {
@@ -568,6 +758,7 @@ class GameStore {
               return await api.installedApps(target.id);
             } catch (error) {
               void api.log(`installed games unavailable console=${target.id}: ${errorText(error)}`);
+              if (this.installedLoaded) throw error;
               return [] as InstalledApp[];
             }
           }),
@@ -637,7 +828,7 @@ class GameStore {
 
   ensureSources() {
     const s = this.query.sources;
-    if (s.played && !this.loaded && !this.loading) void this.refresh();
+    if ((s.played || this.gamePassOnly) && !this.loaded && !this.loading) void this.refresh();
     if (s.installed && !this.installedLoaded && !this.installedLoading) void this.refreshInstalled();
     const ensureTier = (on: boolean, tier: GamePassTier, state: TierState) => {
       if (!on) return;
@@ -645,7 +836,8 @@ class GameStore {
       else if (
         this.gamePassOnly &&
         state.loaded &&
-        state.next === 0 &&
+        !state.failed &&
+        !state.fetched.length &&
         state.ids.length > 0 &&
         !state.hydrating
       ) {
@@ -658,8 +850,23 @@ class GameStore {
   }
 
   retrySelected() {
+    if (this.datesFailed) {
+      this.failedDates = false;
+      void this.ensureDates();
+      return;
+    }
+    if (this.pageFailed) {
+      const tier = this.selectedTier;
+      this.setTierState(tier, { ...this.tierState(tier), failed: false });
+      void this.searchNextPage();
+      return;
+    }
+    if (this.comparisonFailed) {
+      this.ensure();
+      return;
+    }
     const s = this.query.sources;
-    if (s.played) void this.refresh();
+    if (s.played || this.historyFilter) void this.refresh();
     if (s.installed) void this.refreshInstalled();
     if (s.gamePassEssential) void this.refreshTier("essential");
     if (s.gamePassPremium) void this.refreshTier("premium");
@@ -694,19 +901,19 @@ class GameStore {
       const hits = await api.searchStore(needle);
       if (run !== this.storeRun || epoch !== this.epoch) return;
       const enriched = enrichStoreResults(hits, this.items);
-      await warmImages(
+      void warmImages(
         enriched.map((g) => (this.layout === "list" ? g.square : (g.cover ?? g.square))),
         { limit: GAMES_ART_PRELOAD },
       );
       if (run !== this.storeRun || epoch !== this.epoch) return;
       this.storeResults = hits;
       this.storeQuery = needle;
-      void this.loadMissingPlaytime(enriched);
+      if (this.searchingStore) void this.loadMissingPlaytime(enriched);
     } catch (error) {
       if (run === this.storeRun && epoch === this.epoch) {
         this.storeFailed = true;
         this.storeResults = [];
-        app.fail(error);
+        if (this.searchingStore) app.fail(error);
       }
     } finally {
       if (run === this.storeRun && epoch === this.epoch) this.storeLoading = false;
@@ -726,6 +933,10 @@ class GameStore {
     void api.log(`open game from capture titleId=${titleId ?? "-"}`);
     app.go("games");
     this.query = { ...this.query, sources: { ...DEFAULT_SOURCES } };
+    if (this.query.sort === "dateAdded") {
+      this.query.sort = "lastPlayed";
+      this.query.reverse = false;
+    }
     this.saveQuery();
     this.pendingOpen = { titleId, name };
     void this.ensureSources();

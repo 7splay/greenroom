@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { archive } from "../lib/archive.svelte";
   import type { Capture } from "../lib/api";
   import { formatDuration, relativeTime } from "../lib/format";
   import Cover from "./Cover.svelte";
@@ -28,6 +29,9 @@
       <Icon name={item.kind === "clip" ? "play" : "image"} size={12} stroke={2.6} />
       {duration ?? (item.kind === "clip" ? "Clip" : "Screenshot")}
     </span>
+    {#if !selecting && archive.files.has(item.id)}
+      <span class="badge saved" title="Saved locally"><Icon name="check" size={14} /> Saved</span>
+    {/if}
     {#if item.state}<span class="chip warn status">
         {item.state === "PendingUpload" ? "Uploading" : item.state}
       </span>{/if}
@@ -90,6 +94,10 @@
     background: rgba(0, 0, 0, 0.75);
     font-size: 12px;
     font-weight: 600;
+  }
+  .badge.saved {
+    top: 6px;
+    bottom: auto;
   }
   .status {
     position: absolute;

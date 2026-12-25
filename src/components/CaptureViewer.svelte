@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { archive } from "../lib/archive.svelte";
   import { onMount } from "svelte";
   import { fade, scale } from "svelte/transition";
-  import { api, type Capture } from "../lib/api";
-  import { copyLink, download, fresh, reveal, share } from "../lib/actions";
+  import { api, demoMode, type Capture } from "../lib/api";
+  import { copyImage, copyLink, isDownloaded, download, fresh, reveal } from "../lib/actions";
   import { formatDate, safeUrl } from "../lib/format";
   import { app } from "../lib/state.svelte";
   import Icon from "./Icon.svelte";
@@ -33,6 +34,8 @@
 
   let current = $state<Capture | null>(null);
   let failed = $state("");
+  const transfer = $derived(archive.jobs.get(item.id));
+  const saving = $derived(transfer && ["running", "queued", "canceling"].includes(transfer.status));
   let busy = $state(false);
 
   onMount(() => {
@@ -113,18 +116,48 @@
         {/if}
       </div>
       <div class="actions">
-        <button class="btn primary" data-autofocus disabled={busy} onclick={() => run(download)}>
-          <Icon name="download" size={18} /> Download
+        <button
+          class="btn primary"
+          data-autofocus
+          disabled={busy || saving || !archive.ready}
+          onclick={() => {
+            if (isDownloaded(item)) void run(reveal);
+            else void download(current ?? item);
+          }}
+        >
+          <Icon name="download" size={18} />
+          {saving
+            ? transfer?.total
+              ? Math.floor((100 * transfer.bytes) / transfer.total) + "%"
+              : "Saving…"
+            : isDownloaded(item)
+              ? demoMode
+                ? "Export sample"
+                : "Show in folder"
+              : demoMode
+                ? "Simulate download"
+                : "Download"}
         </button>
-        <button class="btn" disabled={busy} onclick={() => run(share)} title="Save and show in folder">
-          <Icon name="folder" size={18} /> Share File…
-        </button>
-        <button class="btn" disabled={busy} onclick={() => run(copyLink)} title="Copy a temporary link">
-          <Icon name="link" size={18} /> Copy Link
-        </button>
-        <button class="btn icon-only" disabled={busy} onclick={() => run(reveal)} title="Show in folder">
-          <Icon name="external" size={18} />
-        </button>
+        {#if item.kind === "screenshot"}
+          <button class="btn" disabled={busy} onclick={() => run(copyImage)}>
+            <Icon name="copy" size={18} /> Copy image
+          </button>
+        {/if}
+        {#if !demoMode}
+          {#if !isDownloaded(item)}
+            <button
+              class="btn"
+              disabled={busy || saving || !archive.ready}
+              onclick={() => run(reveal)}
+              title="Save and show in folder"
+            >
+              <Icon name="folder" size={18} /> Share File…
+            </button>
+          {/if}
+          <button class="btn" disabled={busy} onclick={() => run(copyLink)} title="Copy a temporary link">
+            <Icon name="link" size={18} /> Copy Link
+          </button>
+        {/if}
         {#if ondelete}
           <button
             class="btn icon-only"
@@ -174,12 +207,12 @@
     display: grid;
     place-items: center;
     min-height: 320px;
-    max-height: calc(100vh - 170px);
+    max-height: calc(100vh - 220px);
   }
   video,
   img {
     width: 100%;
-    max-height: calc(100vh - 170px);
+    max-height: calc(100vh - 220px);
     object-fit: contain;
     display: block;
   }

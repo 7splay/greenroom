@@ -1,9 +1,10 @@
 <script lang="ts">
+  import BackupSettings from "../components/BackupSettings.svelte";
   import { onMount, tick } from "svelte";
   import ControlsEditor from "../components/ControlsEditor.svelte";
   import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
-  import { api, type Settings } from "../lib/api";
+  import { api, demoMode, type Settings } from "../lib/api";
   import { games } from "../lib/games.svelte";
   import { marketLabel, STORE_MARKETS } from "../lib/markets";
   import { updates } from "../lib/updates.svelte";
@@ -98,25 +99,69 @@
 
   <section>
     <h2>Downloads</h2>
-    <p class="hint">Clips and screenshots are saved here.</p>
-    <div class="path">
-      <Icon name="folder" size={18} />
-      <code title={settings?.downloadDirectory}>{settings?.downloadDirectory ?? "…"}</code>
-    </div>
-    <div class="actions">
-      <button class="btn" onclick={chooseFolder} disabled={busy}>Change…</button>
-      {#if settings?.customDownloadDirectory}
-        <button class="btn" onclick={resetFolder} disabled={busy}>Use Downloads</button>
-      {/if}
-      {#if settings}
-        <button
-          class="btn"
-          onclick={() => settings && api.reveal(settings.downloadDirectory).catch(app.fail.bind(app))}
-        >
-          Show in folder
-        </button>
-      {/if}
-    </div>
+    {#if demoMode}<p class="hint">
+        Transfers stay in memory until you reload. Choose Export sample on a completed download to save it in
+        your browser.
+      </p>{:else}
+      <p class="hint">Clips and screenshots are saved here.</p>
+      <div class="path">
+        <Icon name="folder" size={18} />
+        <code title={settings?.downloadDirectory}>{settings?.downloadDirectory ?? "…"}</code>
+      </div>
+      <div class="actions">
+        <button class="btn" onclick={chooseFolder} disabled={busy}>Change…</button>
+        {#if settings?.customDownloadDirectory}
+          <button class="btn" onclick={resetFolder} disabled={busy}>Use Downloads</button>
+        {/if}
+        {#if settings}
+          <button
+            class="btn"
+            onclick={() => settings && api.reveal(settings.downloadDirectory).catch(app.fail.bind(app))}
+          >
+            Show in folder
+          </button>
+        {/if}
+      </div>
+    {/if}
+    <BackupSettings>
+      {#snippet folder()}
+        {#if !demoMode && settings}
+          {@const destination = settings.backupDirectory ?? settings.downloadDirectory}
+          <p class="hint">
+            Automatic backups and Back up now save here. Manual downloads use the folder above.
+          </p>
+          <div class="path">
+            <Icon name="folder" size={18} /><code title={destination}>{destination}</code>
+          </div>
+          <div class="actions">
+            <button
+              class="btn"
+              disabled={busy}
+              onclick={() =>
+                run(api.chooseBackupDirectory, (next) => {
+                  if (next) settings = next;
+                })}
+            >
+              Choose backup folder…
+            </button>
+            {#if settings.backupDirectory}<button
+                class="btn"
+                disabled={busy}
+                onclick={() => run(api.resetBackupDirectory, (next) => (settings = next))}
+              >
+                Use download folder
+              </button>{/if}
+            <button
+              class="btn"
+              disabled={busy}
+              onclick={() => api.reveal(destination).catch(app.fail.bind(app))}
+            >
+              Show in folder
+            </button>
+          </div>
+        {/if}
+      {/snippet}
+    </BackupSettings>
   </section>
 
   <section>
@@ -142,22 +187,22 @@
     <ControlsEditor />
   </section>
 
-  <section>
-    <h2>Diagnostics</h2>
-    <p class="hint">
-      Greenroom keeps a small local debug log. Tokens, codes, signatures and cookies are redacted. Attach it
-      to bug reports.
-    </p>
-    <div class="actions">
-      <button class="btn" onclick={() => run(api.revealLog)} disabled={busy}>
-        <Icon name="folder" size={17} /> Reveal Log
-      </button>
-      <button class="btn" onclick={copyLog} disabled={busy}>
-        <Icon name="copy" size={17} /> Copy Redacted Log
-      </button>
-    </div>
-  </section>
-
+  {#if !demoMode}<section>
+      <h2>Diagnostics</h2>
+      <p class="hint">
+        Greenroom keeps a small local debug log. Tokens, codes, signatures and cookies are redacted. Attach it
+        to bug reports.
+      </p>
+      <div class="actions">
+        <button class="btn" onclick={() => run(api.revealLog)} disabled={busy}>
+          <Icon name="folder" size={17} /> Reveal Log
+        </button>
+        <button class="btn" onclick={copyLog} disabled={busy}>
+          <Icon name="copy" size={17} /> Copy Redacted Log
+        </button>
+      </div>
+    </section>
+  {/if}
   <section>
     <h2>Privacy</h2>
     <p class="hint">
@@ -200,11 +245,7 @@
       <strong>Greenroom {settings ? `v${settings.version}` : ""}</strong><br />
       The unofficial Xbox app for Mac, Linux and Steam Deck.
     </p>
-    <p class="hint">Not affiliated with or endorsed by Microsoft, Xbox, or Greenlight.</p>
-    <p class="hint">
-      Want Remote Play or cloud gaming? Try
-      <a href="https://github.com/unknownskl/greenlight" target="_blank" rel="noreferrer">Greenlight</a>.
-    </p>
+    <p class="hint">Greenroom is not affiliated with or endorsed by Microsoft or Xbox.</p>
   </section>
 </div>
 
@@ -248,9 +289,6 @@
   }
   .hint:last-child {
     margin-bottom: 0;
-  }
-  .hint a {
-    color: var(--green-bright);
   }
   .account {
     display: flex;

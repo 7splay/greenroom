@@ -80,8 +80,11 @@ class AppState {
   }
 
   async loadProfile() {
+    const account = this.account;
+    if (!account) return;
     try {
-      this.profile = await api.profile();
+      const profile = await api.profile();
+      if (this.account === account) this.profile = profile;
     } catch (error) {
       void api.log(`profile unavailable: ${errorText(error)}`);
     }
