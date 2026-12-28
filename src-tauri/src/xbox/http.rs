@@ -123,14 +123,14 @@ impl Http {
             ));
             Error::Network(format!("{step}: network error ({kind}). Check your connection."))
         };
-        let response = self.client.execute(request).await.map_err(&failed)?;
+        let response = self.client.execute(request).await.map_err(failed)?;
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = response.bytes().await.map_err(&failed)?.to_vec();
+        let body = response.bytes().await.map_err(failed)?.to_vec();
         log::log_response(step, &method, &url, status, &headers, &body, started);
         Ok(Response {
             status,
