@@ -495,13 +495,13 @@ impl XboxService {
     /// refresh token → device token → SISU authorize → XSTS.
     pub async fn authorized_session(&self) -> Result<Session> {
         let _renewal = self.refresh.lock().await;
-        let (saved, generation) = {
+        let (saved, capture_session) = {
             let state = self.state.lock().await;
             let saved = state
                 .session
                 .clone()
                 .ok_or_else(|| Error::SignInRequired("Sign in first.".into()))?;
-            (saved, state.generation)
+            (saved, state.capture_session)
         };
         let now = Utc::now();
         let margin = Duration::seconds(MARGIN_SECONDS);
@@ -528,8 +528,13 @@ impl XboxService {
                 return Err(error);
             }
         };
+        self.keep_renewed(capture_session, next).await
+    }
+
+    /// Saves a renewed session, unless someone signed in or out meanwhile.
+    async fn keep_renewed(&self, capture_session: u64, next: Session) -> Result<Session> {
         let mut state = self.state.lock().await;
-        if state.generation != generation {
+        if state.capture_session != capture_session {
             return Err(Error::Canceled);
         }
         self.store.save(TOKENS_FILE, &next)?;
@@ -707,6 +712,26 @@ mod tests {
             drop(renewal);
         };
         assert_eq!(tokio::join!(request, next_account).0, Err(Error::Canceled));
+    }
+
+    #[tokio::test]
+    async fn a_late_renewal_does_not_replace_the_next_account() {
+        let store = Store::new(temp_dir("late-renewal"));
+        let service = XboxService::new(store.clone());
+        let old = session(Duration::hours(2));
+        store.save(TOKENS_FILE, &old).unwrap();
+        service.restore().await.unwrap();
+        let started = service.capture_session().await.unwrap();
+        let next = Session {
+            xuid: "2535400000000001".into(),
+            ..session(Duration::hours(2))
+        };
+        // What `complete_sign_in` does at the end.
+        service.state.lock().await.replace_session(Some(next));
+        assert!(service.keep_renewed(started, old.clone()).await.is_err());
+        assert_eq!(service.account().await.unwrap().xuid, "2535400000000001");
+        let started = service.capture_session().await.unwrap();
+        assert!(service.keep_renewed(started, old).await.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
