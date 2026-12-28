@@ -43,7 +43,7 @@
 
   async function downloadSelected() {
     if (all) {
-      const selection = { ...scope, excluded: new SvelteSet(toggled) };
+      const excluded = [...toggled];
       const what = scope.kind === "clip" ? "clips" : scope.kind === "screenshot" ? "screenshots" : "captures";
       const from = scope.game ? " for " + scope.game : "";
       if (
@@ -56,10 +56,8 @@
         }))
       )
         return;
-      if (archive.scanning || !archive.ready) return;
-      void archive.scan(selection);
-    } else {
-      for (const c of chosen) void archive.enqueue(c);
+      void archive.saveMatching(scope, excluded);
+    } else if (await archive.saveAll(chosen)) {
       app.notify("Check download progress in Captures.");
     }
     selecting = false;
@@ -113,7 +111,7 @@
     <span class="spacer"></span>
     <button
       class="btn primary"
-      disabled={(!chosen.length && !beyondPage) || !archive.ready || (all && archive.scanning)}
+      disabled={(!chosen.length && !beyondPage) || !archive.ready || (all && archive.status.collecting)}
       onclick={downloadSelected}
     >
       <Icon name="download" size={16} /> Download selected

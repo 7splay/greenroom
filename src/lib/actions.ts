@@ -15,7 +15,7 @@ export async function fresh(capture: Capture): Promise<Capture> {
 }
 
 export function download(capture: Capture) {
-  return archive.enqueue(capture);
+  return archive.save(capture);
 }
 
 export async function copyImage(capture: Capture) {
@@ -27,9 +27,14 @@ export async function copyImage(capture: Capture) {
   }
 }
 
+/** Shows the saved file, downloading the capture first when there is none. */
 export async function reveal(capture: Capture) {
-  const path = await download(capture);
+  const path = archive.files.get(capture.id) ?? (await archive.save(capture));
   if (path) await api.reveal(path).catch((e) => app.fail(e));
+}
+
+export function openFolder(backup?: boolean) {
+  return api.openCapturesFolder(backup).catch((e) => app.fail(e));
 }
 
 export async function copyLink(capture: Capture) {

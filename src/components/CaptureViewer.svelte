@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { archive } from "../lib/archive.svelte";
+  import { archive, isActive } from "../lib/archive.svelte";
   import { onMount } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { api, demoMode, type Capture } from "../lib/api";
@@ -35,7 +35,7 @@
   let current = $state<Capture | null>(null);
   let failed = $state("");
   const transfer = $derived(archive.jobs.get(item.id));
-  const saving = $derived(transfer && ["running", "queued", "canceling"].includes(transfer.status));
+  const saving = $derived(isActive(transfer));
   let busy = $state(false);
 
   onMount(() => {

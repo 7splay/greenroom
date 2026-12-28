@@ -296,21 +296,24 @@ impl RawCapture {
 
 impl XboxService {
     /// One page of captures of one kind.
-    pub async fn capture_page(&self, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
-        let session = self.capture_session().await?;
+    pub async fn capture_page(
+        &self,
+        session: u64,
+        kind: CaptureKind,
+        cursor: &PageCursor,
+    ) -> Result<CaptureChunk> {
         let url = format!("https://mediahub.xboxlive.com/{}/search", kind.endpoint());
         let step = format!("captures {}", kind.endpoint());
         let body = |s: &super::xal::Session| search_body(&s.xuid, cursor);
-        let data = self
-            .api(ApiCall {
-                step: &step,
-                method: reqwest::Method::POST,
-                version: "3",
-                url: &|_| url.clone(),
-                body: Some(&body),
-                extra_headers: &[],
-            })
-            .await?;
+        let call = ApiCall {
+            step: &step,
+            method: reqwest::Method::POST,
+            version: "3",
+            url: &|_| url.clone(),
+            body: Some(&body),
+            extra_headers: &[],
+        };
+        let data = self.api_in(session, call).await?;
         let page: CapturePage = decode(&data, &format!("mediahub {} search", kind.endpoint()), None)?;
         let count = page.values.len();
         let token = page.continuation_token.filter(|t| !t.is_empty());
@@ -332,8 +335,9 @@ impl XboxService {
         let mut all: Vec<Capture> = Vec::new();
         let mut seen = HashSet::new();
         let mut cursor = PageCursor::default();
+        let session = self.capture_session().await?;
         for _ in 0..100 {
-            let chunk = self.capture_page(kind, &cursor).await?;
+            let chunk = self.capture_page(session, kind, &cursor).await?;
             let before = all.len();
             all.extend(chunk.items.into_iter().filter(|c| seen.insert(c.id.clone())));
             match chunk.next {
@@ -345,20 +349,20 @@ impl XboxService {
         Ok(all)
     }
 
-    /// Permanently deletes a clip or screenshot from Xbox cloud storage.
-    pub async fn delete_capture(&self, capture: &Capture) -> Result<()> {
+    /// Permanently deletes a clip or screenshot of this session's account from Xbox cloud storage.
+    pub async fn delete_capture(&self, session: u64, capture: &Capture) -> Result<()> {
         let (url, payload) = delete_request(capture.kind, &capture.content_id)?;
         let body = move |_: &super::xal::Session| payload.clone();
         let step = format!("delete {}", capture.kind.endpoint());
-        self.api(ApiCall {
+        let call = ApiCall {
             step: &step,
             method: reqwest::Method::DELETE,
             version: "2",
             url: &|_| url.clone(),
             body: Some(&body),
             extra_headers: &[],
-        })
-        .await?;
+        };
+        self.api_in(session, call).await?;
         log::write(format!("deleted one {}", capture.kind.endpoint()));
         self.forget_capture(&capture.id).await;
         Ok(())
@@ -388,7 +392,7 @@ impl XboxService {
             .await?
             .into_iter()
             .find(|c| c.id == capture.id)
-            .ok_or_else(|| super::Error::msg("This capture is no longer in Xbox cloud storage."))
+            .ok_or_else(|| super::Error::Gone("This capture is no longer in Xbox cloud storage.".into()))
     }
 }
 

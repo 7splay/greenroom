@@ -45,6 +45,8 @@ impl Http {
             .user_agent(concat!("Greenroom/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
+            // A download whose connection died, for example during sleep, shouldn't hang.
+            .read_timeout(Duration::from_secs(60))
             .https_only(true)
             .build()
             .expect("HTTP client");
@@ -106,33 +108,29 @@ impl Http {
         let method = request.method().to_string();
         let url = request.url().to_string();
         let started = Instant::now();
-        let response = match self.client.execute(request).await {
-            Ok(response) => response,
-            Err(error) => {
-                let kind = if error.is_timeout() {
-                    "timeout"
-                } else if error.is_connect() {
-                    "connect"
-                } else {
-                    "request"
-                };
-                log::write(format!(
-                    "step={step} {method} {} NETWORK-ERROR kind={kind} elapsed={}",
-                    log::safe_url(&url),
-                    log::ms(started)
-                ));
-                return Err(Error::msg(format!(
-                    "{step}: network error ({kind}). Check your connection."
-                )));
-            }
+        let failed = |error: reqwest::Error| {
+            let kind = if error.is_timeout() {
+                "timeout"
+            } else if error.is_connect() {
+                "connect"
+            } else {
+                "request"
+            };
+            log::write(format!(
+                "step={step} {method} {} NETWORK-ERROR kind={kind} elapsed={}",
+                log::safe_url(&url),
+                log::ms(started)
+            ));
+            Error::Network(format!("{step}: network error ({kind}). Check your connection."))
         };
+        let response = self.client.execute(request).await.map_err(failed)?;
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = response.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+        let body = response.bytes().await.map_err(failed)?.to_vec();
         log::log_response(step, &method, &url, status, &headers, &body, started);
         Ok(Response {
             status,
@@ -204,6 +202,22 @@ mod tests {
             headers: vec![],
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_breaks_off_is_a_network_error() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut request, _) = server.accept().unwrap();
+            let _ = request.read(&mut [0; 4096]);
+            let _ = request.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"values\"");
+        });
+        let client = reqwest::Client::new();
+        let request = client.get(url);
+        let answer = Http { client }.send(request, "test").await;
+        assert!(matches!(answer.err(), Some(Error::Network(_))));
     }
 
     #[test]

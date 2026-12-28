@@ -4,7 +4,7 @@ export type Direction = "up" | "down" | "left" | "right";
 export type Box = { left: number; top: number; width: number; height: number };
 
 const FOCUSABLE =
-  'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 /** Index of the best candidate in `direction` from `from`, or -1. Prefers aligned, then near. */
 export function pickNext(from: Box, candidates: Box[], direction: Direction): number {
@@ -65,7 +65,7 @@ export function moveFocus(direction: Direction, root: ParentNode = document): bo
   const elements = Array.from(scope.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(visible);
   const active = document.activeElement as HTMLElement | null;
   if (!active || active === document.body || !elements.includes(active)) {
-    const first = scope.querySelector<HTMLElement>("[data-autofocus]") ?? elements[0];
+    const first = elements.find((e) => e.hasAttribute("data-autofocus")) ?? elements[0];
     first?.focus();
     return !!first;
   }

@@ -5,21 +5,26 @@ use crate::xbox::storage::Store;
 use crate::xbox::{log, Error, Result};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[derive(Default, Serialize, Deserialize)]
+/// Everything an account ever saved, so a deleted file isn't mistaken for a new capture.
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Archive {
     pub files: BTreeMap<String, PathBuf>,
     identities: BTreeMap<String, SavedFile>,
+    /// The backup or download folder that each file was saved in, which may have subfolders.
+    folders: BTreeMap<String, PathBuf>,
     pub preferences: Option<Preferences>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
+    /// Back up captures uploaded from this time on (Unix milliseconds); None turns backup off.
     pub since: Option<i64>,
     pub kind: Option<CaptureKind>,
     pub minutes: u16,
@@ -27,9 +32,52 @@ pub struct Preferences {
     pub folders: Folders,
     pub date_first: bool,
     pub notify: bool,
+    /// Save a capture again when its file was deleted or moved.
+    pub restore_deleted: bool,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            since: None,
+            kind: None,
+            minutes: 5,
+            parallel: 2,
+            folders: Folders::Flat,
+            date_first: false,
+            notify: true,
+            restore_deleted: false,
+        }
+    }
+}
+
+impl Preferences {
+    /// Values the UI offers; anything else is brought into range.
+    pub fn sanitize(mut self) -> Self {
+        self.minutes = self.minutes.clamp(1, 60);
+        self.parallel = self.parallel.clamp(1, 4);
+        self
+    }
+
+    /// Whether capture backup includes this capture.
+    pub fn covers(&self, capture: &Capture) -> bool {
+        let uploaded = capture
+            .uploaded_at
+            .as_ref()
+            .or(capture.date.as_ref())
+            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+            .map(|date| date.timestamp_millis());
+        // A state means Xbox is still processing the upload.
+        capture.state.is_none()
+            && self.kind.is_none_or(|kind| kind == capture.kind)
+            && self
+                .since
+                .zip(uploaded)
+                .is_some_and(|(since, uploaded)| uploaded >= since)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Folders {
     #[default]
@@ -40,10 +88,12 @@ pub enum Folders {
 }
 
 // Detect replacement without reading every video on each periodic scan.
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct SavedFile {
     bytes: u64,
     modified: std::time::SystemTime,
+    // Older builds need these two to read the archive. They aren't compared, because they can
+    // change whenever a drive is mounted again.
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -51,10 +101,35 @@ struct SavedFile {
 }
 
 impl SavedFile {
+    /// Times may differ a little, because FAT32 only keeps every other second.
+    fn matches(&self, other: &Self) -> bool {
+        let apart = self
+            .modified
+            .duration_since(other.modified)
+            .unwrap_or_else(|later| later.duration());
+        self.bytes == other.bytes && apart <= Duration::from_secs(2)
+    }
+
+    /// Whether this is the same file, and not one that took its place.
+    fn is(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            let file = |saved: &Self| (saved.device, saved.inode, saved.bytes);
+            file(self) == file(other)
+        }
+        #[cfg(not(unix))]
+        {
+            self.matches(other)
+        }
+    }
+
     fn inspect(path: &Path) -> std::io::Result<Self> {
+        Self::new(&path.symlink_metadata()?)
+    }
+
+    fn new(meta: &std::fs::Metadata) -> std::io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::other("Expected a regular capture file."));
         }
@@ -69,44 +144,76 @@ impl SavedFile {
     }
 }
 
+/// What became of saved files.
+#[derive(Default)]
+pub struct Look {
+    /// Still there and unchanged.
+    pub present: BTreeMap<String, PathBuf>,
+    /// Deleted, moved, or on a drive that isn't connected.
+    pub missing: HashSet<String>,
+}
+
 impl Archive {
-    pub fn saved(&self, id: &str) -> Option<&PathBuf> {
-        let path = self.files.get(id)?;
-        let identity = SavedFile::inspect(path).ok()?;
-        (self.identities.get(id) == Some(&identity)).then_some(path)
-    }
-
-    pub fn retain_saved(&mut self) {
-        self.files.retain(|id, path| {
-            self.identities
-                .get(id)
-                .is_some_and(|expected| SavedFile::inspect(path).is_ok_and(|found| found == *expected))
-        });
-        self.identities.retain(|id, _| self.files.contains_key(id));
-    }
-
-    pub fn record(&mut self, id: String, path: PathBuf) -> Result<()> {
-        self.identities.insert(id.clone(), SavedFile::inspect(&path)?);
-        self.files.insert(id, path);
-        Ok(())
-    }
-
-    pub fn check_backup(&self, capture: &Capture) -> Result<()> {
-        let prefs = self.preferences.as_ref().ok_or(Error::Canceled)?;
-        let since = prefs.since.ok_or(Error::Canceled)?;
-        let uploaded = capture
-            .uploaded_at
-            .as_ref()
-            .or(capture.date.as_ref())
-            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-            .map(|date| date.timestamp_millis());
-        if capture.state.is_some()
-            || prefs.kind.is_some_and(|kind| kind != capture.kind)
-            || !uploaded.is_some_and(|time| time >= since)
-        {
-            return Err(Error::Canceled);
+    /// Looks for the files of some captures, or of all. Their drives may take a while to answer.
+    pub fn look(&self, ids: Option<&[String]>) -> Look {
+        let files: Vec<_> = match ids {
+            Some(ids) => ids.iter().filter_map(|id| self.files.get_key_value(id)).collect(),
+            None => self.files.iter().collect(),
+        };
+        let mut look = Look::default();
+        for (id, path) in files {
+            match SavedFile::inspect(path) {
+                Ok(found) if self.identities.get(id).is_some_and(|saved| saved.matches(&found)) => {
+                    look.present.insert(id.clone(), path.clone());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    look.missing.insert(id.clone());
+                }
+                // Replaced by something else, or impossible to tell.
+                _ => {}
+            }
         }
-        Ok(())
+        look
+    }
+
+    pub fn record(&mut self, id: String, file: &PlacedFile) {
+        self.identities.insert(id.clone(), file.saved.clone());
+        self.folders.insert(id.clone(), file.root.clone());
+        self.files.insert(id, file.path.clone());
+    }
+
+    /// Adds everything that was saved while this history couldn't be read.
+    pub fn absorb(&mut self, later: &Self) {
+        self.files.extend(later.files.clone());
+        self.identities.extend(later.identities.clone());
+        self.folders.extend(later.folders.clone());
+    }
+
+    /// Whether a capture was saved in this backup or download folder.
+    pub fn saved_in(&self, id: &str, folder: &Path) -> bool {
+        self.folders.get(id).is_some_and(|saved| saved == folder)
+    }
+
+    /// Adds what older versions didn't write down: in which of the chosen `folders` they saved each
+    /// file. Returns whether anything was missing.
+    pub fn learn_folders(&mut self, folders: &[PathBuf]) -> bool {
+        let known = self.folders.len();
+        for (id, file) in &self.files {
+            self.folders.entry(id.clone()).or_insert_with(|| {
+                let around = folders.iter().filter(|folder| file.starts_with(folder));
+                let closest = around.max_by_key(|folder| folder.components().count());
+                // Another folder was chosen since then.
+                let unknown = || file.parent().unwrap_or(file).to_owned();
+                closest.cloned().unwrap_or_else(unknown)
+            });
+        }
+        self.folders.len() > known
+    }
+
+    /// Whether both know the same file for a capture. One that was saved again is another file,
+    /// even if it has the same name.
+    pub fn agrees(&self, other: &Self, id: &str) -> bool {
+        self.files.get(id) == other.files.get(id) && self.identities.get(id) == other.identities.get(id)
     }
 
     pub fn read(store: &Store, name: &str) -> Result<Self> {
@@ -147,7 +254,7 @@ fn safe_title(title: &str) -> String {
     clean.to_owned()
 }
 
-fn destination(root: &Path, capture: &Capture, prefs: Option<&Preferences>) -> (PathBuf, String) {
+fn destination(root: &Path, capture: &Capture, prefs: &Preferences) -> (PathBuf, String) {
     let title = safe_title(&capture.title_name);
     let date = capture
         .date
@@ -155,11 +262,10 @@ fn destination(root: &Path, capture: &Capture, prefs: Option<&Preferences>) -> (
         .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
         .map(|d| d.with_timezone(&Local));
     let mut dir = root.to_owned();
-    let layout = prefs.map(|p| p.folders).unwrap_or_default();
-    if matches!(layout, Folders::Game | Folders::GameMonth) {
+    if matches!(prefs.folders, Folders::Game | Folders::GameMonth) {
         dir.push(&title);
     }
-    if matches!(layout, Folders::Month | Folders::GameMonth) {
+    if matches!(prefs.folders, Folders::Month | Folders::GameMonth) {
         dir.push(
             date.map(|d| d.format("%Y-%m").to_string())
                 .unwrap_or_else(|| "Undated".into()),
@@ -175,7 +281,7 @@ fn destination(root: &Path, capture: &Capture, prefs: Option<&Preferences>) -> (
                 .take(8)
                 .collect()
         });
-    let stem = if prefs.is_some_and(|p| p.date_first) {
+    let stem = if prefs.date_first {
         format!("{stamp} {title}")
     } else {
         format!("{title} {stamp}")
@@ -201,27 +307,142 @@ pub fn extension(capture: &Capture, url: &str) -> String {
     })
 }
 
+const PARTIAL_PREFIX: &str = ".greenroom-";
+const PARTIAL_SUFFIX: &str = ".part";
+
+/// Removes partial downloads that a crash or power cut left in a save folder.
+fn sweep_partials(root: &Path) {
+    let hour = Duration::from_secs(3600);
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(PARTIAL_PREFIX) || !name.ends_with(PARTIAL_SUFFIX) {
+            continue;
+        }
+        let abandoned = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|meta| meta.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age > hour);
+        if abandoned && std::fs::remove_file(entry.path()).is_ok() {
+            log::write("capture: removed an abandoned partial download");
+        }
+    }
+}
+
+/// Runs work that may have to wait for a drive, without holding up other tasks.
+pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        // Tests have only one thread.
+        _ => work(),
+    }
+}
+
+/// An unfinished file. It is closed and removed unless it gets another name, and a drive can take
+/// its time even for that.
+struct Partial {
+    file: Option<tokio::fs::File>,
+    path: Option<tempfile::TempPath>,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        blocking(|| {
+            drop(self.file.take());
+            drop(self.path.take());
+        });
+    }
+}
+
+/// A finished download that doesn't have its final name yet.
 pub struct PendingFile {
+    /// The backup or download folder.
     pub root: PathBuf,
-    partial: tempfile::TempPath,
+    partial: Partial,
     folder: PathBuf,
     stem: String,
     ext: String,
 }
 
+/// A capture under its final name. Its file is removed again unless it is kept.
+pub struct PlacedFile {
+    /// The backup or download folder.
+    pub root: PathBuf,
+    path: PathBuf,
+    saved: SavedFile,
+    keep: bool,
+}
+
+impl PlacedFile {
+    /// Leaves the file where it is.
+    pub fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PlacedFile {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        blocking(|| {
+            // Another program may have moved it and put something else there.
+            let ours = SavedFile::inspect(&self.path).is_ok_and(|found| found == self.saved);
+            if !ours || std::fs::remove_file(&self.path).is_err() {
+                log::write("capture: could not remove an unwanted file");
+            }
+        });
+    }
+}
+
+use cap_std::fs::Dir;
+use std::io::ErrorKind::AlreadyExists;
+
+/// Moves a file to a new name in one step, so it can't replace another file.
+fn move_to_new_name(from: &Dir, name: &OsStr, to: &Dir, new: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::{fs::RenameFlags, io::Errno};
+        match rustix::fs::renameat_with(from, name, to, new, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => return Err(AlreadyExists.into()),
+            // Some network drives only know hard links.
+            Err(_) => {}
+        }
+    }
+    // The old name is removed with the rest of the download.
+    from.hard_link(name, to, new)
+}
+
 impl PendingFile {
+    /// Gives the file its final name, leaving out names that are `reserved` or in use.
+    pub fn place(self, reserved: impl Fn(&Path) -> bool) -> Result<PlacedFile> {
+        self.place_with(move_to_new_name, reserved)
+    }
+
     // All generated components are resolved relative to an open directory
     // capability. A symlink cannot redirect a write outside the chosen root.
-    pub fn publish(self, record: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
-        let root = cap_std::fs::Dir::open_ambient_dir(&self.root, cap_std::ambient_authority())?;
-        let mut partial = self.partial;
-        let flat = self.folder.as_os_str().is_empty();
-        let folder = if flat {
+    fn place_with(
+        self,
+        move_to_new_name: impl Fn(&Dir, &OsStr, &Dir, &str) -> std::io::Result<()>,
+        reserved: impl Fn(&Path) -> bool,
+    ) -> Result<PlacedFile> {
+        let root = Dir::open_ambient_dir(&self.root, cap_std::ambient_authority())?;
+        let folder = if self.folder.as_os_str().is_empty() {
             root.try_clone()?
         } else {
             root.create_dir_all(&self.folder)?;
             root.open_dir(&self.folder)?
         };
+        let missing = || Error::msg("Missing temporary capture.");
+        let partial = self.partial.path.as_ref().ok_or_else(missing)?;
+        let ours = SavedFile::inspect(partial)?;
+        let partial = partial.file_name().ok_or_else(missing)?;
+        let mut claim = cap_std::fs::OpenOptions::new();
+        claim.write(true).create_new(true);
         for number in 1..=10000 {
             let suffix = if number == 1 {
                 String::new()
@@ -230,41 +451,48 @@ impl PendingFile {
             };
             let file = format!("{}{suffix}.{}", self.stem, self.ext);
             let path = self.root.join(&self.folder).join(&file);
-            if flat {
-                // Keep the platform-native no-clobber operation for flat destinations.
-                match partial.persist_noclobber(&path) {
-                    Ok(()) => (),
-                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        partial = e.path;
-                        continue;
-                    }
-                    Err(e) => return Err(e.error.into()),
-                }
-            } else {
-                let source = partial
-                    .file_name()
-                    .ok_or_else(|| Error::msg("Missing temporary capture."))?;
-                match root.hard_link(source, &folder, &file) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Err(Error::msg(
-                        "This drive doesn't support organized saves. Choose One folder in backup settings.",
-                    )),
-                    Err(e) => return Err(e.into()),
+            if reserved(&path) {
+                continue;
+            }
+            let placed = |saved| PlacedFile {
+                root: self.root.clone(),
+                path: path.clone(),
+                saved,
+                keep: false,
+            };
+            match move_to_new_name(&root, partial, &folder, &file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == AlreadyExists => continue,
+                // exFAT and FAT32 drives can't do that. There, an empty file claims the name first.
+                Err(_) => {
+                    let claimed = match folder.open_with(&file, &claim) {
+                        Ok(claimed) => SavedFile::new(&claimed.into_std().metadata()?)?,
+                        Err(error) if error.kind() == AlreadyExists => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    // If the capture can't replace the empty file, this removes it again.
+                    let claimed = placed(claimed);
+                    root.rename(partial, &folder, &file)?;
+                    claimed.keep();
                 }
             }
-            if let Err(error) = record(&path) {
-                if folder.remove_file(&file).is_err() {
-                    log::write("capture rollback failed");
-                }
-                return Err(error);
-            }
-            return Ok(path);
+            // Another program may have been faster to put something else there. That isn't ours.
+            let found = SavedFile::inspect(&path).ok().filter(|found| found.is(&ours));
+            return Ok(placed(found.unwrap_or(ours)));
         }
         Err(Error::msg(
             "Too many duplicate capture names. Choose another folder.",
         ))
     }
+}
+
+/// Starts a download. The file becomes the capture, so it is created like any other file. The usual
+/// temporary files are private on Unix and marked as disposable on Windows.
+fn partial_file(root: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(PARTIAL_PREFIX)
+        .suffix(PARTIAL_SUFFIX)
+        .make_in(root, |path| std::fs::File::create_new(path))
 }
 
 fn transfer_error(error: reqwest::Error, message: &str) -> Error {
@@ -276,7 +504,11 @@ fn transfer_error(error: reqwest::Error, message: &str) -> Error {
         error.is_connect(),
         error.is_body()
     ));
-    Error::msg(message)
+    if error.status().is_some() {
+        Error::msg(message)
+    } else {
+        Error::Network(message.into())
+    }
 }
 
 async fn media(client: &reqwest::Client, capture: &Capture) -> Result<reqwest::Response> {
@@ -332,28 +564,31 @@ fn decode_screenshot(bytes: Vec<u8>) -> Result<tauri::image::Image<'static>> {
     Ok(tauri::image::Image::new_owned(img.into_raw(), w, h))
 }
 
+/// `target` says where and how to save. It is asked once Xbox answers and again when the file is
+/// there, because the drive can disappear at any time.
 pub async fn download(
     client: &reqwest::Client,
     capture: &Capture,
-    root: &Path,
-    prefs: Option<&Preferences>,
-    progress: &tauri::ipc::Channel<(u64, Option<u64>)>,
+    target: impl Fn() -> Result<(PathBuf, Preferences)>,
+    progress: impl Fn(u64, Option<u64>),
 ) -> Result<PendingFile> {
-    let (folder, stem) = destination(Path::new(""), capture, prefs);
     let mut response = media(client, capture).await?;
     let total = response.content_length();
-    tokio::fs::create_dir_all(root).await?;
-    let builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    let builder = {
-        let mut builder = builder;
-        use std::os::unix::fs::PermissionsExt;
-        // Apply the user's umask at creation, before no-clobber publication.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-        builder
+    let (root, prefs) = target()?;
+    let (folder, stem) = destination(Path::new(""), capture, &prefs);
+    let created = blocking(|| {
+        std::fs::create_dir_all(&root)?;
+        partial_file(&root)
+    });
+    let (file, path) = created?.into_parts();
+    let mut partial = Partial {
+        file: None,
+        path: Some(path),
     };
-    let (file, partial) = builder.tempfile_in(root)?.into_parts();
-    let mut file = tokio::fs::File::from_std(file);
+    let file = partial.file.insert(tokio::fs::File::from_std(file));
+    target()?;
+    let swept = root.clone();
+    tokio::task::spawn_blocking(move || sweep_partials(&swept));
     let mut bytes = 0;
     let mut last = Instant::now();
     while let Some(chunk) = response
@@ -364,7 +599,7 @@ pub async fn download(
         file.write_all(&chunk).await?;
         bytes += chunk.len() as u64;
         if last.elapsed() >= Duration::from_millis(250) {
-            let _ = progress.send((bytes, total));
+            progress(bytes, total);
             last = Instant::now();
         }
     }
@@ -372,15 +607,32 @@ pub async fn download(
         return Err(Error::msg("Incomplete download. Try again."));
     }
     file.flush().await?;
-    drop(file);
+    blocking(|| drop(partial.file.take()));
     let ext = extension(capture, capture.media.as_deref().unwrap_or_default());
     Ok(PendingFile {
-        root: root.to_owned(),
+        root,
         partial,
         folder,
         stem,
         ext,
     })
+}
+
+/// A finished download, waiting for its final name.
+#[cfg(test)]
+pub(crate) fn staged(root: &Path, folder: &str) -> PendingFile {
+    let temp = partial_file(root).unwrap();
+    std::fs::write(temp.path(), b"capture").unwrap();
+    PendingFile {
+        root: root.into(),
+        partial: Partial {
+            file: None,
+            path: Some(temp.into_temp_path()),
+        },
+        folder: folder.into(),
+        stem: "a".into(),
+        ext: "mp4".into(),
+    }
 }
 
 #[cfg(test)]
@@ -423,29 +675,43 @@ mod tests {
     }
 
     #[test]
-    fn backup_requires_enabled_matching_preferences_and_recent_upload() {
-        let mut archive = Archive::default();
+    fn backup_covers_only_new_published_uploads_of_the_chosen_kind() {
+        let mut prefs = Preferences::default();
         let mut item = capture(CaptureKind::Clip);
         item.uploaded_at = Some("2026-03-15T12:00:00Z".into());
-        assert!(archive.check_backup(&item).is_err());
-        archive.preferences = Some(Preferences {
-            since: None,
-            kind: None,
-            minutes: 5,
-            parallel: 2,
-            folders: Folders::Flat,
-            date_first: false,
-            notify: true,
-        });
-        assert!(archive.check_backup(&item).is_err());
-        archive.preferences.as_mut().unwrap().since = Some(1);
-        assert!(archive.check_backup(&item).is_ok());
-        item.kind = CaptureKind::Screenshot;
-        archive.preferences.as_mut().unwrap().kind = Some(CaptureKind::Clip);
-        assert!(archive.check_backup(&item).is_err());
-        item.kind = CaptureKind::Clip;
-        archive.preferences.as_mut().unwrap().since = Some(i64::MAX);
-        assert!(archive.check_backup(&item).is_err());
+        assert!(!prefs.covers(&item), "backup is off by default");
+        prefs.since = Some(1);
+        assert!(prefs.covers(&item));
+        item.state = Some("PendingUpload".into());
+        assert!(!prefs.covers(&item));
+        item.state = None;
+        prefs.kind = Some(CaptureKind::Screenshot);
+        assert!(!prefs.covers(&item));
+        prefs.kind = Some(CaptureKind::Clip);
+        assert!(prefs.covers(&item));
+        prefs.since = Some(i64::MAX);
+        assert!(!prefs.covers(&item));
+        prefs.since = Some(1);
+        item.uploaded_at = None;
+        assert!(!prefs.covers(&item), "no date to compare");
+    }
+
+    #[test]
+    fn reads_archives_from_older_versions() {
+        let json = r#"{"files":{"a":"/clips/a.mp4"},"identities":{},"preferences":{"since":5,"kind":"clip",
+            "minutes":1,"parallel":1,"folders":"gameMonth","dateFirst":true,"notify":false}}"#;
+        let archive: Archive = serde_json::from_str(json).unwrap();
+        let prefs = archive.preferences.clone().unwrap();
+        assert_eq!((prefs.since, prefs.minutes, prefs.notify), (Some(5), 1, false));
+        assert!(!prefs.restore_deleted);
+        assert_eq!(archive.files["a"], Path::new("/clips/a.mp4"));
+        let wild = Preferences {
+            minutes: 0,
+            parallel: 200,
+            ..prefs
+        };
+        let clean = wild.sanitize();
+        assert_eq!((clean.minutes, clean.parallel), (1, 4));
     }
 
     #[test]
@@ -454,15 +720,11 @@ mod tests {
         clip.title_name = "../Halo".into();
         clip.date = Some("2026-03-15T12:00:00Z".into());
         let prefs = Preferences {
-            since: None,
-            kind: None,
-            minutes: 5,
-            parallel: 2,
             folders: Folders::GameMonth,
             date_first: true,
-            notify: true,
+            ..Default::default()
         };
-        let (dir, stem) = destination(Path::new("root"), &clip, Some(&prefs));
+        let (dir, stem) = destination(Path::new("root"), &clip, &prefs);
         assert_eq!(dir, Path::new("root").join("___Halo").join("2026-03"));
         assert!(stem.starts_with("2026-03"));
         assert_eq!(safe_title("CON"), "_CON");
@@ -473,7 +735,7 @@ mod tests {
     fn names_are_safe_and_unique() {
         let clip = capture(CaptureKind::Clip);
         assert_eq!(
-            destination(Path::new("."), &clip, None).1,
+            destination(Path::new("."), &clip, &Preferences::default()).1,
             "Halo_ Infinite_Test abcdef12"
         );
         assert_eq!(extension(&clip, "https://x.invalid/a/b.MP4?sig=1"), "mp4");
@@ -484,38 +746,291 @@ mod tests {
         );
         let dir = crate::xbox::storage::temp_dir("dl");
         std::fs::write(dir.join("a.mp4"), b"").unwrap();
-        let pending = staged(&dir, "");
-        assert_eq!(pending.publish(|_| Ok(())).unwrap(), dir.join("a (2).mp4"));
+        let reserved = dir.join("a (2).mp4");
+        let placed = staged(&dir, "").place(|path| path == reserved).unwrap();
+        assert_eq!(placed.path, dir.join("a (3).mp4"));
     }
 
-    fn staged(root: &Path, folder: &str) -> PendingFile {
-        let temp = tempfile::NamedTempFile::new_in(root).unwrap();
-        std::fs::write(temp.path(), b"capture").unwrap();
-        PendingFile {
-            root: root.into(),
-            partial: temp.into_temp_path(),
-            folder: folder.into(),
-            stem: "a".into(),
-            ext: "mp4".into(),
-        }
+    /// Saves a capture the way a finished download does.
+    fn save(archive: &mut Archive, root: &Path, folder: &str, id: &str) -> PathBuf {
+        let placed = staged(root, folder).place(|_| false).unwrap();
+        archive.record(id.into(), &placed);
+        placed.keep();
+        archive.files[id].clone()
     }
 
     #[test]
-    fn offline_reuse_rejects_replaced_files_and_rolls_back_failed_recording() {
+    fn a_placed_file_stays_only_when_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let placed = staged(dir.path(), "game/month").place(|_| false).unwrap();
+        let path = placed.path.clone();
+        assert_eq!(path, dir.path().join("game/month/a.mp4"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"capture");
+        drop(placed);
+        assert!(!path.exists());
+        assert!(save(&mut Archive::default(), dir.path(), "game/month", "x").exists());
+        let left = |folder: &str| std::fs::read_dir(dir.path().join(folder)).unwrap().count();
+        assert_eq!((left(""), left("game/month")), (1, 1), "no partial files");
+        // A file that another program put there meanwhile isn't ours to remove.
+        let placed = staged(dir.path(), "").place(|_| false).unwrap();
+        let path = placed.path.clone();
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        drop(placed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn files_of_other_programs_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp4");
+        let theirs = || std::fs::write(&path, b"someone else's");
+        // Another program takes the name at the last moment.
+        let taken = |from: &Dir, name: &OsStr, to: &Dir, new: &str| {
+            theirs()?;
+            move_to_new_name(from, name, to, new)
+        };
+        let placed = staged(dir.path(), "").place_with(taken, |_| false).unwrap();
+        assert_eq!(placed.path, dir.path().join("a (2).mp4"));
+        drop(placed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        // Or it replaces the capture right away.
+        std::fs::remove_file(&path).unwrap();
+        let replaced = |from: &Dir, name: &OsStr, to: &Dir, new: &str| {
+            move_to_new_name(from, name, to, new)?;
+            std::fs::remove_file(&path)?;
+            theirs()
+        };
+        drop(staged(dir.path(), "").place_with(replaced, |_| false).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        // Even a file of the same size.
+        std::fs::remove_file(&path).unwrap();
+        let synced = |from: &Dir, name: &OsStr, to: &Dir, new: &str| {
+            let copy = dir.path().join("copy");
+            std::fs::write(&copy, b"another")?;
+            // Files that come from another computer keep their dates.
+            #[cfg(windows)]
+            std::fs::File::options()
+                .write(true)
+                .open(&copy)?
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+            move_to_new_name(from, name, to, new)?;
+            std::fs::rename(copy, &path)
+        };
+        drop(staged(dir.path(), "").place_with(synced, |_| false).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saves_on_drives_that_can_only_replace_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = || std::fs::read_dir(dir.path()).unwrap().count();
+        let unsupported = |_: &Dir, _: &OsStr, _: &Dir, _: &str| Err(std::io::ErrorKind::Unsupported.into());
+        for name in ["a.mp4", "a (2).mp4"] {
+            let placed = staged(dir.path(), "").place_with(unsupported, |_| false).unwrap();
+            assert_eq!(placed.path, dir.path().join(name));
+            assert_eq!(std::fs::read(&placed.path).unwrap(), b"capture");
+            placed.keep();
+        }
+        drop(staged(dir.path(), "").place_with(unsupported, |_| false).unwrap());
+        assert_eq!(left(), 2);
+        // Without the download, no empty file stays behind either.
+        let unplugged = |from: &Dir, name: &OsStr, _: &Dir, _: &str| {
+            from.remove_file(name)?;
+            Err(std::io::ErrorKind::Unsupported.into())
+        };
+        let file = staged(dir.path(), "");
+        assert!(file.place_with(unplugged, |_| false).is_err());
+        assert_eq!(left(), 2);
+    }
+
+    #[test]
+    fn a_download_that_disappears_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = staged(dir.path(), "");
+        std::fs::remove_file(file.partial.path.as_ref().unwrap()).unwrap();
+        assert!(file.place(|_| false).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remembers_which_folder_a_capture_was_saved_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("videos/greenroom");
+        std::fs::create_dir_all(&old).unwrap();
+        let mut archive = Archive::default();
+        save(&mut archive, &old, "halo", "id");
+        assert!(archive.saved_in("id", &old));
+        assert!(!archive.saved_in("id", &dir.path().join("videos")));
+        assert!(!archive.saved_in("unknown", &old));
+    }
+
+    #[test]
+    fn learns_where_older_versions_saved_their_files() {
+        let mut archive = Archive::default();
+        let [videos, backup] = ["/videos", "/videos/backup"].map(PathBuf::from);
+        for (id, file) in [
+            ("download", "/videos/a.mp4"),
+            ("backup", "/videos/backup/halo/b.mp4"),
+            ("earlier", "/clips/c.mp4"),
+        ] {
+            archive.files.insert(id.into(), file.into());
+        }
+        assert!(archive.learn_folders(&[videos.clone(), backup.clone()]));
+        assert!(archive.saved_in("download", &videos));
+        assert!(archive.saved_in("backup", &backup) && !archive.saved_in("backup", &videos));
+        assert!(archive.saved_in("earlier", Path::new("/clips")));
+        // Folders that are chosen later don't change that.
+        let learned = archive.folders.clone();
+        assert!(!archive.learn_folders(&["/videos/backup/halo".into()]));
+        assert!(archive.folders == learned);
+    }
+
+    #[test]
+    fn a_capture_that_was_saved_again_is_another_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut archive = Archive::default();
-        let path = staged(dir.path(), "game/month")
-            .publish(|path| archive.record("id".into(), path.into()))
-            .unwrap();
-        assert_eq!(archive.saved("id"), Some(&path));
-        std::fs::write(&path, b"replaced").unwrap();
-        assert!(archive.saved("id").is_none());
-        archive.retain_saved();
-        assert!(archive.files.is_empty());
-        assert!(staged(dir.path(), "game")
-            .publish(|_| Err(Error::Canceled))
-            .is_err());
-        assert!(!dir.path().join("game/a.mp4").exists());
+        let path = save(&mut archive, dir.path(), "", "id");
+        let before = archive.clone();
+        assert!(archive.agrees(&before, "id"));
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        assert_eq!(save(&mut archive, dir.path(), "", "id"), path);
+        assert!(!archive.agrees(&before, "id"));
+    }
+
+    /// Answers one request with a small video as soon as `ready` lets it.
+    fn media_server(ready: impl FnOnce() + Send + 'static) -> String {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mp4", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut request, _) = server.accept().unwrap();
+            let _ = request.read(&mut [0; 4096]);
+            ready();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nvideo";
+            let _ = request.write_all(answer);
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn asks_where_to_save_only_when_xbox_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = dir.path().join("drive");
+        let (root, client) = (drive.join("clips"), reqwest::Client::new());
+        let target = || {
+            let there = drive.is_dir().then(|| (root.clone(), Preferences::default()));
+            there.ok_or_else(|| Error::msg("The drive is gone."))
+        };
+        let mut clip = capture(CaptureKind::Clip);
+        clip.media = Some(media_server(|| {}));
+        std::fs::create_dir(&drive).unwrap();
+        let file = download(&client, &clip, target, |_, _| {}).await.unwrap();
+        let placed = file.place(|_| false).unwrap();
+        assert!(placed.path.starts_with(&root));
+        assert_eq!(std::fs::read(&placed.path).unwrap(), b"video");
+        drop(placed);
+        // The drive is disconnected while the request is on its way.
+        let unplugged = drive.clone();
+        clip.media = Some(media_server(move || std::fs::remove_dir_all(unplugged).unwrap()));
+        assert!(download(&client, &clip, target, |_, _| {}).await.is_err());
+        assert!(!drive.exists());
+        // Or right after the answer, so the file ends up somewhere else.
+        let asked = std::cell::Cell::new(false);
+        let target = || {
+            let there = !asked.replace(true);
+            there
+                .then(|| (root.clone(), Preferences::default()))
+                .ok_or_else(|| Error::msg("The drive is gone."))
+        };
+        clip.media = Some(media_server(|| {}));
+        assert!(download(&client, &clip, target, |_, _| {}).await.is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn tells_deleted_files_from_changed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::default();
+        let [same, changed, deleted] =
+            ["same", "changed", "deleted"].map(|id| save(&mut archive, dir.path(), "", id));
+        std::fs::write(&changed, b"edited in place").unwrap();
+        std::fs::remove_file(&deleted).unwrap();
+        let look = archive.look(None);
+        assert_eq!(look.present, BTreeMap::from([("same".into(), same)]));
+        assert_eq!(look.missing, HashSet::from(["deleted".into()]));
+        let look = archive.look(Some(&["deleted".into(), "unknown".into()]));
+        assert!(look.present.is_empty() && look.missing.len() == 1);
+    }
+
+    #[test]
+    fn a_recovered_history_learns_what_was_saved_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, mut meanwhile) = (Archive::default(), Archive::default());
+        save(&mut history, dir.path(), "", "old");
+        save(&mut meanwhile, dir.path(), "", "new");
+        history.absorb(&meanwhile);
+        assert_eq!(history.look(None).present.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remounted_drive_keeps_its_saved_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::default();
+        save(&mut archive, dir.path(), "", "id");
+        let identity = archive.identities.get_mut("id").unwrap();
+        identity.device += 1;
+        identity.inode += 1;
+        identity.modified += Duration::from_millis(1900);
+        assert_eq!(archive.look(None).present.len(), 1);
+        archive.identities.get_mut("id").unwrap().modified += Duration::from_secs(60);
+        let look = archive.look(None);
+        assert!(
+            look.present.is_empty() && look.missing.is_empty(),
+            "changed since"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_has_the_permissions_of_an_ordinary_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = dir.path().join("ordinary");
+        std::fs::write(&ordinary, b"").unwrap();
+        let saved = save(&mut Archive::default(), dir.path(), "", "id");
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode(&saved), mode(&ordinary));
+    }
+
+    #[test]
+    fn sweeps_only_its_own_abandoned_partials() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        for (name, age) in [
+            (".greenroom-abc.part", Some(old)),
+            (".greenroom-running.part", None),
+            ("holiday.part", Some(old)),
+            (".greenroom-notes.txt", Some(old)),
+        ] {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            if let Some(age) = age {
+                file.set_modified(age).unwrap();
+            }
+        }
+        sweep_partials(dir.path());
+        sweep_partials(&dir.path().join("missing"));
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [".greenroom-notes.txt", ".greenroom-running.part", "holiday.part"]
+        );
     }
 
     #[cfg(unix)]
@@ -524,7 +1039,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("game")).unwrap();
-        assert!(staged(root.path(), "game/month").publish(|_| Ok(())).is_err());
+        assert!(staged(root.path(), "game/month").place(|_| false).is_err());
         assert!(!outside.path().join("month").exists());
     }
 }

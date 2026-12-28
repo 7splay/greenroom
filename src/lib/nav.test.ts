@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { pickNext, type Box } from "./nav";
+import { describe, expect, it, vi } from "vitest";
+import { moveFocus, pickNext, type Box } from "./nav";
 
 const box = (left: number, top: number, width = 100, height = 100): Box => ({ left, top, width, height });
 
@@ -20,4 +20,22 @@ describe("pickNext", () => {
     const candidates = [box(110, 90), box(300, 0)];
     expect(pickNext(from, candidates, "right")).toBe(1);
   });
+});
+
+it("starts at the preferred control, but not while it is disabled", () => {
+  const control = (preferred: boolean) => ({
+    focus: vi.fn(),
+    hasAttribute: () => preferred,
+    getBoundingClientRect: () => box(0, 0),
+  });
+  const [signIn, quit] = [control(true), control(false)];
+  vi.stubGlobal("document", { querySelectorAll: () => [], activeElement: null });
+  vi.stubGlobal("getComputedStyle", () => ({ visibility: "visible" }));
+  const page = (enabled: unknown[]) =>
+    ({ querySelectorAll: () => enabled, querySelector: () => signIn }) as unknown as ParentNode;
+  expect(moveFocus("down", page([quit, signIn]))).toBe(true);
+  expect(signIn.focus).toHaveBeenCalledTimes(1);
+  expect(moveFocus("down", page([quit]))).toBe(true);
+  expect(quit.focus).toHaveBeenCalledTimes(1);
+  vi.unstubAllGlobals();
 });

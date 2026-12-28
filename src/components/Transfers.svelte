@@ -1,23 +1,23 @@
 <script lang="ts">
-  import { archive } from "../lib/archive.svelte";
+  import { archive, isActive } from "../lib/archive.svelte";
   import { formatDate, formatBytes, formatDuration } from "../lib/format";
   import { api, demoMode } from "../lib/api";
   import { app } from "../lib/state.svelte";
   import Icon from "./Icon.svelte";
   const jobs = $derived([...archive.jobs.values()]);
-  const active = $derived(jobs.filter((j) => ["running", "queued", "canceling"].includes(j.status)));
-  const finished = $derived(jobs.filter((j) => ["failed", "saved", "canceled"].includes(j.status)));
+  const active = $derived(jobs.filter(isActive));
+  const finished = $derived(jobs.filter((j) => !isActive(j)));
   const ordered = $derived([...active, ...finished.slice().reverse()]);
   const failed = $derived(finished.filter((j) => j.status === "failed").length);
   let expanded = $state(true);
   let limit = $state(5);
 </script>
 
-{#if jobs.length || archive.checkingHistory}
+{#if jobs.length || archive.status.collecting}
   <section aria-label="Capture downloads">
     <div class="line">
       <button class="btn ghost" aria-expanded={expanded} onclick={() => (expanded = !expanded)}>
-        <Icon name="download" size={17} /> Downloads · {archive.checkingHistory
+        <Icon name="download" size={17} /> Downloads · {archive.status.collecting
           ? "Checking history…"
           : active.length
             ? active.length + " remaining"
@@ -26,18 +26,10 @@
         <Icon name="chevron" size={15} />
       </button>
       <span class="space"></span>
-      {#if active.length || archive.checkingHistory}<button
-          class="btn ghost"
-          onclick={() => archive.cancelAll()}
-        >
+      {#if active.length || archive.status.collecting}<button class="btn ghost" onclick={archive.cancelAll}>
           Cancel all
         </button>{/if}
-      {#if finished.length}<button
-          class="btn ghost"
-          onclick={() => {
-            for (const job of finished) archive.jobs.delete(job.item.id);
-          }}
-        >
+      {#if finished.length}<button class="btn ghost" onclick={archive.clearFinished}>
           Clear finished
         </button>{/if}
     </div>
@@ -50,8 +42,7 @@
             <strong>{job.item.titleName}</strong> · {formatDate(job.item.date, true)}
             <div class="muted">
               {#if job.status === "running"}
-                {formatBytes(job.bytes)}{#if job.total}
-                  / {formatBytes(job.total)}{/if}
+                {formatBytes(job.bytes)}{job.total ? ` / ${formatBytes(job.total)}` : ""}
                 {#if job.rate > 0}
                   · {formatBytes(job.rate)}/s
                   {#if job.total && job.total > job.bytes}
@@ -62,19 +53,21 @@
                   max={job.total ?? 1}
                   aria-label="Download progress"
                 ></progress>
-              {:else if job.status === "failed"}{job.error}
+              {:else if job.status === "failed"}
+                {job.error}
+                {#if job.automatic}Greenroom will try again later.{/if}
+              {:else if job.status === "queued" && archive.status.offline}
+                Waiting for the connection…
               {:else}{job.status.charAt(0).toUpperCase() + job.status.slice(1)}{/if}
             </div>
           </div>
-          {#if job.status === "saved" && path}
+          {#if isActive(job)}
+            <button class="btn" onclick={() => archive.cancel(job.item.id)}>Cancel</button>
+          {:else if job.status !== "saved"}
+            <button class="btn" onclick={() => archive.retry(job.item.id)}>Retry</button>
+          {:else if path}
             <button class="btn" onclick={() => api.reveal(path).catch((e) => app.fail(e))}>
               {demoMode ? "Export sample" : "Show in folder"}
-            </button>
-          {:else if job.status === "failed" || job.status === "canceled"}
-            <button class="btn" onclick={() => archive.enqueue(job.item, job.automatic)}>Retry</button>
-          {:else}
-            <button class="btn" disabled={job.status === "canceling"} onclick={() => archive.cancel(job)}>
-              Cancel
             </button>
           {/if}
         </div>

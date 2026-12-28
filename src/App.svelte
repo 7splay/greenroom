@@ -3,7 +3,7 @@
   import { archive } from "./lib/archive.svelte";
   import { autoRefresh } from "./lib/auto-refresh";
   import { updates } from "./lib/updates.svelte";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import Banners from "./components/Banners.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import Logo from "./components/Logo.svelte";
@@ -92,7 +92,7 @@
   }
 
   $effect(() => {
-    if (app.account) void archive.init();
+    if (app.account) untrack(() => void archive.init());
   });
 
   onMount(() => {

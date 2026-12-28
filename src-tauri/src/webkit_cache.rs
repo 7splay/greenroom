@@ -19,10 +19,11 @@ const CACHE_DIR_NAMES: &[&str] = &[
 
 /// If `version` differs from the last run, delete known webview cache folders under each root.
 /// Tokens, device key and config are never touched (they live as files, not these dirs).
-pub fn clear_on_upgrade(store: &Store, version: &str, extra_roots: &[&Path]) {
+/// Returns whether this is the first run of `version`.
+pub fn clear_on_upgrade(store: &Store, version: &str, extra_roots: &[&Path]) -> bool {
     let mut config = Config::load(store);
     if config.ui_version.as_deref() == Some(version) {
-        return;
+        return false;
     }
     let mut roots: Vec<&Path> = vec![store.dir()];
     roots.extend(extra_roots.iter().copied());
@@ -39,6 +40,7 @@ pub fn clear_on_upgrade(store: &Store, version: &str, extra_roots: &[&Path]) {
     if let Err(error) = store.save(CONFIG_FILE, &config) {
         log::write(format!("webview cache: could not save uiVersion ({error})"));
     }
+    true
 }
 
 fn clear_under(root: &Path) -> usize {
@@ -74,7 +76,7 @@ mod tests {
         fs::write(dir.join("tokens.json"), b"{}").unwrap();
         fs::create_dir_all(dir.join("keep-me")).unwrap();
 
-        clear_on_upgrade(&store, "0.1.0", &[]);
+        assert!(clear_on_upgrade(&store, "0.1.0", &[]));
         assert!(!dir.join("WebKitCache").exists());
         assert!(!dir.join("webkitgtk").exists());
         assert!(dir.join("tokens.json").exists());
@@ -84,7 +86,7 @@ mod tests {
         assert_eq!(config.ui_version.as_deref(), Some("0.1.0"));
 
         fs::create_dir_all(dir.join("WebKitCache")).unwrap();
-        clear_on_upgrade(&store, "0.1.0", &[]);
+        assert!(!clear_on_upgrade(&store, "0.1.0", &[]));
         // Same version: leave the new cache alone.
         assert!(dir.join("WebKitCache").exists());
     }

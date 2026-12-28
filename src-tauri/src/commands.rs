@@ -1,9 +1,11 @@
 //! Tauri commands: thin wrappers around [`XboxService`].
 
-use crate::config::{Config, BACKUP_FOLDER_FILE, CONFIG_FILE};
-use crate::downloads;
+use crate::background;
+use crate::config::SharedConfig;
+use crate::downloads::{self, blocking, Preferences};
 use crate::keymap::{KeymapData, KEYMAP_FILE};
 use crate::stream;
+use crate::transfers::{Event, Live, Selection, Transfers};
 use crate::xbox::captures::{Capture, CaptureChunk, CaptureKind, PageCursor};
 use crate::xbox::consoles::Console;
 use crate::xbox::games::{Achievement, Game, TitleDetail};
@@ -11,8 +13,9 @@ use crate::xbox::profile::Profile;
 use crate::xbox::remote::{CommandSent, InstallEvent, InstalledApp, OperationStatus};
 use crate::xbox::service::{Account, XboxService};
 use crate::xbox::{log, xal, Error, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
@@ -21,119 +24,35 @@ use tokio::sync::oneshot;
 
 const LOGIN_LABEL: &str = "login";
 
-struct Registration {
-    transfer_id: String,
-    owner: Arc<()>,
-    cancel: Option<oneshot::Sender<()>>,
-}
-
-#[derive(Default)]
-struct TransferState {
-    active: std::collections::HashMap<String, Registration>,
-}
-
-impl TransferState {
-    fn register(&mut self, id: &str, transfer_id: String) -> Result<(Arc<()>, oneshot::Receiver<()>)> {
-        if self.active.contains_key(id) {
-            return Err(Error::msg("Already downloading this capture."));
-        }
-        let owner = Arc::new(());
-        let (tx, rx) = oneshot::channel();
-        self.active.insert(
-            id.to_owned(),
-            Registration {
-                transfer_id,
-                owner: owner.clone(),
-                cancel: Some(tx),
-            },
-        );
-        Ok((owner, rx))
-    }
-
-    fn cancel(&mut self, id: &str, transfer_id: &str) {
-        if let Some(tx) = self
-            .active
-            .get_mut(id)
-            .filter(|entry| entry.transfer_id == transfer_id)
-            .and_then(|entry| entry.cancel.take())
-        {
-            let _ = tx.send(());
-        }
-    }
-
-    fn finish(&mut self, id: &str, owner: &Arc<()>) -> bool {
-        if !self
-            .active
-            .get(id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.owner, owner))
-        {
-            return false;
-        }
-        self.active.remove(id).is_some_and(|entry| entry.cancel.is_some())
-    }
-}
-
-#[cfg(test)]
-mod transfer_tests {
-    use super::*;
-    #[test]
-    fn old_completion_cannot_remove_replacement_or_commit_after_cancel() {
-        let mut state = TransferState::default();
-        let (old, mut rx) = state.register("clip", "old".into()).unwrap();
-        assert!(state.register("clip", "duplicate".into()).is_err());
-        state.active.clear();
-        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
-        let (new, mut rx) = state.register("clip", "new".into()).unwrap();
-        assert!(!state.finish("clip", &old));
-        state.cancel("clip", "old");
-        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
-        state.cancel("clip", "new");
-        assert!(rx.try_recv().is_ok());
-        assert!(!state.finish("clip", &new));
-        let (last, _rx) = state.register("clip", "last".into()).unwrap();
-        assert!(state.finish("clip", &last));
-    }
-}
-
-type Transfers = tokio::sync::Mutex<TransferState>;
 pub struct AppState {
-    transfers: Transfers,
     pub service: Arc<XboxService>,
-    pub config: Mutex<Config>,
+    pub transfers: Arc<Transfers<Live>>,
+    pub config: Arc<SharedConfig>,
     pub keymap: Mutex<KeymapData>,
     login: Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
 impl AppState {
-    pub fn new(service: XboxService) -> Self {
-        let config = Config::load(service.store());
+    /// `downloads` is the system Downloads folder; `report` hears about every download update.
+    pub fn new(
+        service: XboxService,
+        downloads: PathBuf,
+        report: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Self {
+        let config = Arc::new(SharedConfig::load(service.store().clone(), downloads));
         let keymap = KeymapData::load(service.store());
+        let service = Arc::new(service);
+        let live = Live {
+            service: service.clone(),
+            config: config.clone(),
+        };
         Self {
-            service: Arc::new(service),
-            transfers: Transfers::default(),
-            config: Mutex::new(config),
+            service,
+            transfers: Transfers::new(live, report),
+            config,
             keymap: Mutex::new(keymap),
             login: Mutex::new(None),
         }
-    }
-
-    pub fn config(&self) -> Config {
-        self.config.lock().map(|c| c.clone()).unwrap_or_default()
-    }
-
-    fn save_backup_folder(&self, folder: Option<String>) -> Result<()> {
-        let mut slot = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        self.service.store().save(BACKUP_FOLDER_FILE, &folder)?;
-        slot.backup_directory = folder;
-        Ok(())
-    }
-
-    pub fn save_config(&self, mut config: Config) -> Result<()> {
-        let mut slot = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        config.backup_directory.clone_from(&slot.backup_directory);
-        self.service.store().save(CONFIG_FILE, &config)?;
-        *slot = config;
-        Ok(())
     }
 
     pub fn keymap(&self) -> KeymapData {
@@ -163,8 +82,36 @@ pub fn deliver_login(app: &AppHandle, outcome: Result<String>) {
     }
 }
 
+/// The window that asked for the account was closed, so nobody would hear about it.
+pub fn abandon_sign_in(app: &AppHandle) {
+    deliver_login(app, Err(Error::Canceled));
+    let app = app.clone();
+    // Also while the login page isn't there yet, or has just been left.
+    tauri::async_runtime::spawn(async move {
+        app.state::<AppState>().service.cancel_sign_in().await;
+    });
+}
+
 fn is_redirect(url: &url::Url) -> bool {
     url.scheme().eq_ignore_ascii_case(xal::REDIRECT_SCHEME)
+}
+
+/// Clears cookies and other traces of the last account. This needs the window and goes on after it
+/// returns, so nobody knows whether it gets done before Greenroom quits. That's why `sign_in` does
+/// it again.
+fn clear_browsing_data(app: &AppHandle) -> bool {
+    let main = app.get_webview_window("main");
+    // Clearing doesn't tell whether the window was still there, but asking for its address does.
+    let clearing = main.is_some_and(|main| main.clear_all_browsing_data().is_ok() && main.url().is_ok());
+    log::write(format!("browsing data: clearing={clearing}"));
+    clearing
+}
+
+fn remember_browsing_data(state: &AppState, left: bool) {
+    let saved = state.config.update(|config| config.browsing_data_left = left);
+    if saved.is_err() {
+        log::write("browsing data: could not save whether some is left");
+    }
 }
 
 /// Opens the Microsoft login page in its own window (with no Tauri capabilities) and waits for
@@ -178,12 +125,15 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
         let _ = existing.set_focus();
         return Err(Error::msg("A sign-in window is already open."));
     }
-    let url = state.service.begin_sign_in().await?;
+    if state.config.get().browsing_data_left && !clear_browsing_data(&app) {
+        return Err(Error::msg("Couldn't clear the last account's data. Try again."));
+    }
     let (sender, receiver) = oneshot::channel();
     *state
         .login
         .lock()
         .map_err(|_| Error::msg("Sign-in state is unavailable."))? = Some(sender);
+    let url = state.service.begin_sign_in().await?;
 
     let handle = app.clone();
     let window = WebviewWindowBuilder::new(&app, LOGIN_LABEL, WebviewUrl::External(url.clone()))
@@ -217,6 +167,10 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
         Ok(redirect) => {
             let account = state.service.complete_sign_in(&redirect).await?;
             log::write("sign-in complete");
+            remember_browsing_data(&state, false);
+            if let Err(error) = state.transfers.start().await {
+                log::write(format!("backup: could not start ({error})"));
+            }
             Ok(account)
         }
         Err(error) => {
@@ -239,19 +193,18 @@ pub async fn account(state: State<'_, AppState>) -> Result<Option<Account>> {
 
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
-    let signed_out = {
-        let mut transfers = state.transfers.lock().await;
-        transfers.active.clear();
-        state.service.sign_out().await
-    };
     for (label, window) in app.webview_windows() {
         if label.starts_with("stream-") {
             let _ = window.close();
         }
     }
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.clear_all_browsing_data();
-    }
+    remember_browsing_data(&state, true);
+    clear_browsing_data(&app);
+    // Stop first, so no download complains about the missing account.
+    state.transfers.stop();
+    let signed_out = state.service.sign_out().await;
+    // Something may have started them again in between.
+    state.transfers.stop();
     signed_out
 }
 
@@ -262,10 +215,20 @@ pub async fn capture_page(
     kind: CaptureKind,
     cursor: Option<PageCursor>,
 ) -> Result<CaptureChunk> {
-    state
+    // The UI refreshes both kinds together, so one of them is enough to look at the files.
+    let refreshing = cursor.is_none() && kind == CaptureKind::Clip;
+    let session = state.service.capture_session().await?;
+    let page = state
         .service
-        .capture_page(kind, &cursor.unwrap_or_default())
-        .await
+        .capture_page(session, kind, &cursor.unwrap_or_default())
+        .await?;
+    state.transfers.observe(session, &page.items);
+    if refreshing {
+        let transfers = state.transfers.clone();
+        // The page doesn't wait for this, because the drive may be slow.
+        tauri::async_runtime::spawn(async move { transfers.refresh_files_if_idle().await });
+    }
+    Ok(page)
 }
 
 #[derive(serde::Serialize)]
@@ -288,12 +251,14 @@ pub async fn delete_captures(state: State<'_, AppState>, captures: Vec<Capture>)
     if captures.len() > 200 {
         return Err(Error::msg("Delete at most 200 captures at a time."));
     }
+    // Someone else may sign in before all of them are deleted.
+    let session = state.service.capture_session().await?;
     let mut outcome = DeleteOutcome {
         deleted: Vec::new(),
         failed: Vec::new(),
     };
     for capture in captures {
-        match state.service.delete_capture(&capture).await {
+        match state.service.delete_capture(session, &capture).await {
             Ok(()) => outcome.deleted.push(capture.id),
             Err(error @ (Error::SignInRequired(_) | Error::Canceled)) => return Err(error),
             Err(error) => outcome.failed.push(DeleteFailure {
@@ -307,6 +272,7 @@ pub async fn delete_captures(state: State<'_, AppState>, captures: Vec<Capture>)
         outcome.deleted.len(),
         outcome.failed.len()
     ));
+    state.transfers.forget(&outcome.deleted).await;
     Ok(outcome)
 }
 
@@ -327,36 +293,63 @@ pub async fn fresh_capture(state: State<'_, AppState>, capture: Capture) -> Resu
     state.service.fresh_capture(&capture).await
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Downloaded {
-    pub path: String,
-    pub capture: Capture,
+/// Streams downloads and backup status to the window, starting with everything known so far.
+#[tauri::command]
+pub async fn watch_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updates: Channel<Event>,
+) -> Result<()> {
+    let number = background::expect_watcher(&app);
+    let started = state.transfers.start().await;
+    state
+        .transfers
+        .watch(|snapshot| background::attach(&app, number, updates, snapshot));
+    state.transfers.refresh_files().await;
+    started
 }
 
-async fn archive_name(state: &AppState) -> Result<String> {
-    let account = state.service.account().await.ok_or(Error::Canceled)?;
-    if account.xuid.is_empty() || !account.xuid.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(Error::Canceled);
-    }
-    Ok(format!("captures-{}.json", account.xuid))
+/// Queues captures for download. Progress and results arrive through `watch_downloads`.
+#[tauri::command]
+pub async fn save_captures(state: State<'_, AppState>, captures: Vec<Capture>) -> Result<()> {
+    state.transfers.save(captures).await
+}
+
+/// Queues every capture that matches a selection, including pages the UI hasn't loaded.
+#[tauri::command]
+pub async fn save_matching(state: State<'_, AppState>, selection: Selection) -> Result<usize> {
+    state.transfers.save_matching(selection).await
 }
 
 #[tauri::command]
-pub async fn capture_archive(
-    state: State<'_, AppState>,
-    preferences: Option<downloads::Preferences>,
-) -> Result<downloads::Archive> {
-    let name = archive_name(&state).await?;
-    let _guard = state.transfers.lock().await;
-    let store = state.service.store();
-    let mut archive = downloads::Archive::read(store, &name)?;
-    archive.retain_saved();
-    if let Some(prefs) = preferences {
-        archive.preferences = Some(prefs);
-        store.save(&name, &archive)?;
-    }
-    Ok(archive)
+pub async fn retry_download(state: State<'_, AppState>, id: String) -> Result<()> {
+    state.transfers.retry(&id).await;
+    Ok(())
+}
+
+/// Cancels one download, or all of them without an id.
+#[tauri::command]
+pub async fn cancel_downloads(state: State<'_, AppState>, id: Option<String>) -> Result<()> {
+    state.transfers.cancel(id).await;
+    Ok(())
+}
+
+/// Clears finished downloads from the list. Files stay.
+#[tauri::command]
+pub async fn clear_downloads(state: State<'_, AppState>) -> Result<()> {
+    state.transfers.clear().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn configure_backup(state: State<'_, AppState>, preferences: Preferences) -> Result<()> {
+    state.transfers.configure(preferences).await
+}
+
+#[tauri::command]
+pub async fn back_up_now(state: State<'_, AppState>) -> Result<()> {
+    state.transfers.back_up_now();
+    Ok(())
 }
 
 #[tauri::command]
@@ -378,119 +371,38 @@ pub async fn copy_screenshot(app: AppHandle, state: State<'_, AppState>, capture
         .await
 }
 
-#[tauri::command]
-pub async fn cancel_capture(state: State<'_, AppState>, id: String, transfer_id: String) -> Result<()> {
-    state.transfers.lock().await.cancel(&id, &transfer_id);
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn download_capture(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    capture: Capture,
-    automatic: Option<bool>,
-    transfer_id: String,
-    progress: tauri::ipc::Channel<(u64, Option<u64>)>,
-) -> Result<Downloaded> {
-    let id = capture.id.clone();
-    let (owner, rx) = state.transfers.lock().await.register(&id, transfer_id)?;
-    let automatic = automatic.unwrap_or_default();
-    let store = state.service.store();
-    let fallback = app.path().download_dir().ok();
-    enum Save {
-        Existing(PathBuf),
-        Pending(downloads::PendingFile, bool),
-    }
-    let transfer = async {
-        let session = state.service.capture_session().await?;
-        let name = archive_name(&state).await?;
-        let archive = {
-            let _guard = state.transfers.lock().await;
-            match downloads::Archive::read(store, &name) {
-                Ok(archive) => Some(archive),
-                Err(error) if automatic => return Err(error),
-                Err(_) => {
-                    log::write("manual download: archive unavailable, preserving original file");
-                    None
-                }
-            }
-        };
-        let saved = archive.as_ref().and_then(|a| a.saved(&id)).cloned();
-        if !automatic {
-            if let Some(path) = saved {
-                return Ok((Save::Existing(path), capture, name, session));
-            }
-        }
-        let fresh = state.service.fresh_capture(&capture).await?;
-        let mut config = state.config();
-        if automatic {
-            archive.as_ref().ok_or(Error::Canceled)?.check_backup(&fresh)?;
-            if let Some(path) = saved {
-                return Ok((Save::Existing(path), fresh, name, session));
-            }
-            if let Some(folder) = store
-                .load::<Option<String>>(BACKUP_FOLDER_FILE)
-                .map_err(|_| Error::msg("Choose a backup folder again before resuming backups."))?
-            {
-                config.backup_directory = folder;
-            }
-        }
-        let dir = config.capture_dir(automatic, fallback.clone());
-        let pending = downloads::download(
-            state.service.http().client(),
-            &fresh,
-            &dir,
-            archive.as_ref().and_then(|a| a.preferences.as_ref()),
-            &progress,
-        )
-        .await?;
-        Ok((Save::Pending(pending, archive.is_some()), fresh, name, session))
-    };
-    let result = tokio::select! {biased; _=rx=>Err(Error::Canceled),result=transfer=>result};
-    let mut transfers = state.transfers.lock().await;
-    if !transfers.finish(&id, &owner) {
-        return Err(Error::Canceled);
-    }
-    let (save, fresh, name, session) = result?;
-    // Serialize publication with account changes, folder changes and archive updates.
-    let path = state
-        .service
-        .in_capture_session(session, || {
-            let (pending, record) = match save {
-                Save::Existing(path) => return Ok(path),
-                Save::Pending(pending, record) => (pending, record),
-            };
-            let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
-            if automatic && config.capture_dir(true, fallback) != pending.root {
-                return Err(Error::Canceled);
-            }
-            let mut archive = record
-                .then(|| downloads::Archive::read(store, &name))
-                .transpose()?;
-            if automatic {
-                archive.as_ref().ok_or(Error::Canceled)?.check_backup(&fresh)?;
-            }
-            pending.publish(|path| {
-                if let Some(archive) = archive.as_mut() {
-                    archive.record(id, path.to_owned())?;
-                    store.save(&name, archive)?;
-                }
-                Ok(())
-            })
-        })
-        .await?;
-    Ok(Downloaded {
-        path: path.to_string_lossy().into_owned(),
-        capture: fresh,
-    })
-}
-
 /// Shows a downloaded file in Finder or the Linux file manager.
 #[tauri::command]
-pub fn reveal_path(app: AppHandle, path: String) -> Result<()> {
+pub async fn reveal_path(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<()> {
+    if !blocking(|| Path::new(&path).exists()) {
+        state.transfers.refresh_files().await;
+        return Err(Error::msg(
+            "The file isn't there any more. It may have been moved or deleted.",
+        ));
+    }
     app.opener()
         .reveal_item_in_dir(&path)
+        .map_err(|_| Error::msg("Could not open the folder."))
+}
+
+/// Opens the backup or download folder. Without a choice, the one that fills up by itself.
+#[tauri::command]
+pub async fn open_captures_folder(app: AppHandle, backup: Option<bool>) -> Result<()> {
+    blocking(|| open_folder(&app, backup))
+}
+
+pub fn open_folder(app: &AppHandle, backup: Option<bool>) -> Result<()> {
+    let state = app.state::<AppState>();
+    let backup = backup.unwrap_or_else(|| state.transfers.overview().backing_up);
+    let folder = state.config.folder(backup)?;
+    // Nothing may have been saved yet.
+    if !state.config.available(&folder, backup) || std::fs::create_dir_all(&folder).is_err() {
+        return Err(Error::msg(
+            "The folder isn't available. Reconnect its drive, or choose a folder in Settings.",
+        ));
+    }
+    app.opener()
+        .open_path(folder.to_string_lossy(), None::<&str>)
         .map_err(|_| Error::msg("Could not open the folder."))
 }
 
@@ -507,7 +419,7 @@ fn parse_game_pass_tier(tier: &str) -> Result<crate::xbox::gamepass::GamePassTie
 /// Product ids for one Game Pass tier (fast SIGLS count; no product art yet).
 #[tauri::command]
 pub async fn game_pass_ids(state: State<'_, AppState>, tier: String) -> Result<Vec<String>> {
-    let market = state.config().store_market();
+    let market = state.config.get().store_market();
     state
         .service
         .game_pass_ids(parse_game_pass_tier(&tier)?, market)
@@ -519,28 +431,28 @@ pub async fn game_pass_dates(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<crate::xbox::gamepass::GamePassIndex> {
-    let market = state.config().store_market();
+    let market = state.config.get().store_market();
     state.service.game_pass_dates(&ids, market).await
 }
 
 /// Hydrate a page of Game Pass product ids into library rows.
 #[tauri::command]
 pub async fn game_pass_products(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<Game>> {
-    let market = state.config().store_market();
+    let market = state.config.get().store_market();
     state.service.game_pass_products(&ids, market).await
 }
 
 /// Microsoft Store search: returns installable games (product id) for any title name.
 #[tauri::command]
 pub async fn search_store(state: State<'_, AppState>, query: String) -> Result<Vec<Game>> {
-    let market = state.config().store_market();
+    let market = state.config.get().store_market();
     state.service.search_store(&query, market).await
 }
 
 /// Opens a product's Microsoft / Xbox Store page in the default browser for the configured market.
 #[tauri::command]
 pub fn open_store_page(app: AppHandle, state: State<'_, AppState>, product_id: String) -> Result<()> {
-    let market = state.config().store_market();
+    let market = state.config.get().store_market();
     let url = crate::xbox::gamepass::store_page_url(&product_id, market)
         .ok_or_else(|| Error::msg("This game has no Microsoft Store page."))?;
     app.opener()
@@ -581,20 +493,22 @@ pub struct Settings {
     pub backup_directory: Option<String>,
     pub data_directory: String,
     pub store_market: String,
+    pub background: bool,
+    pub autostart: bool,
 }
 
 fn settings_of(app: &AppHandle, state: &AppState) -> Settings {
-    let config = state.config();
+    let config = state.config.get();
+    let downloads = state.config.folder(false).unwrap_or_default();
     Settings {
         version: app.package_info().version.to_string(),
-        download_directory: config
-            .download_dir(app.path().download_dir().ok())
-            .to_string_lossy()
-            .into_owned(),
+        download_directory: downloads.to_string_lossy().into_owned(),
         custom_download_directory: config.download_directory.is_some(),
         backup_directory: config.backup_directory.clone(),
         data_directory: state.service.store().dir().to_string_lossy().into_owned(),
         store_market: config.store_market().to_string(),
+        background: config.background,
+        autostart: background::starts_at_login(app),
     }
 }
 
@@ -617,8 +531,8 @@ pub async fn choose_download_directory(
     } else {
         "Download folder"
     });
-    if let Ok(current) = app.path().download_dir() {
-        dialog = dialog.set_directory(state.config().capture_dir(backup, Some(current)));
+    if let Ok(current) = state.config.folder(backup) {
+        dialog = dialog.set_directory(current);
     }
     dialog.pick_folder(move |folder| {
         let _ = tx.send(folder);
@@ -629,30 +543,21 @@ pub async fn choose_download_directory(
     let path = folder
         .into_path()
         .map_err(|_| Error::msg("That folder can't be used."))?;
-    let mut config = state.config();
-    let selected = Some(path.to_string_lossy().into_owned());
-    if backup {
-        state.save_backup_folder(selected)?;
-    } else {
-        config.download_directory = selected;
-        state.save_config(config)?;
+    if blocking(|| state.config.choose_folder(backup, Some(&path)))? {
+        state.transfers.folder_changed();
     }
     log::write("settings: download folder changed");
     Ok(Some(settings_of(&app, &state)))
 }
 
 #[tauri::command]
-pub fn reset_download_directory(
+pub async fn reset_download_directory(
     backup: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Settings> {
-    let mut config = state.config();
-    if backup.unwrap_or_default() {
-        state.save_backup_folder(None)?;
-    } else {
-        config.download_directory = None;
-        state.save_config(config)?;
+    if blocking(|| state.config.choose_folder(backup.unwrap_or_default(), None))? {
+        state.transfers.folder_changed();
     }
     log::write("settings: download folder reset");
     Ok(settings_of(&app, &state))
@@ -662,11 +567,37 @@ pub fn reset_download_directory(
 pub fn set_store_market(app: AppHandle, state: State<'_, AppState>, market: String) -> Result<Settings> {
     let valid = crate::xbox::gamepass::valid_market(&market)
         .ok_or_else(|| Error::msg("Unsupported Store region."))?;
-    let mut config = state.config();
-    config.store_market = Some(valid.to_string());
-    state.save_config(config)?;
+    state
+        .config
+        .update(|config| config.store_market = Some(valid.to_string()))?;
     log::write(format!("settings: store market set to {valid}"));
     Ok(settings_of(&app, &state))
+}
+
+/// Keeps Greenroom running with a tray icon when its window is closed.
+#[tauri::command]
+pub async fn set_background(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<Settings> {
+    // Starting at login only makes sense together with this.
+    if !enabled && background::starts_at_login(&app) {
+        background::start_at_login(&app, false)?;
+    }
+    state.config.update(|config| config.background = enabled)?;
+    background::update_tray(&app);
+    log::write(format!("settings: background {enabled}"));
+    Ok(settings_of(&app, &state))
+}
+
+#[tauri::command]
+pub async fn set_autostart(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<Settings> {
+    background::start_at_login(&app, enabled)?;
+    log::write(format!("settings: start at login {enabled}"));
+    Ok(settings_of(&app, &state))
+}
+
+/// Quits even when Greenroom would keep running without its window.
+#[tauri::command]
+pub fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]

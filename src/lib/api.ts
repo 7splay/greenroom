@@ -41,8 +41,50 @@ export type BackupPreferences = {
   folders: "flat" | "game" | "month" | "gameMonth";
   dateFirst: boolean;
   notify: boolean;
+  /** Save a capture again when its file was deleted or moved. */
+  restoreDeleted: boolean;
 };
-export type Archive = { files: Record<string, string>; preferences: BackupPreferences | null };
+export type DownloadJob = {
+  item: Capture;
+  /** Queued by capture backup rather than by the user. */
+  automatic: boolean;
+  status: "queued" | "running" | "failed" | "canceled" | "saved";
+  bytes: number;
+  total: number | null;
+  /** Average bytes per second. */
+  rate: number;
+  error: string | null;
+};
+export type BackupStatus = {
+  /** The account's download history is loaded. */
+  ready: boolean;
+  /** The history can't be read: downloads work, backups don't. */
+  manualOnly: boolean;
+  preferences: BackupPreferences;
+  checking: boolean;
+  /** Looking through older pages for "Download selected". */
+  collecting: boolean;
+  /** Downloads wait for the connection to come back. */
+  offline: boolean;
+  lastCheck: number | null;
+  /** Why the last check failed. */
+  problem: string | null;
+};
+/** Updates from the download service, which runs with or without a window. */
+export type DownloadEvent =
+  | { type: "snapshot"; jobs: DownloadJob[]; files: Record<string, string>; status: BackupStatus }
+  | { type: "jobs"; jobs: DownloadJob[] }
+  | { type: "progress"; id: string; bytes: number; total: number | null; rate: number }
+  | { type: "removed"; ids: string[] }
+  | { type: "files"; files: Record<string, string | null> }
+  | { type: "status"; status: BackupStatus }
+  | { type: "notice"; kind: "saved" | "failed" | "signInRequired"; text: string };
+export type CaptureSelection = {
+  kind: CaptureKind | null;
+  game: string | null;
+  titleId?: string;
+  excluded: string[];
+};
 export type CaptureChunk = { items: Capture[]; next: PageCursor | null };
 export type DeleteOutcome = { deleted: string[]; failed: Array<{ id: string; message: string }> };
 
@@ -161,6 +203,9 @@ export type Settings = {
   backupDirectory: string | null;
   dataDirectory: string;
   storeMarket: string;
+  /** Closing the window leaves Greenroom running. */
+  background: boolean;
+  autostart: boolean;
 };
 
 /** Errors from Rust commands: `{ kind, message }`. */
@@ -197,27 +242,21 @@ export const api = {
   installApp: (deviceId: string, productId: string) =>
     invoke<CommandSent>("install_app", { deviceId, productId }),
   freshCapture: (capture: Capture) => invoke<Capture>("fresh_capture", { capture }),
-  archive: (preferences?: BackupPreferences) => invoke<Archive>("capture_archive", { preferences }),
+  watchDownloads: (listen: (event: DownloadEvent) => void) =>
+    invoke<void>("watch_downloads", { updates: demoMode ? listen : new Channel(listen) }),
+  saveCaptures: (captures: Capture[]) => invoke<void>("save_captures", { captures }),
+  /** Returns how many captures were queued. */
+  saveMatching: (selection: CaptureSelection) => invoke<number>("save_matching", { selection }),
+  retryDownload: (id: string) => invoke<void>("retry_download", { id }),
+  /** Cancels one download, or all of them. */
+  cancelDownloads: (id?: string) => invoke<void>("cancel_downloads", { id }),
+  clearDownloads: () => invoke<void>("clear_downloads"),
+  configureBackup: (preferences: BackupPreferences) => invoke<void>("configure_backup", { preferences }),
+  backUpNow: () => invoke<void>("back_up_now"),
   copyScreenshot: (capture: Capture) => invoke<void>("copy_screenshot", { capture }),
-  cancelCapture: (id: string, transferId = id) => invoke<void>("cancel_capture", { id, transferId }),
-  downloadCapture: (
-    capture: Capture,
-    report: (bytes: number, total: number | null) => void,
-    automatic = false,
-    transferId = capture.id,
-  ) => {
-    if (demoMode)
-      return invoke<{ path: string; capture: Capture }>("download_capture", { capture, report, transferId });
-    const progress = new Channel<[number, number | null]>();
-    progress.onmessage = ([bytes, total]) => report(bytes, total);
-    return invoke<{ path: string; capture: Capture }>("download_capture", {
-      capture,
-      progress,
-      automatic,
-      transferId,
-    });
-  },
   reveal: (path: string) => invoke<void>("reveal_path", { path }),
+  /** The backup or download folder; without a choice, the one that new captures go to. */
+  openCapturesFolder: (backup?: boolean) => invoke<void>("open_captures_folder", { backup }),
   listGames: () => invoke<Game[]>("list_games"),
   gamePassIds: (tier: "essential" | "premium" | "ultimate") => invoke<string[]>("game_pass_ids", { tier }),
   gamePassDates: (ids: string[]) =>
@@ -239,6 +278,9 @@ export const api = {
   chooseDownloadDirectory: () => invoke<Settings | null>("choose_download_directory"),
   resetDownloadDirectory: () => invoke<Settings>("reset_download_directory"),
   setStoreMarket: (market: string) => invoke<Settings>("set_store_market", { market }),
+  setBackground: (enabled: boolean) => invoke<Settings>("set_background", { enabled }),
+  setAutostart: (enabled: boolean) => invoke<Settings>("set_autostart", { enabled }),
+  quit: () => invoke<void>("quit"),
   revealLog: () => invoke<void>("reveal_log"),
   copyRedactedLog: () => invoke<number>("copy_redacted_log"),
   log: (line: string) => invoke<void>("log_ui", { line }).catch(() => undefined),
