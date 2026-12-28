@@ -1050,14 +1050,14 @@ impl<B: Backend> Transfers<B> {
             return;
         }
         let mut found = blocking(|| archive.look(ids));
-        if !restore {
+        // Only the backup folder is kept complete.
+        let folder = self.backend.folder(true).ok().filter(|_| restore);
+        found
+            .missing
+            .retain(|id| folder.as_ref().is_some_and(|folder| archive.saved_in(id, folder)));
+        // Without its drive, all of it looks deleted.
+        if !found.missing.is_empty() && self.require_folder(true).ok() != folder {
             found.missing.clear();
-        } else if !found.missing.is_empty() {
-            // Only the backup folder is kept complete. Without its drive, all of it looks deleted.
-            let folder = self.require_folder(true).ok();
-            found
-                .missing
-                .retain(|id| folder.as_ref().is_some_and(|folder| archive.saved_in(id, folder)));
         }
         if let Ok(mut state) = self.lock_for(session) {
             self.update_files(&mut state, &archive, &looked, &found);
@@ -2486,6 +2486,29 @@ mod tests {
         assert!(done.is_ok() && schedule_waits && backed_up.is_ok());
         assert!(path_of(&transfers, "a").starts_with(new));
         schedule.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_users_downloads_do_not_wait_for_the_backup_drive() {
+        let (transfers, _) = backing_up(vec![], restore()).await;
+        let save = || {
+            let transfers = transfers.clone();
+            let saved = tokio::spawn(async move {
+                transfers.save(vec![capture("a")]).await.unwrap();
+                while jobs(&transfers) != [("a".into(), Status::Saved)] {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), saved)
+        };
+        assert!(save().await.is_ok());
+        std::fs::remove_file(path_of(&transfers, "a")).unwrap();
+        let stuck = |folder| *transfers.backend.stuck.lock().unwrap() = folder;
+        stuck(transfers.backend.folder(true).ok());
+        let saved = save().await;
+        stuck(None);
+        assert!(saved.is_ok() && path_of(&transfers, "a").exists());
+        assert_eq!(downloaded(&transfers), ["a", "a"]);
     }
 
     #[tokio::test]
