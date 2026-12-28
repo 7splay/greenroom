@@ -6,6 +6,7 @@ use crate::xbox::{log, Error, Result};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -342,7 +343,8 @@ pub struct PendingFile {
 
 /// A capture under its final name. Its file is removed again unless it is kept.
 pub struct PlacedFile {
-    root: PathBuf,
+    /// The backup or download folder.
+    pub root: PathBuf,
     path: PathBuf,
     saved: SavedFile,
     keep: bool,
@@ -370,23 +372,49 @@ impl Drop for PlacedFile {
     }
 }
 
+use cap_std::fs::Dir;
+use std::io::ErrorKind::AlreadyExists;
+
+/// Moves a file to a new name in one step, so it can't replace another file.
+fn move_to_new_name(from: &Dir, name: &OsStr, to: &Dir, new: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::{fs::RenameFlags, io::Errno};
+        match rustix::fs::renameat_with(from, name, to, new, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => return Err(AlreadyExists.into()),
+            // Some network drives only know hard links.
+            Err(_) => {}
+        }
+    }
+    // The old name is removed with the rest of the download.
+    from.hard_link(name, to, new)
+}
+
 impl PendingFile {
     /// Gives the file its final name, leaving out names that are `reserved` or in use.
-    //
+    pub fn place(self, reserved: impl Fn(&Path) -> bool) -> Result<PlacedFile> {
+        self.place_with(move_to_new_name, reserved)
+    }
+
     // All generated components are resolved relative to an open directory
     // capability. A symlink cannot redirect a write outside the chosen root.
-    pub fn place(self, reserved: impl Fn(&Path) -> bool) -> Result<PlacedFile> {
-        let root = cap_std::fs::Dir::open_ambient_dir(&self.root, cap_std::ambient_authority())?;
+    fn place_with(
+        self,
+        move_to_new_name: impl Fn(&Dir, &OsStr, &Dir, &str) -> std::io::Result<()>,
+        reserved: impl Fn(&Path) -> bool,
+    ) -> Result<PlacedFile> {
+        let root = Dir::open_ambient_dir(&self.root, cap_std::ambient_authority())?;
         let folder = if self.folder.as_os_str().is_empty() {
             root.try_clone()?
         } else {
             root.create_dir_all(&self.folder)?;
             root.open_dir(&self.folder)?
         };
-        let partial = self.partial.path.as_ref();
-        let partial = partial
-            .and_then(|partial| partial.file_name())
-            .ok_or_else(|| Error::msg("Missing temporary capture."))?;
+        let missing = || Error::msg("Missing temporary capture.");
+        let partial = self.partial.path.as_ref().ok_or_else(missing)?;
+        let ours = SavedFile::inspect(partial)?;
+        let partial = partial.file_name().ok_or_else(missing)?;
         let mut claim = cap_std::fs::OpenOptions::new();
         claim.write(true).create_new(true);
         for number in 1..=10000 {
@@ -400,23 +428,32 @@ impl PendingFile {
             if reserved(&path) {
                 continue;
             }
-            // An empty file claims the name, then the capture replaces it. Hard links and exclusive
-            // renames do that in one step, but exFAT and FAT32 drives have neither.
-            let claimed = match folder.open_with(&file, &claim) {
-                Ok(claimed) => SavedFile::new(&claimed.into_std().metadata()?)?,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            };
-            // If anything goes wrong from here on, this removes the empty file.
-            let mut placed = PlacedFile {
+            let placed = |saved| PlacedFile {
                 root: self.root.clone(),
-                path,
-                saved: claimed,
+                path: path.clone(),
+                saved,
                 keep: false,
             };
-            root.rename(partial, &folder, &file)?;
-            placed.saved = SavedFile::inspect(&placed.path)?;
-            return Ok(placed);
+            match move_to_new_name(&root, partial, &folder, &file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == AlreadyExists => continue,
+                // exFAT and FAT32 drives can't do that. There, an empty file claims the name first.
+                Err(_) => {
+                    let claimed = match folder.open_with(&file, &claim) {
+                        Ok(claimed) => SavedFile::new(&claimed.into_std().metadata()?)?,
+                        Err(error) if error.kind() == AlreadyExists => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    // If the capture can't replace the empty file, this removes it again.
+                    let claimed = placed(claimed);
+                    root.rename(partial, &folder, &file)?;
+                    claimed.keep();
+                }
+            }
+            // Another program may have been faster to put something else there. That isn't ours.
+            let found = SavedFile::inspect(&path).ok();
+            let found = found.filter(|found| found.bytes == ours.bytes);
+            return Ok(placed(found.unwrap_or(ours)));
         }
         Err(Error::msg(
             "Too many duplicate capture names. Choose another folder.",
@@ -716,6 +753,55 @@ mod tests {
         std::fs::write(&path, b"someone else's").unwrap();
         drop(placed);
         assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn files_of_other_programs_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp4");
+        let theirs = || std::fs::write(&path, b"someone else's");
+        // Another program takes the name at the last moment.
+        let taken = |from: &Dir, name: &OsStr, to: &Dir, new: &str| {
+            theirs()?;
+            move_to_new_name(from, name, to, new)
+        };
+        let placed = staged(dir.path(), "").place_with(taken, |_| false).unwrap();
+        assert_eq!(placed.path, dir.path().join("a (2).mp4"));
+        drop(placed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        // Or it replaces the capture right away.
+        std::fs::remove_file(&path).unwrap();
+        let replaced = |from: &Dir, name: &OsStr, to: &Dir, new: &str| {
+            move_to_new_name(from, name, to, new)?;
+            std::fs::remove_file(&path)?;
+            theirs()
+        };
+        drop(staged(dir.path(), "").place_with(replaced, |_| false).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saves_on_drives_that_can_only_replace_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = || std::fs::read_dir(dir.path()).unwrap().count();
+        let unsupported = |_: &Dir, _: &OsStr, _: &Dir, _: &str| Err(std::io::ErrorKind::Unsupported.into());
+        for name in ["a.mp4", "a (2).mp4"] {
+            let placed = staged(dir.path(), "").place_with(unsupported, |_| false).unwrap();
+            assert_eq!(placed.path, dir.path().join(name));
+            assert_eq!(std::fs::read(&placed.path).unwrap(), b"capture");
+            placed.keep();
+        }
+        drop(staged(dir.path(), "").place_with(unsupported, |_| false).unwrap());
+        assert_eq!(left(), 2);
+        // Without the download, no empty file stays behind either.
+        let unplugged = |from: &Dir, name: &OsStr, _: &Dir, _: &str| {
+            from.remove_file(name)?;
+            Err(std::io::ErrorKind::Unsupported.into())
+        };
+        let file = staged(dir.path(), "");
+        assert!(file.place_with(unplugged, |_| false).is_err());
+        assert_eq!(left(), 2);
     }
 
     #[test]

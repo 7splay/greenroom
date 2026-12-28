@@ -1736,6 +1736,7 @@ dependencies = [
  "p256",
  "regex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
