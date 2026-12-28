@@ -1,4 +1,4 @@
-# One-off Windows installer for testers. Not part of the published release.
+# One-off Windows installer for testers, and the Rust tests on Windows. Not part of the published release.
 name: Windows build
 
 on:
@@ -22,6 +22,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # The other workflows only run them on Linux. They need the built frontend.
+      - run: npm run build
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test --locked
       - uses: tauri-apps/tauri-action@v1
         with:
           args: --bundles nsis
