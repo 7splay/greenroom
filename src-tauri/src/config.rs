@@ -175,16 +175,19 @@ impl SharedConfig {
         let name = folder.map(|folder| folder.to_string_lossy().into_owned());
         let mut slot = self.lock();
         let mut config = slot.clone();
-        config.folders_lost = false;
         if backup {
             // This file decides, so the choice is made as soon as it is written.
             self.store.save(BACKUP_FOLDER_FILE, &name)?;
             config.backup_directory = name;
+            config.folders_lost = false;
             if self.store.save(CONFIG_FILE, &config).is_err() {
                 log::write("backup folder: could not update config.json");
             }
         } else {
             config.download_directory = name;
+            // This doesn't answer where backups belong if that is what can't be read.
+            let backup_folder = self.store.load::<Option<String>>(BACKUP_FOLDER_FILE);
+            config.folders_lost &= backup_folder.is_err();
             self.store.save(CONFIG_FILE, &config)?;
         }
         let affected = backup || config.backup_directory.is_none();
@@ -313,6 +316,13 @@ mod tests {
             .unwrap();
         std::fs::write(store.path(CONFIG_FILE), b"{broken").unwrap();
         assert_eq!(load().folder(true).unwrap(), dir.path().join("backup"));
+        // If that is what can't be read, another download folder doesn't replace it.
+        std::fs::write(store.path(BACKUP_FOLDER_FILE), b"{broken").unwrap();
+        let config = load();
+        config.choose_folder(false, Some(dir.path())).unwrap();
+        assert!(config.folder(true).is_err() && load().folder(true).is_err());
+        config.choose_folder(true, None).unwrap();
+        assert_eq!(load().folder(true).unwrap(), dir.path());
     }
 
     #[test]
