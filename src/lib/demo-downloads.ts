@@ -14,6 +14,7 @@ const STEP_MS = 125;
 export class DemoDownloads {
   private jobs = new Map<string, DownloadJob>();
   private files = new Map<string, Capture>();
+  private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private report: (event: DownloadEvent) => void = () => {};
   private status: BackupStatus = {
     ready: true,
@@ -113,8 +114,7 @@ export class DemoDownloads {
   }
 
   private step(item: Capture, total: number, count: number) {
-    setTimeout(() => {
-      if (this.jobs.get(item.id)?.status !== "running") return;
+    const next = setTimeout(() => {
       if (count < STEPS) {
         const progress = { bytes: (total * count) / STEPS, total, rate: (total * 1000) / (STEPS * STEP_MS) };
         this.jobs.set(item.id, { ...this.jobs.get(item.id)!, ...progress });
@@ -131,13 +131,22 @@ export class DemoDownloads {
       if (!busy && this.status.preferences.notify)
         this.report({ type: "notice", kind: "saved", text: "Downloads finished." });
     }, STEP_MS);
+    this.timers.set(item.id, next);
   }
 
   cancel(id?: string) {
     for (const { item, status } of [...this.jobs.values()])
-      if ((!id || item.id === id) && (status === "queued" || status === "running"))
+      if ((!id || item.id === id) && (status === "queued" || status === "running")) {
+        clearTimeout(this.timers.get(item.id));
         this.update(item, { status: "canceled" });
+      }
     this.pump();
+  }
+
+  /** Signed out. What was saved is still there next time. */
+  stop() {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.jobs.clear();
   }
 
   clear() {

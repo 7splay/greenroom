@@ -580,6 +580,7 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     case "copy_redacted_log":
       return respond(0);
     case "sign_out":
+      return respond(downloads.stop(), 0);
     case "log_ui":
     case "reveal_log":
       return respond(undefined, 0);
