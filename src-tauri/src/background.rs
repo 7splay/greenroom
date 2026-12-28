@@ -99,7 +99,39 @@ fn login_item(app: &AppHandle) -> Result<AutoLaunch> {
 }
 
 pub fn starts_at_login(app: &AppHandle) -> bool {
-    login_item(app).is_ok_and(|item| item.is_enabled().unwrap_or_default())
+    let exists = login_item(app).is_ok_and(|item| item.is_enabled().unwrap_or_default());
+    #[cfg(target_os = "linux")]
+    let exists = exists && !login_entry(app).is_some_and(|entry| switched_off(&entry));
+    exists
+}
+
+/// The file behind the login item. `auto_launch` only looks whether it exists.
+#[cfg(target_os = "linux")]
+fn login_entry(app: &AppHandle) -> Option<String> {
+    let folder = app.path().home_dir().ok()?.join(".config/autostart");
+    std::fs::read_to_string(folder.join(format!("{}.desktop", app.package_info().name))).ok()
+}
+
+/// Linux desktops can switch a login item off without removing it.
+#[cfg(any(target_os = "linux", test))]
+fn switched_off(entry: &str) -> bool {
+    let mut settings = entry.lines().filter_map(|line| line.split_once('='));
+    settings.any(|(key, value)| match (key.trim(), value.trim()) {
+        ("Hidden", "true") => true,
+        (key, "false") => key.starts_with("X-") && key.ends_with("-Autostart-enabled"),
+        _ => false,
+    })
+}
+
+/// An AppImage has a new name after an update. An entry that is still right stays the way it is,
+/// because the user may have changed it. Development builds leave the installed app's alone.
+#[cfg(target_os = "linux")]
+fn renew_login_item(app: &AppHandle) {
+    let Ok(item) = login_item(app) else { return };
+    let outdated = login_entry(app).is_some_and(|entry| !entry.contains(item.get_app_path()));
+    if outdated && !cfg!(debug_assertions) {
+        let _ = start_at_login(app, true);
+    }
 }
 
 pub fn start_at_login(app: &AppHandle, enabled: bool) -> Result<()> {
@@ -115,10 +147,8 @@ pub fn start_at_login(app: &AppHandle, enabled: bool) -> Result<()> {
 pub fn start(app: &mut App, updated: bool) -> tauri::Result<()> {
     let handle = app.handle().clone();
     if starts_at_login(&handle) {
-        // An AppImage has a new name after an update.
-        if cfg!(all(target_os = "linux", not(debug_assertions))) {
-            let _ = start_at_login(&handle, true);
-        }
+        #[cfg(target_os = "linux")]
+        renew_login_item(&handle);
         // Going back to 0.3.0 for a while loses this setting, but not the login item.
         if !stays_running(&handle) {
             let config = &app.state::<AppState>().config;
@@ -416,6 +446,18 @@ mod tests {
         assert!(started_hidden(args(&["greenroom", FLAG])));
         assert!(!started_hidden(args(&["greenroom"])));
         assert!(!started_hidden(args(&["greenroom", "--background-color"])));
+    }
+
+    #[test]
+    fn a_login_item_can_be_switched_off_without_removing_it() {
+        let entry =
+            |setting: &str| format!("[Desktop Entry]\nExec=greenroom {FLAG}\n{setting}\nTerminal=false");
+        for off in ["Hidden=true", "Hidden = true", "X-GNOME-Autostart-enabled=false"] {
+            assert!(switched_off(&entry(off)), "{off}");
+        }
+        for on in ["", "Hidden=false", "X-GNOME-Autostart-enabled=true"] {
+            assert!(!switched_off(&entry(on)), "{on}");
+        }
     }
 
     #[test]

@@ -150,7 +150,7 @@ class CaptureArchive {
   async saveMatching(scope: CaptureScope, excluded: Iterable<string>) {
     await this.run(async () => {
       const count = await api.saveMatching({ ...scope, excluded: [...excluded] });
-      if (!count) app.notify("The selected captures are already saved.");
+      if (!count) app.notify("Nothing new to download in this selection.");
     });
   }
 

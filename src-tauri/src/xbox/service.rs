@@ -111,12 +111,14 @@ impl XboxService {
     }
 
     pub async fn capture_session(&self) -> Result<u64> {
+        Ok(self.capture_account().await?.0)
+    }
+
+    /// The capture session and the account it belongs to.
+    pub async fn capture_account(&self) -> Result<(u64, String)> {
         let state = self.state.lock().await;
-        state
-            .session
-            .as_ref()
-            .map(|_| state.capture_session)
-            .ok_or(Error::Canceled)
+        let session = state.session.as_ref().ok_or(Error::Canceled)?;
+        Ok((state.capture_session, session.xuid.clone()))
     }
 
     /// Keep a synchronous publication in the same session as the fetch.

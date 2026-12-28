@@ -86,6 +86,26 @@ fn is_redirect(url: &url::Url) -> bool {
     url.scheme().eq_ignore_ascii_case(xal::REDIRECT_SCHEME)
 }
 
+/// Clears cookies and other traces of the last account. This needs the window, so if that closes
+/// too early, it is done before the next sign-in.
+fn clear_browsing_data(app: &AppHandle) -> bool {
+    let config = &app.state::<AppState>().config;
+    let remember = |left| {
+        if config.update(|config| config.browsing_data_left = left).is_err() {
+            log::write("browsing data: could not save whether it is cleared");
+        }
+    };
+    remember(true);
+    let main = app.get_webview_window("main");
+    // Clearing doesn't tell whether the window was still there, but asking for its address does.
+    let cleared = main.is_some_and(|main| main.clear_all_browsing_data().is_ok() && main.url().is_ok());
+    if cleared {
+        remember(false);
+    }
+    log::write(format!("browsing data cleared: {cleared}"));
+    cleared
+}
+
 /// Opens the Microsoft login page in its own window (with no Tauri capabilities) and waits for
 /// the `ms-xal-…://auth` redirect, which is intercepted before the webview tries to load it.
 /// Shares the app's persistent webview store so Remote Play reuses the Microsoft session; signing
@@ -96,6 +116,9 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
     if let Some(existing) = app.get_webview_window(LOGIN_LABEL) {
         let _ = existing.set_focus();
         return Err(Error::msg("A sign-in window is already open."));
+    }
+    if state.config.get().browsing_data_left && !clear_browsing_data(&app) {
+        return Err(Error::msg("Couldn't clear the last account's data. Try again."));
     }
     let url = state.service.begin_sign_in().await?;
     let (sender, receiver) = oneshot::channel();
@@ -166,11 +189,7 @@ pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> 
             let _ = window.close();
         }
     }
-    // Before anything that takes time, because it needs the window, which may be closed any moment.
-    let main = app.get_webview_window("main");
-    if main.is_none_or(|main| main.clear_all_browsing_data().is_err()) {
-        log::write("sign out: could not clear browsing data");
-    }
+    clear_browsing_data(&app);
     // Stop first, so no download complains about the missing account.
     state.transfers.stop();
     let signed_out = state.service.sign_out().await;
@@ -367,7 +386,7 @@ pub fn open_folder(app: &AppHandle, backup: Option<bool>) -> Result<()> {
     // Nothing may have been saved yet.
     if !state.config.available(&folder) || std::fs::create_dir_all(&folder).is_err() {
         return Err(Error::msg(
-            "The folder isn't available. Reconnect its drive or choose another folder in Settings.",
+            "The folder isn't available. Reconnect its drive, or choose a folder in Settings.",
         ));
     }
     app.opener()

@@ -1,6 +1,6 @@
 //! User settings (config.json, 0600).
 
-use crate::downloads;
+use crate::drives::Drives;
 use crate::xbox::storage::Store;
 use crate::xbox::{log, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -38,11 +38,12 @@ pub struct Config {
     /// Where downloads go; the system Downloads folder when unset.
     pub download_directory: Option<String>,
     pub backup_directory: Option<String>,
-    /// Mount points of the drives that hold capture folders, by folder. Without its drive, a mount
-    /// point can look like an ordinary, empty folder.
-    pub drives: BTreeMap<String, String>,
+    /// The settings couldn't be read, so nobody knows where backups belong until the user chooses.
+    pub folders_lost: bool,
     /// Closing the window keeps Greenroom running with a tray icon.
     pub background: bool,
+    /// The last account signed out, but its cookies are still there.
+    pub browsing_data_left: bool,
     /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
     pub ui_version: Option<String>,
     /// Store / Game Pass market code (two-letter ISO code, e.g. "US", "GB", "DE").
@@ -59,7 +60,10 @@ impl Config {
             Ok(config) => config.unwrap_or_default(),
             Err(error) => {
                 log::write(format!("config: {error}; using defaults"));
-                Self::default()
+                Self {
+                    folders_lost: true,
+                    ..Self::default()
+                }
             }
         };
         match store.load::<Option<String>>(BACKUP_FOLDER_FILE) {
@@ -117,12 +121,14 @@ pub struct SharedConfig {
     /// Where captures go until the user chooses a folder.
     downloads: PathBuf,
     config: Mutex<Config>,
+    drives: Drives,
 }
 
 impl SharedConfig {
     pub fn load(store: Store, downloads: PathBuf) -> Self {
         let config = Mutex::new(Config::load(&store));
         Self {
+            drives: Drives::load(store.clone()),
             store,
             downloads,
             config,
@@ -152,12 +158,13 @@ impl SharedConfig {
         let mut config = self.get();
         if backup {
             // An unreadable choice must not send backups somewhere else.
-            let chosen = self
-                .store
-                .load::<Option<String>>(BACKUP_FOLDER_FILE)
-                .map_err(|_| Error::msg("Choose a backup folder again before resuming backups."))?;
-            if let Some(folder) = chosen {
+            let lost = || Error::msg("Choose a backup folder again before resuming backups.");
+            let chosen = self.store.load::<Option<String>>(BACKUP_FOLDER_FILE);
+            if let Some(folder) = chosen.map_err(|_| lost())? {
                 config.backup_directory = folder;
+            }
+            if config.folders_lost && config.backup_directory.is_none() {
+                return Err(lost());
             }
         }
         Ok(config.capture_dir(backup, &self.downloads))
@@ -167,57 +174,25 @@ impl SharedConfig {
     pub fn choose_folder(&self, backup: bool, folder: Option<&Path>) -> Result<()> {
         let name = folder.map(|folder| folder.to_string_lossy().into_owned());
         if backup {
-            let mut slot = self.lock();
             self.store.save(BACKUP_FOLDER_FILE, &name)?;
-            slot.backup_directory = name;
-        } else {
-            self.update(|config| config.download_directory = name)?;
         }
+        self.update(|config| {
+            config.folders_lost = false;
+            if backup {
+                config.backup_directory = name;
+            } else {
+                config.download_directory = name;
+            }
+        })?;
         if let Some(folder) = folder {
-            // Its drive is connected, or it couldn't have been chosen.
-            self.remember_drive(folder, self.other_drive(folder).as_deref());
+            self.drives.accept(folder);
         }
         Ok(())
     }
 
     /// Whether captures can be saved in this folder now. Its drive may take a while to answer.
     pub fn available(&self, folder: &Path) -> bool {
-        let drive = self.other_drive(folder);
-        let expected = self.lock().drives.get(folder.to_string_lossy().as_ref()).cloned();
-        // Captures saved in an empty mount point would be out of reach once its drive is back.
-        let connected = expected.as_ref().is_none_or(|expected| {
-            let drive = drive.as_ref();
-            drive.is_some_and(|drive| drive.starts_with(expected))
-        });
-        let available = connected && downloads::folder_available(folder);
-        if available && expected.is_none() {
-            self.remember_drive(folder, drive.as_deref());
-        }
-        available
-    }
-
-    /// Where the drive of this folder is mounted, unless these settings are on the same one.
-    fn other_drive(&self, folder: &Path) -> Option<PathBuf> {
-        let drive = downloads::mount_point(folder)?;
-        let own = downloads::mount_point(self.store.dir());
-        (own.as_ref() != Some(&drive)).then_some(drive)
-    }
-
-    fn remember_drive(&self, folder: &Path, drive: Option<&Path>) {
-        let folder = folder.to_string_lossy().into_owned();
-        let drive = drive.and_then(Path::to_str).map(str::to_owned);
-        if self.lock().drives.get(&folder) == drive.as_ref() {
-            return;
-        }
-        let saved = self.update(|config| {
-            match drive {
-                Some(drive) => config.drives.insert(folder, drive),
-                None => config.drives.remove(&folder),
-            };
-        });
-        if let Err(error) = saved {
-            log::write(format!("settings: could not remember a drive ({error})"));
-        }
+        self.drives.available(folder)
     }
 }
 
@@ -274,24 +249,27 @@ mod tests {
         assert!(load().folder(false).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_mount_point_without_its_drive_is_not_used() {
+    fn lost_settings_do_not_send_backups_somewhere_else() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"));
         store.ensure_dir().unwrap();
-        let config = SharedConfig::load(store, dir.path().join("downloads"));
-        // Like a drive that is mounted in the home folder. Here, only its empty mount point exists.
-        let mount = dir.path().join("mount");
-        std::fs::create_dir(&mount).unwrap();
-        let folder = mount.join("clips");
-        assert!(config.available(&folder), "an ordinary folder");
-        assert!(config.get().drives.is_empty());
-        config.remember_drive(&folder, Some(&mount));
-        assert!(!config.available(&folder));
-        // Choosing it again means that it is right as it is.
-        config.choose_folder(true, Some(&folder)).unwrap();
-        assert!(config.available(&folder));
+        let load = || SharedConfig::load(store.clone(), dir.path().join("downloads"));
+        std::fs::write(store.path(CONFIG_FILE), b"{broken").unwrap();
+        // Other settings can still be changed, which writes a readable file again.
+        load().update(|config| config.background = true).unwrap();
+        for config in [load(), load()] {
+            assert!(config.folder(true).is_err() && config.folder(false).is_ok());
+        }
+        // Going back to the download folder is a choice, too.
+        load().choose_folder(true, None).unwrap();
+        assert_eq!(load().folder(true).unwrap(), dir.path().join("downloads"));
+        // A backup folder of its own was saved separately.
+        load()
+            .choose_folder(true, Some(&dir.path().join("backup")))
+            .unwrap();
+        std::fs::write(store.path(CONFIG_FILE), b"{broken").unwrap();
+        assert_eq!(load().folder(true).unwrap(), dir.path().join("backup"));
     }
 
     #[test]

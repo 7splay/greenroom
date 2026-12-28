@@ -19,6 +19,7 @@ Include what you found, how to reproduce it and the version you tested. You'll g
   - Linux: `~/.local/share/io.github.7splay.Greenroom/`
   - Windows: `%APPDATA%\io.github.7splay.Greenroom\`
 - A rotating debug log (`debug.log`, at most two files of 256 KB) in the same directory, with tokens, codes, signatures, cookies and refresh tokens redacted.
+- In capture folders on another drive, a hidden file (`.greenroom`) with a random ID. It shows Greenroom whether the right drive is connected.
 - Only while **Start at login** is on, a login item: `~/Library/LaunchAgents/Greenroom.plist` on macOS, `~/.config/autostart/Greenroom.desktop` on Linux, or a `Run` registry entry on Windows.
 
 Greenroom doesn't use the system keychain, grants no Tauri IPC capabilities to the login or Remote Play windows, clears webview browsing data on sign-out, and only connects to Microsoft and Xbox Live services.

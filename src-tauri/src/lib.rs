@@ -2,6 +2,7 @@ pub mod background;
 pub mod commands;
 pub mod config;
 pub mod downloads;
+pub mod drives;
 pub mod keymap;
 pub mod queue;
 pub mod stream;

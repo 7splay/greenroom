@@ -45,6 +45,9 @@ pub struct Job {
     attempts: u32,
     #[serde(skip)]
     drops: u32,
+    /// What `Queue::answers` was at the last lost connection.
+    #[serde(skip)]
+    dropped_at: Option<u64>,
     #[serde(skip)]
     pub retry_at: Option<SystemTime>,
     /// Failed, and the user doesn't know yet.
@@ -67,6 +70,7 @@ impl Job {
             task: None,
             attempts: 0,
             drops: 0,
+            dropped_at: None,
             retry_at: None,
             news: false,
         }
@@ -76,6 +80,11 @@ impl Job {
         matches!(self.status, Status::Queued | Status::Running)
     }
 
+    /// A backup that isn't done, unless the user canceled it.
+    pub fn unsaved_backup(&self) -> bool {
+        self.automatic && (self.active() || self.status == Status::Failed)
+    }
+
     fn requeue(&mut self) {
         self.status = Status::Queued;
         self.bytes = 0;
@@ -83,7 +92,7 @@ impl Job {
         self.rate = 0;
         self.error = None;
         self.retry_at = None;
-        self.news = false;
+        self.task = None;
     }
 }
 
@@ -99,6 +108,8 @@ pub struct Queue {
     skipped: HashSet<String>,
     runs: u64,
     saved: usize,
+    /// Counts signs that the connection works.
+    answers: u64,
 }
 
 impl Queue {
@@ -141,7 +152,7 @@ impl Queue {
     /// True when a backup shouldn't queue this capture by itself: the user canceled it, or it is
     /// here already. A failed backup is tried again by `retry_due`.
     pub fn blocks(&self, id: &str) -> bool {
-        let handled = |job: &Job| job.active() || (job.automatic && job.status == Status::Failed);
+        let handled = |job: &Job| job.active() || job.unsaved_backup();
         self.skipped.contains(id) || self.jobs.iter().any(|job| job.item.id == id && handled(job))
     }
 
@@ -207,7 +218,9 @@ impl Queue {
         let job = self.running(run)?;
         job.status = Status::Saved;
         job.task = None;
+        job.news = false;
         self.saved += 1;
+        self.answered();
         self.jobs.iter().find(|job| job.run == run)
     }
 
@@ -219,21 +232,34 @@ impl Queue {
         job.error = Some(error);
         job.attempts += 1;
         job.retry_at = job.automatic.then(|| now + backoff(job.attempts));
-        job.news = !job.automatic || job.attempts == QUIET_ATTEMPTS;
+        job.news |= !job.automatic || job.attempts == QUIET_ATTEMPTS;
         self.jobs.iter().find(|job| job.run == run)
+    }
+
+    /// Xbox answered something, so the connection works.
+    pub fn answered(&mut self) {
+        self.answers += 1;
     }
 
     /// Puts an attempt that lost its connection back in line.
     pub fn interrupt(&mut self, run: u64, error: String, now: SystemTime) -> Option<&Job> {
+        let answers = self.answers;
         let job = self.running(run)?;
-        job.drops += 1;
+        // While nothing works at all, it isn't this download's fault.
+        if job.dropped_at != Some(answers) {
+            job.dropped_at = Some(answers);
+            job.drops += 1;
+        }
         if job.drops >= MAX_DROPS {
             job.drops = 0;
             return self.fail(run, error, now);
         }
-        job.requeue();
-        job.task = None;
-        // Others go first, so one bad download can't hold up the rest.
+        self.postpone(run)
+    }
+
+    /// Puts a running job back in line. Others go first, so one of them can't hold up the rest.
+    pub fn postpone(&mut self, run: u64) -> Option<&Job> {
+        self.running(run)?.requeue();
         let index = self.jobs.iter().position(|job| job.run == run)?;
         let job = self.jobs.remove(index);
         self.jobs.push(job);
@@ -271,6 +297,7 @@ impl Queue {
         let job = self.find(id)?;
         job.attempts = 0;
         job.drops = 0;
+        job.news = false;
         job.requeue();
         Some(job)
     }
@@ -291,6 +318,7 @@ impl Queue {
             task.abort();
         }
         job.status = Status::Canceled;
+        job.news = false;
         self.skipped.insert(job.item.id.clone());
         Some(job)
     }
@@ -325,6 +353,18 @@ impl Queue {
         let news = self.jobs.iter_mut().map(|job| std::mem::take(&mut job.news));
         let failed = news.map(usize::from).sum();
         (saved + failed > 0).then_some((saved, failed))
+    }
+
+    /// The same account signed in again. The user's own downloads start over, and the next check
+    /// finds out what else is missing.
+    pub fn restart(&mut self) {
+        self.discard(Job::unsaved_backup);
+        for job in self.jobs.iter_mut().filter(|job| job.status == Status::Running) {
+            if let Some(task) = &job.task {
+                task.abort();
+            }
+            job.requeue();
+        }
     }
 
     /// Stops and forgets everything. Returns the tasks that are still winding down.
@@ -476,6 +516,7 @@ mod tests {
         queue.add(clip("bad"), false);
         queue.add(clip("good"), false);
         for drop in 1..MAX_DROPS {
+            queue.answered();
             let (run, job) = queue.start(1).unwrap();
             assert_eq!(job.item.id, if drop % 2 == 1 { "bad" } else { "good" });
             assert_eq!(
@@ -488,11 +529,82 @@ mod tests {
         queue.discard(|job| job.item.id == "good");
         let mut last = Status::Queued;
         while last == Status::Queued {
+            queue.answered();
             let (run, _) = queue.start(1).unwrap();
             last = queue.interrupt(run, "offline".into(), now).unwrap().status;
         }
         assert_eq!(last, Status::Failed);
         assert_eq!(queue.take_report(), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_long_outage_is_not_the_fault_of_a_download() {
+        let mut queue = Queue::default();
+        queue.add(clip("a"), false);
+        let lose_connection = |queue: &mut Queue| {
+            let (run, _) = queue.start(1).unwrap();
+            let job = queue.interrupt(run, "offline".into(), SystemTime::now());
+            job.unwrap().status
+        };
+        for _ in 0..3 * MAX_DROPS {
+            assert_eq!(lose_connection(&mut queue), Status::Queued);
+        }
+        // All of that counts as one lost connection.
+        for _ in 2..MAX_DROPS {
+            queue.answered();
+            assert_eq!(lose_connection(&mut queue), Status::Queued);
+        }
+        queue.answered();
+        assert_eq!(lose_connection(&mut queue), Status::Failed);
+    }
+
+    #[test]
+    fn a_failed_backup_is_news_until_it_was_reported_or_saved() {
+        let now = SystemTime::now();
+        for saved_in_the_end in [false, true] {
+            let mut queue = Queue::default();
+            queue.add(clip("slow"), false);
+            let (slow, _) = queue.start(2).unwrap();
+            queue.add(clip("backup"), true);
+            let mut run = queue.start(2).unwrap().0;
+            for _ in 0..QUIET_ATTEMPTS {
+                let at = queue.fail(run, "broken".into(), now).unwrap().retry_at;
+                assert_eq!(queue.take_report(), None, "still busy");
+                assert_eq!(queue.retry_due(at.unwrap()).len(), 1);
+                run = queue.start(2).unwrap().0;
+            }
+            if saved_in_the_end {
+                queue.finish(run).unwrap();
+            } else {
+                queue.fail(run, "broken".into(), now).unwrap();
+            }
+            queue.finish(slow).unwrap();
+            let expected = if saved_in_the_end { (2, 0) } else { (1, 1) };
+            assert_eq!(queue.take_report(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn signing_in_again_starts_over_with_what_the_user_asked_for() {
+        let mut queue = Queue::default();
+        queue.add(clip("saved"), true);
+        let (saved, _) = queue.start(1).unwrap();
+        queue.finish(saved).unwrap();
+        queue.add(clip("running"), false);
+        let (running, _) = queue.start(1).unwrap();
+        queue.add(clip("waiting"), false);
+        queue.add(clip("backup"), true);
+        queue.restart();
+        assert_eq!(
+            statuses(&queue),
+            [
+                ("saved", Status::Saved),
+                ("running", Status::Queued),
+                ("waiting", Status::Queued)
+            ]
+        );
+        assert!(queue.finish(running).is_none(), "the old attempt is over");
+        assert!(!queue.blocks("backup"));
     }
 
     #[test]

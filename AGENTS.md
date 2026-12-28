@@ -18,6 +18,7 @@ src-tauri/src/
   transfers.rs      download worker: queue, backup schedule, retries; reports events to the UI
   queue.rs          state of the download queue (pure, tested)
   downloads.rs      streaming capture downloads and the per-account history of saved files
+  drives.rs         notices when a capture folder's drive is missing or another one took its place
   xbox/
     signing.rs      P-256 request signing and PKCE (golden-vector tests)
     xal.rs          SISU/MSA/XSTS endpoints, request bodies, tolerant serde helpers
