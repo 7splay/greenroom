@@ -86,24 +86,22 @@ fn is_redirect(url: &url::Url) -> bool {
     url.scheme().eq_ignore_ascii_case(xal::REDIRECT_SCHEME)
 }
 
-/// Clears cookies and other traces of the last account. This needs the window, so if that closes
-/// too early, it is done before the next sign-in.
+/// Clears cookies and other traces of the last account. This needs the window and goes on after it
+/// returns, so nobody knows whether it gets done before Greenroom quits. That's why `sign_in` does
+/// it again.
 fn clear_browsing_data(app: &AppHandle) -> bool {
-    let config = &app.state::<AppState>().config;
-    let remember = |left| {
-        if config.update(|config| config.browsing_data_left = left).is_err() {
-            log::write("browsing data: could not save whether it is cleared");
-        }
-    };
-    remember(true);
     let main = app.get_webview_window("main");
     // Clearing doesn't tell whether the window was still there, but asking for its address does.
-    let cleared = main.is_some_and(|main| main.clear_all_browsing_data().is_ok() && main.url().is_ok());
-    if cleared {
-        remember(false);
+    let clearing = main.is_some_and(|main| main.clear_all_browsing_data().is_ok() && main.url().is_ok());
+    log::write(format!("browsing data: clearing={clearing}"));
+    clearing
+}
+
+fn remember_browsing_data(state: &AppState, left: bool) {
+    let saved = state.config.update(|config| config.browsing_data_left = left);
+    if saved.is_err() {
+        log::write("browsing data: could not save whether some is left");
     }
-    log::write(format!("browsing data cleared: {cleared}"));
-    cleared
 }
 
 /// Opens the Microsoft login page in its own window (with no Tauri capabilities) and waits for
@@ -159,6 +157,7 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
         Ok(redirect) => {
             let account = state.service.complete_sign_in(&redirect).await?;
             log::write("sign-in complete");
+            remember_browsing_data(&state, false);
             if let Err(error) = state.transfers.start().await {
                 log::write(format!("backup: could not start ({error})"));
             }
@@ -189,6 +188,7 @@ pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<()> 
             let _ = window.close();
         }
     }
+    remember_browsing_data(&state, true);
     clear_browsing_data(&app);
     // Stop first, so no download complains about the missing account.
     state.transfers.stop();
@@ -210,7 +210,7 @@ pub async fn capture_page(
     let session = state.service.capture_session().await?;
     let page = state
         .service
-        .capture_page(kind, &cursor.unwrap_or_default())
+        .capture_page(session, kind, &cursor.unwrap_or_default())
         .await?;
     state.transfers.observe(session, &page.items);
     if refreshing {
@@ -531,8 +531,9 @@ pub async fn choose_download_directory(
     let path = folder
         .into_path()
         .map_err(|_| Error::msg("That folder can't be used."))?;
-    blocking(|| state.config.choose_folder(backup, Some(&path)))?;
-    state.transfers.folder_changed();
+    if blocking(|| state.config.choose_folder(backup, Some(&path)))? {
+        state.transfers.folder_changed();
+    }
     log::write("settings: download folder changed");
     Ok(Some(settings_of(&app, &state)))
 }
@@ -543,8 +544,9 @@ pub async fn reset_download_directory(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Settings> {
-    state.config.choose_folder(backup.unwrap_or_default(), None)?;
-    state.transfers.folder_changed();
+    if state.config.choose_folder(backup.unwrap_or_default(), None)? {
+        state.transfers.folder_changed();
+    }
     log::write("settings: download folder reset");
     Ok(settings_of(&app, &state))
 }

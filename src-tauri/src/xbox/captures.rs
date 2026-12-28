@@ -296,21 +296,24 @@ impl RawCapture {
 
 impl XboxService {
     /// One page of captures of one kind.
-    pub async fn capture_page(&self, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
-        let session = self.capture_session().await?;
+    pub async fn capture_page(
+        &self,
+        session: u64,
+        kind: CaptureKind,
+        cursor: &PageCursor,
+    ) -> Result<CaptureChunk> {
         let url = format!("https://mediahub.xboxlive.com/{}/search", kind.endpoint());
         let step = format!("captures {}", kind.endpoint());
         let body = |s: &super::xal::Session| search_body(&s.xuid, cursor);
-        let data = self
-            .api(ApiCall {
-                step: &step,
-                method: reqwest::Method::POST,
-                version: "3",
-                url: &|_| url.clone(),
-                body: Some(&body),
-                extra_headers: &[],
-            })
-            .await?;
+        let call = ApiCall {
+            step: &step,
+            method: reqwest::Method::POST,
+            version: "3",
+            url: &|_| url.clone(),
+            body: Some(&body),
+            extra_headers: &[],
+        };
+        let data = self.api_in(session, call).await?;
         let page: CapturePage = decode(&data, &format!("mediahub {} search", kind.endpoint()), None)?;
         let count = page.values.len();
         let token = page.continuation_token.filter(|t| !t.is_empty());
@@ -332,8 +335,9 @@ impl XboxService {
         let mut all: Vec<Capture> = Vec::new();
         let mut seen = HashSet::new();
         let mut cursor = PageCursor::default();
+        let session = self.capture_session().await?;
         for _ in 0..100 {
-            let chunk = self.capture_page(kind, &cursor).await?;
+            let chunk = self.capture_page(session, kind, &cursor).await?;
             let before = all.len();
             all.extend(chunk.items.into_iter().filter(|c| seen.insert(c.id.clone())));
             match chunk.next {

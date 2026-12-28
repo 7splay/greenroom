@@ -110,9 +110,12 @@ impl SavedFile {
     }
 
     fn inspect(path: &Path) -> std::io::Result<Self> {
+        Self::new(&path.symlink_metadata()?)
+    }
+
+    fn new(meta: &std::fs::Metadata) -> std::io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::other("Expected a regular capture file."));
         }
@@ -399,28 +402,21 @@ impl PendingFile {
             }
             // An empty file claims the name, then the capture replaces it. Hard links and exclusive
             // renames do that in one step, but exFAT and FAT32 drives have neither.
-            match folder.open_with(&file, &claim) {
-                Ok(_) => {}
+            let claimed = match folder.open_with(&file, &claim) {
+                Ok(claimed) => SavedFile::new(&claimed.into_std().metadata()?)?,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
-            }
-            let saved = root
-                .rename(partial, &folder, &file)
-                .and_then(|()| SavedFile::inspect(&path));
-            return match saved {
-                Ok(saved) => Ok(PlacedFile {
-                    root: self.root.clone(),
-                    path,
-                    saved,
-                    keep: false,
-                }),
-                Err(error) => {
-                    if folder.remove_file(&file).is_err() {
-                        log::write("capture rollback failed");
-                    }
-                    Err(error.into())
-                }
             };
+            // If anything goes wrong from here on, this removes the empty file.
+            let mut placed = PlacedFile {
+                root: self.root.clone(),
+                path,
+                saved: claimed,
+                keep: false,
+            };
+            root.rename(partial, &folder, &file)?;
+            placed.saved = SavedFile::inspect(&placed.path)?;
+            return Ok(placed);
         }
         Err(Error::msg(
             "Too many duplicate capture names. Choose another folder.",
@@ -506,8 +502,8 @@ fn decode_screenshot(bytes: Vec<u8>) -> Result<tauri::image::Image<'static>> {
     Ok(tauri::image::Image::new_owned(img.into_raw(), w, h))
 }
 
-/// `target` says where and how to save. It is asked once Xbox answers, right before the first file
-/// is created, because the drive can disappear until then.
+/// `target` says where and how to save. It is asked once Xbox answers and again when the file is
+/// there, because the drive can disappear at any time.
 pub async fn download(
     client: &reqwest::Client,
     capture: &Capture,
@@ -528,6 +524,7 @@ pub async fn download(
         path: Some(path),
     };
     let file = partial.file.insert(tokio::fs::File::from_std(file));
+    target()?;
     let swept = root.clone();
     tokio::task::spawn_blocking(move || sweep_partials(&swept));
     let mut bytes = 0;
@@ -722,6 +719,15 @@ mod tests {
     }
 
     #[test]
+    fn a_download_that_disappears_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = staged(dir.path(), "");
+        std::fs::remove_file(file.partial.path.as_ref().unwrap()).unwrap();
+        assert!(file.place(|_| false).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn remembers_which_folder_a_capture_was_saved_in() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("videos/greenroom");
@@ -786,6 +792,17 @@ mod tests {
         clip.media = Some(media_server(move || std::fs::remove_dir_all(unplugged).unwrap()));
         assert!(download(&client, &clip, target, |_, _| {}).await.is_err());
         assert!(!drive.exists());
+        // Or right after the answer, so the file ends up somewhere else.
+        let asked = std::cell::Cell::new(false);
+        let target = || {
+            let there = !asked.replace(true);
+            there
+                .then(|| (root.clone(), Preferences::default()))
+                .ok_or_else(|| Error::msg("The drive is gone."))
+        };
+        clip.media = Some(media_server(|| {}));
+        assert!(download(&client, &clip, target, |_, _| {}).await.is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

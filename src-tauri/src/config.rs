@@ -42,7 +42,7 @@ pub struct Config {
     pub folders_lost: bool,
     /// Closing the window keeps Greenroom running with a tray icon.
     pub background: bool,
-    /// The last account signed out, but its cookies are still there.
+    /// Someone signed out, so their cookies have to be gone before anyone signs in.
     pub browsing_data_left: bool,
     /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
     pub ui_version: Option<String>,
@@ -73,7 +73,12 @@ impl Config {
                     log::write("backup folder migration failed");
                 }
             }
-            Err(_) => log::write("backup folder settings unreadable"),
+            // An unreadable choice must not send backups somewhere else.
+            Err(_) => {
+                log::write("backup folder settings unreadable");
+                config.backup_directory = None;
+                config.folders_lost = true;
+            }
             _ => {}
         }
         config
@@ -155,39 +160,38 @@ impl SharedConfig {
 
     /// Where backups, or the user's own downloads, are saved.
     pub fn folder(&self, backup: bool) -> Result<PathBuf> {
-        let mut config = self.get();
-        if backup {
-            // An unreadable choice must not send backups somewhere else.
-            let lost = || Error::msg("Choose a backup folder again before resuming backups.");
-            let chosen = self.store.load::<Option<String>>(BACKUP_FOLDER_FILE);
-            if let Some(folder) = chosen.map_err(|_| lost())? {
-                config.backup_directory = folder;
-            }
-            if config.folders_lost && config.backup_directory.is_none() {
-                return Err(lost());
-            }
+        let config = self.lock();
+        if backup && config.folders_lost && config.backup_directory.is_none() {
+            return Err(Error::msg(
+                "Choose a backup folder again before resuming backups.",
+            ));
         }
         Ok(config.capture_dir(backup, &self.downloads))
     }
 
     /// Saves the folder for backups or for the user's own downloads. None goes back to the default.
-    pub fn choose_folder(&self, backup: bool, folder: Option<&Path>) -> Result<()> {
+    /// Returns whether backups are affected.
+    pub fn choose_folder(&self, backup: bool, folder: Option<&Path>) -> Result<bool> {
         let name = folder.map(|folder| folder.to_string_lossy().into_owned());
+        let mut slot = self.lock();
+        let mut config = slot.clone();
+        config.folders_lost = false;
         if backup {
+            // This file decides, so the choice is made as soon as it is written.
             self.store.save(BACKUP_FOLDER_FILE, &name)?;
-        }
-        self.update(|config| {
-            config.folders_lost = false;
-            if backup {
-                config.backup_directory = name;
-            } else {
-                config.download_directory = name;
+            config.backup_directory = name;
+            if self.store.save(CONFIG_FILE, &config).is_err() {
+                log::write("backup folder: could not update config.json");
             }
-        })?;
-        if let Some(folder) = folder {
-            self.drives.accept(folder);
+        } else {
+            config.download_directory = name;
+            self.store.save(CONFIG_FILE, &config)?;
         }
-        Ok(())
+        let affected = backup || config.backup_directory.is_none();
+        *slot = config;
+        drop(slot);
+        self.drives.accept(folder);
+        Ok(affected)
     }
 
     /// Whether captures can be saved in this folder now. Its drive may take a while to answer.
@@ -247,6 +251,45 @@ mod tests {
         std::fs::write(store.path(BACKUP_FOLDER_FILE), b"{broken").unwrap();
         assert!(load().folder(true).is_err(), "never guess where backups go");
         assert!(load().folder(false).is_ok());
+    }
+
+    #[test]
+    fn a_folder_is_chosen_completely_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let config = SharedConfig::load(store.clone(), dir.path().join("downloads"));
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let saved = |config: &SharedConfig| (config.folder(true).unwrap(), config.folder(false).unwrap());
+        config.choose_folder(false, Some(&old)).unwrap();
+        config.choose_folder(true, Some(&old)).unwrap();
+        // Neither file can be written any more, one after the other.
+        let block = |file| {
+            let _ = std::fs::remove_file(store.path(file));
+            std::fs::create_dir(store.path(file)).unwrap();
+        };
+        block(CONFIG_FILE);
+        assert!(config.choose_folder(false, Some(&new)).is_err());
+        assert_eq!(saved(&config), (old.clone(), old.clone()));
+        config.choose_folder(true, Some(&new)).unwrap();
+        assert_eq!(saved(&config), (new.clone(), old.clone()));
+        assert_eq!(config.get().backup_directory, Some(new.to_string_lossy().into()));
+        let restarted = SharedConfig::load(store.clone(), dir.path().join("downloads"));
+        assert_eq!(restarted.folder(true).unwrap(), new);
+        block(BACKUP_FOLDER_FILE);
+        assert!(config.choose_folder(true, None).is_err());
+        assert_eq!(saved(&config), (new, old));
+    }
+
+    #[test]
+    fn the_download_folder_only_matters_to_backups_without_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SharedConfig::load(Store::new(dir.path().join("data")), dir.path().into());
+        let folder = dir.path().join("folder");
+        assert_eq!(config.choose_folder(false, Some(&folder)), Ok(true));
+        assert_eq!(config.choose_folder(true, Some(&folder)), Ok(true));
+        assert_eq!(config.choose_folder(false, None), Ok(false));
+        assert_eq!(config.choose_folder(true, None), Ok(true));
+        assert_eq!(config.choose_folder(false, Some(&folder)), Ok(true));
     }
 
     #[test]

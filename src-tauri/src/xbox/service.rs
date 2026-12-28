@@ -190,12 +190,11 @@ impl XboxService {
 
     pub async fn sign_out(&self) -> Result<()> {
         log::write("sign out");
-        {
-            let mut state = self.state.lock().await;
-            state.generation += 1;
-            state.replace_session(None);
-            state.pending = None;
-        }
+        let mut state = self.state.lock().await;
+        state.generation += 1;
+        state.replace_session(None);
+        state.pending = None;
+        // Still locked, so a window that opens now can't restore the account from the file.
         self.store.remove(TOKENS_FILE)?;
         Ok(())
     }
@@ -563,6 +562,12 @@ impl XboxService {
 
     /// Only authenticated Xbox Live requests may receive credentials or trigger renewal.
     pub async fn api<'a>(&self, call: impl Into<ServiceCall<'a>>) -> Result<Vec<u8>> {
+        let session = self.state.lock().await.capture_session;
+        self.api_in(session, call).await
+    }
+
+    /// Like `api`, but sends nothing once the account isn't the one of this capture session.
+    pub async fn api_in<'a>(&self, session: u64, call: impl Into<ServiceCall<'a>>) -> Result<Vec<u8>> {
         let call = match call.into() {
             ServiceCall::Authorized(call) => call,
             ServiceCall::PublicCatalog { step, request } => {
@@ -578,6 +583,10 @@ impl XboxService {
         };
         for attempt in 0..2 {
             let auth = self.authorized_session().await?;
+            // Renewing the sign-in can take long enough for someone else to sign in.
+            if self.state.lock().await.capture_session != session {
+                return Err(Error::Canceled);
+            }
             let url = Url::parse(&(call.url)(&auth)).map_err(|_| Error::msg("Invalid service URL."))?;
             let authorization = auth.authorization();
             let mut builder = self.http.request(
@@ -674,6 +683,49 @@ mod tests {
         );
         assert!(service.cached_capture(&item.id).await.is_none());
         assert!(service.remember_captures(original, &[item]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_is_not_sent_for_the_next_account() {
+        let store = Store::new(temp_dir("next-account"));
+        let service = XboxService::new(store.clone());
+        store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
+        service.restore().await.unwrap();
+        let renewal = service.refresh.lock().await;
+        let request = service.api(ApiCall {
+            step: "test",
+            method: reqwest::Method::GET,
+            version: "1",
+            url: &|_| "https://127.0.0.1:1/".into(),
+            body: None,
+            extra_headers: &[],
+        });
+        let next_account = async {
+            service.sign_out().await.unwrap();
+            store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
+            service.restore().await.unwrap();
+            drop(renewal);
+        };
+        assert_eq!(tokio::join!(request, next_account).0, Err(Error::Canceled));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_a_window_does_not_undo_signing_out() {
+        let store = Store::new(temp_dir("sign-out"));
+        store.ensure_dir().unwrap();
+        let service = std::sync::Arc::new(XboxService::new(store.clone()));
+        let tokens = serde_json::to_vec(&session(Duration::hours(2))).unwrap();
+        for _ in 0..500 {
+            std::fs::write(store.path(TOKENS_FILE), &tokens).unwrap();
+            service.restore().await.unwrap();
+            let window = tokio::spawn({
+                let service = service.clone();
+                async move { service.restore().await }
+            });
+            service.sign_out().await.unwrap();
+            window.await.unwrap();
+            assert!(service.account().await.is_none());
+        }
     }
 
     #[tokio::test]

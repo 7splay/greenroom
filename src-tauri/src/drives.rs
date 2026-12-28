@@ -17,60 +17,84 @@ use uuid::Uuid;
 const DRIVES_FILE: &str = "drives.json";
 const MARK: &str = ".greenroom";
 
+type Marks = BTreeMap<String, Uuid>;
+
 pub struct Drives {
     store: Store,
-    /// The marks of capture folders on other drives than the app data.
-    marks: Mutex<BTreeMap<String, Uuid>>,
-    /// Held while a folder gets its mark, so parallel downloads don't replace each other's.
+    /// The marks of capture folders on other drives than the app data. None if they can't be read:
+    /// then nobody knows which drive belongs where until the user chooses a folder.
+    marks: Mutex<Option<Marks>>,
+    /// Held while the marks change, so parallel downloads don't replace each other's.
     marking: Mutex<()>,
 }
 
 impl Drives {
     pub fn load(store: Store) -> Self {
-        let marks = store.load(DRIVES_FILE).unwrap_or_else(|error| {
-            log::write(format!("drives: {error}"));
-            None
-        });
+        let marks = match store.load(DRIVES_FILE) {
+            Ok(marks) => Some(marks.unwrap_or_default()),
+            Err(error) => {
+                log::write(format!("drives: {error}"));
+                None
+            }
+        };
         Self {
-            marks: Mutex::new(marks.unwrap_or_default()),
+            marks: Mutex::new(marks),
             marking: Mutex::default(),
             store,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Uuid>> {
+    fn lock(&self) -> MutexGuard<'_, Option<Marks>> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn known(&self, folder: &Path) -> Option<Uuid> {
-        self.lock().get(folder.to_string_lossy().as_ref()).copied()
+    fn marking(&self) -> MutexGuard<'_, ()> {
+        self.marking.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether captures can be saved in this folder now. Its drive may take a while to answer.
     pub fn available(&self, folder: &Path) -> bool {
-        match self.known(folder) {
-            Some(mark) => read_mark(folder) == Some(mark),
-            None if same_drive(folder, self.store.dir()) => folder_available(folder),
-            None => folder_available(folder) && self.mark(folder),
+        let Some(marks) = self.lock().clone() else {
+            return false;
+        };
+        if let Some(mark) = marks.get(&name(folder)) {
+            return read_mark(folder) == Some(*mark);
+        }
+        match drive_of(folder, self.store.dir()) {
+            Drive::Own => folder_available(folder),
+            Drive::Other => folder_available(folder) && self.mark(folder),
+            Drive::Missing => false,
         }
     }
 
-    /// The user chose this folder, so the drive that is there now is the right one.
-    pub fn accept(&self, folder: &Path) {
-        self.remember(folder, None);
-        self.available(folder);
+    /// The user chose this folder, so the drive that is there now is the right one. None means the
+    /// default folder.
+    pub fn accept(&self, folder: Option<&Path>) {
+        let marking = self.marking();
+        let mut marks = self.lock().clone().unwrap_or_default();
+        if let Some(folder) = folder {
+            marks.remove(&name(folder));
+        }
+        self.save(marks);
+        drop(marking);
+        if let Some(folder) = folder.filter(|folder| drive_of(folder, self.store.dir()) != Drive::Own) {
+            self.mark(folder);
+        }
     }
 
-    /// Makes sure that this folder can be recognized later.
+    /// Makes sure that this folder can be recognized later, also after a restart.
     fn mark(&self, folder: &Path) -> bool {
-        let _marking = self.marking.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mark) = self.known(folder) {
-            return read_mark(folder) == Some(mark);
+        let _marking = self.marking();
+        let Some(mut marks) = self.lock().clone() else {
+            return false;
+        };
+        if let Some(mark) = marks.get(&name(folder)) {
+            return read_mark(folder) == Some(*mark);
         }
         match read_mark(folder).map_or_else(|| write_mark(folder), Ok) {
             Ok(mark) => {
-                self.remember(folder, Some(mark));
-                true
+                marks.insert(name(folder), mark);
+                self.save(marks)
             }
             Err(error) => {
                 log::write(format!("drives: could not mark a folder ({error})"));
@@ -79,19 +103,22 @@ impl Drives {
         }
     }
 
-    fn remember(&self, folder: &Path, mark: Option<Uuid>) {
-        let folder = folder.to_string_lossy().into_owned();
-        let mut marks = self.lock();
-        let old = match mark {
-            Some(mark) => marks.insert(folder, mark),
-            None => marks.remove(&folder),
-        };
-        if old != mark {
-            if let Err(error) = self.store.save(DRIVES_FILE, &*marks) {
+    /// Nothing changes unless it can be saved.
+    fn save(&self, marks: Marks) -> bool {
+        let mut slot = self.lock();
+        if slot.as_ref() != Some(&marks) {
+            if let Err(error) = self.store.save(DRIVES_FILE, &marks) {
                 log::write(format!("drives: could not save ({error})"));
+                return false;
             }
+            *slot = Some(marks);
         }
+        true
     }
+}
+
+fn name(folder: &Path) -> String {
+    folder.to_string_lossy().into_owned()
 }
 
 fn read_mark(folder: &Path) -> Option<Uuid> {
@@ -102,8 +129,7 @@ fn read_mark(folder: &Path) -> Option<Uuid> {
 fn write_mark(folder: &Path) -> std::io::Result<Uuid> {
     std::fs::create_dir_all(folder)?;
     let path = folder.join(MARK);
-    // Left over from a drive that was pulled out too early. Never write through a link.
-    if path.symlink_metadata().is_ok() {
+    if is_blank(&path) {
         std::fs::remove_file(&path)?;
     }
     let mut options = std::fs::OpenOptions::new();
@@ -119,11 +145,44 @@ fn write_mark(folder: &Path) -> std::io::Result<Uuid> {
     Ok(mark)
 }
 
+/// A drive that was pulled out too early can leave a mark without content. Anything else in its
+/// place belongs to another program.
+fn is_blank(path: &Path) -> bool {
+    let small = path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() < 100);
+    small && std::fs::read(path).is_ok_and(|bytes| bytes.iter().all(|byte| matches!(byte, 0 | b'\n')))
+}
+
 /// Whether a folder exists or can be created. Its parent has to be there already: without the
 /// drive it is missing too or, like `/Volumes`, can't be changed.
 pub fn folder_available(folder: &Path) -> bool {
     let creatable = |parent| tempfile::tempdir_in(parent).is_ok();
     folder.is_dir() || folder.parent().is_some_and(creatable)
+}
+
+#[derive(Debug, PartialEq)]
+enum Drive {
+    /// The one with the app data.
+    Own,
+    Other,
+    /// This is a place for other drives, but there isn't one.
+    Missing,
+}
+
+/// Which drive a folder is on, or would be created on.
+fn drive_of(folder: &Path, app_data: &Path) -> Drive {
+    let for_drives = |path: &Path| {
+        let places = ["/Volumes", "/media", "/mnt", "/run/media"];
+        places.iter().any(|place| path.starts_with(place))
+    };
+    if !same_drive(folder, app_data) {
+        Drive::Other
+    } else if for_drives(folder) && !for_drives(app_data) {
+        Drive::Missing
+    } else {
+        Drive::Own
+    }
 }
 
 /// Compares where the folders are, or would be created.
@@ -165,7 +224,8 @@ mod tests {
         std::fs::create_dir(&drive).unwrap();
         let drives = load();
         assert!(drives.available(&folder), "it can be created");
-        assert!(drives.lock().is_empty() && !folder.exists());
+        assert_eq!(*drives.lock(), Some(Marks::new()));
+        assert!(!folder.exists());
 
         // From now on it counts as a folder on another drive.
         assert!(drives.mark(&folder));
@@ -185,12 +245,12 @@ mod tests {
         // Without its mark, only the user can tell that it is the right folder.
         std::fs::write(folder.join(MARK), "").unwrap();
         assert!(!drives.available(&folder));
-        drives.accept(&folder);
+        drives.accept(Some(&folder));
         assert!(drives.available(&folder));
-        assert!(drives.mark(&folder), "a broken mark is replaced");
+        assert!(drives.mark(&folder), "a blank mark is replaced");
         let mark = read_mark(&folder);
         assert!(mark.is_some());
-        drives.accept(&folder);
+        drives.accept(Some(&folder));
         assert!(
             drives.mark(&folder) && read_mark(&folder) == mark,
             "a good one stays"
@@ -208,8 +268,58 @@ mod tests {
                     scope.spawn(|| assert!(drives.mark(&folder)));
                 }
             });
-            assert_eq!(drives.known(&folder), read_mark(&folder));
+            let marks = drives.lock().clone().unwrap();
+            assert_eq!(marks.get(&name(&folder)).copied(), read_mark(&folder));
         }
+    }
+
+    #[test]
+    fn a_file_of_another_program_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let drives = Drives::load(Store::new(dir.path().join("data")));
+        for (left, replaced) in [("", true), ("\0\0\0", true), ("someone else's", false)] {
+            let folder = tempfile::tempdir_in(dir.path()).unwrap();
+            let path = folder.path().join(MARK);
+            std::fs::write(&path, left).unwrap();
+            assert_eq!(drives.mark(folder.path()), replaced, "{left:?}");
+            assert_eq!(read_mark(folder.path()).is_some(), replaced);
+            assert!(replaced || std::fs::read_to_string(&path).unwrap() == left);
+        }
+    }
+
+    #[test]
+    fn nothing_is_saved_while_nobody_knows_which_drive_belongs_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, store) = (dir.path().join("clips"), Store::new(dir.path().join("data")));
+        store.ensure_dir().unwrap();
+        // A mark that can't be remembered would be unknown after a restart.
+        std::fs::create_dir(store.path(DRIVES_FILE)).unwrap();
+        let drives = Drives::load(store.clone());
+        assert!(!drives.available(&folder) && !drives.mark(&folder));
+        drives.accept(Some(&folder));
+        assert!(!drives.available(&folder));
+        std::fs::remove_dir(store.path(DRIVES_FILE)).unwrap();
+        std::fs::write(store.path(DRIVES_FILE), "{broken").unwrap();
+        let load = || Drives::load(store.clone());
+        assert!(!load().available(&folder));
+        // Going back to the default is a choice, too.
+        for chosen in [Some(folder.as_path()), None] {
+            std::fs::write(store.path(DRIVES_FILE), "{broken").unwrap();
+            let drives = load();
+            drives.accept(chosen);
+            assert!(drives.available(&folder) && load().available(&folder));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_place_for_drives_is_not_used_without_one() {
+        let drive = |folder, app_data| drive_of(Path::new(folder), Path::new(app_data));
+        assert_eq!(drive("/media/not/there/clips", "/"), Drive::Missing);
+        // Someone keeps everything on such a drive.
+        assert_eq!(drive("/media/not/there/clips", "/media/not"), Drive::Own);
+        assert_eq!(drive("/not/there/clips", "/"), Drive::Own);
+        assert_eq!(drive("/dev/not/there", "/"), Drive::Other);
     }
 
     #[cfg(unix)]

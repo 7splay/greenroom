@@ -133,6 +133,12 @@ impl Queue {
             .any(|job| job.status == Status::Running && job.run == run)
     }
 
+    /// Whether an earlier attempt at this download lost its connection.
+    pub fn dropped(&self, run: u64) -> bool {
+        let mut jobs = self.jobs.iter();
+        jobs.any(|job| job.run == run && job.dropped_at.is_some())
+    }
+
     pub fn busy(&self) -> bool {
         self.jobs.iter().any(Job::active)
     }
