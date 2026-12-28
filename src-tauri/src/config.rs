@@ -172,16 +172,9 @@ impl SharedConfig {
     /// Saves the folder for backups or for the user's own downloads. None goes back to the default.
     /// Returns whether backups are affected.
     pub fn choose_folder(&self, backup: bool, folder: Option<&Path>) -> Result<bool> {
-        let in_use = {
-            let config = self.lock();
-            [true, false].map(|backup| config.capture_dir(backup, &self.downloads))
-        };
-        let default = if backup { &in_use[1] } else { &self.downloads };
-        // The drive may take a while to answer, so nothing else waits for this.
-        if !self.drives.accept(folder, default, &in_use) {
-            return Err(Error::msg(
-                "Greenroom can't save captures in this folder. Choose another one.",
-            ));
+        if let Some(folder) = folder {
+            // The drive may take a while to answer, so nothing else waits for this.
+            self.drives.accept(folder)?;
         }
         let name = folder.map(|folder| folder.to_string_lossy().into_owned());
         let mut slot = self.lock();
@@ -210,7 +203,7 @@ impl SharedConfig {
 
     /// Whether captures can be saved in this folder now. Its drive may take a while to answer.
     pub fn available(&self, folder: &Path) -> bool {
-        self.drives.available(folder)
+        self.drives.available(folder, folder != self.downloads)
     }
 }
 
@@ -355,21 +348,44 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_be_used_is_not_chosen() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("data"));
-        let [old, new] = ["old", "new"].map(|name| dir.path().join(name));
-        let config = SharedConfig::load(store.clone(), dir.path().join("downloads"));
+        let [old, downloads] = ["old", "downloads"].map(|name| dir.path().join(name));
+        let config = SharedConfig::load(Store::new(dir.path().join("data")), downloads.clone());
         config.choose_folder(true, Some(&old)).unwrap();
-        // Without this file, nobody could tell later which drive is the right one.
-        std::fs::create_dir(store.path("drives.json")).unwrap();
-        let config = SharedConfig::load(store, dir.path().join("downloads"));
+        // This counts as another drive, and it can't be marked.
+        let new = Path::new("/dev/not/there");
         for backup in [true, false] {
-            assert!(config.choose_folder(backup, Some(&new)).is_err());
+            assert!(config.choose_folder(backup, Some(new)).is_err());
         }
         assert_eq!(config.folder(true).unwrap(), old);
-        assert_eq!(config.folder(false).unwrap(), dir.path().join("downloads"));
+        assert_eq!(config.folder(false).unwrap(), downloads);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_an_older_version_on_another_drive_is_chosen_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let other_drive = PathBuf::from("/dev");
+        let config = SharedConfig::load(store.clone(), other_drive.clone());
+        assert!(
+            config.available(&config.folder(true).unwrap()),
+            "the system's choice"
+        );
+        store
+            .save(
+                CONFIG_FILE,
+                &serde_json::json!({"downloadDirectory": other_drive}),
+            )
+            .unwrap();
+        let config = SharedConfig::load(store, dir.path().join("downloads"));
+        assert_eq!(config.folder(true).unwrap(), other_drive);
+        assert!(!config.available(&other_drive));
+        config.choose_folder(false, None).unwrap();
+        assert!(config.available(&config.folder(true).unwrap()));
     }
 
     #[test]
