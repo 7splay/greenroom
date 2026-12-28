@@ -496,17 +496,19 @@ impl XboxService {
 }
 
 impl XboxService {
-    /// Valid session, renewing silently: XSTS only while the SISU tokens last, otherwise
-    /// refresh token → device token → SISU authorize → XSTS.
-    pub async fn authorized_session(&self) -> Result<Session> {
+    /// The account of this capture session with valid tokens, renewing them silently: XSTS only
+    /// while the SISU tokens last, otherwise refresh token → device token → SISU authorize → XSTS.
+    async fn authorized(&self, capture_session: u64) -> Result<Session> {
         let _renewal = self.refresh.lock().await;
-        let (saved, capture_session) = {
+        let saved = {
             let state = self.state.lock().await;
-            let saved = state
-                .session
-                .clone()
-                .ok_or_else(|| Error::SignInRequired("Sign in first.".into()))?;
-            (saved, state.capture_session)
+            let saved = state.session.clone();
+            let saved = saved.ok_or_else(|| Error::SignInRequired("Sign in first.".into()))?;
+            // Someone else may have signed in while this waited for its turn.
+            if state.capture_session != capture_session {
+                return Err(Error::Canceled);
+            }
+            saved
         };
         let now = Utc::now();
         let margin = Duration::seconds(MARGIN_SECONDS);
@@ -564,8 +566,10 @@ impl XboxService {
         self.authorize(&access, &refresh, &device, None).await
     }
 
-    async fn expire_xsts(&self) {
-        if let Some(session) = self.state.lock().await.session.as_mut() {
+    async fn expire_xsts(&self, capture_session: u64) {
+        let mut state = self.state.lock().await;
+        let current = state.capture_session == capture_session;
+        if let Some(session) = state.session.as_mut().filter(|_| current) {
             session.expires_at = chrono::DateTime::<Utc>::UNIX_EPOCH;
         }
     }
@@ -592,11 +596,7 @@ impl XboxService {
             }
         };
         for attempt in 0..2 {
-            let auth = self.authorized_session().await?;
-            // Renewing the sign-in can take long enough for someone else to sign in.
-            if self.state.lock().await.capture_session != session {
-                return Err(Error::Canceled);
-            }
+            let auth = self.authorized(session).await?;
             let url = Url::parse(&(call.url)(&auth)).map_err(|_| Error::msg("Invalid service URL."))?;
             let authorization = auth.authorization();
             let mut builder = self.http.request(
@@ -619,7 +619,7 @@ impl XboxService {
                     "step={} 401, forcing token refresh and retrying once",
                     call.step
                 ));
-                self.expire_xsts().await;
+                self.expire_xsts(session).await;
                 continue;
             }
             check(&response, url.host_str().unwrap_or("Xbox"))?;
@@ -739,6 +739,24 @@ mod tests {
         assert!(service.keep_renewed(started, old).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn a_late_answer_does_not_disturb_the_next_account() {
+        let store = Store::new(temp_dir("late-answer"));
+        let service = XboxService::new(store.clone());
+        store.save(TOKENS_FILE, &session(Duration::hours(2))).unwrap();
+        service.restore().await.unwrap();
+        let old = service.capture_session().await.unwrap();
+        let next = session(Duration::hours(2));
+        service.state.lock().await.replace_session(Some(next));
+        let current = service.capture_session().await.unwrap();
+        // Xbox no longer accepts the old account's token.
+        service.expire_xsts(old).await;
+        assert!(service.authorized(current).await.is_ok());
+        // Even if the new one has to be renewed, it isn't for the old account's sake.
+        service.expire_xsts(current).await;
+        assert_eq!(service.authorized(old).await.unwrap_err(), Error::Canceled);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn opening_a_window_does_not_undo_signing_out() {
         let store = Store::new(temp_dir("sign-out"));
@@ -779,12 +797,12 @@ mod tests {
         let capture_session = service.capture_session().await.unwrap();
         assert_eq!(service.restore().await.unwrap().xuid, account.xuid);
         assert_eq!(service.capture_session().await.unwrap(), capture_session);
-        let auth = service.authorized_session().await.unwrap();
+        let auth = service.authorized(capture_session).await.unwrap();
         assert_eq!(auth.authorization(), "XBL3.0 x=h;x");
         service.sign_out().await.unwrap();
         assert!(!store.path(TOKENS_FILE).exists());
         assert_eq!(
-            service.authorized_session().await.unwrap_err(),
+            service.authorized(capture_session).await.unwrap_err(),
             Error::SignInRequired("Sign in first.".into())
         );
     }

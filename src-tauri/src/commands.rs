@@ -251,12 +251,14 @@ pub async fn delete_captures(state: State<'_, AppState>, captures: Vec<Capture>)
     if captures.len() > 200 {
         return Err(Error::msg("Delete at most 200 captures at a time."));
     }
+    // Someone else may sign in before all of them are deleted.
+    let session = state.service.capture_session().await?;
     let mut outcome = DeleteOutcome {
         deleted: Vec::new(),
         failed: Vec::new(),
     };
     for capture in captures {
-        match state.service.delete_capture(&capture).await {
+        match state.service.delete_capture(session, &capture).await {
             Ok(()) => outcome.deleted.push(capture.id),
             Err(error @ (Error::SignInRequired(_) | Error::Canceled)) => return Err(error),
             Err(error) => outcome.failed.push(DeleteFailure {

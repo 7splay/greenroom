@@ -161,6 +161,8 @@ class CaptureStore {
     let thrown: unknown = null;
     try {
       for (const batch of batches(targets, DELETE_BATCH)) {
+        // The rest is none of the next account's business.
+        if (session !== this.session) break;
         const outcome = await api.deleteCaptures(batch);
         deletedIds.push(...outcome.deleted);
         messages.push(...outcome.failed.map((f) => f.message));
@@ -170,7 +172,7 @@ class CaptureStore {
     } finally {
       if (session === this.session) for (const c of targets) this.deleting.delete(c.id);
     }
-    if (thrown) app.fail(thrown);
+    if (thrown && session === this.session) app.fail(thrown);
     const deleted = new Set(deletedIds);
     if (session !== this.session) return deleted.size;
     const kept = targets.filter((c) => !deleted.has(c.id));

@@ -349,20 +349,20 @@ impl XboxService {
         Ok(all)
     }
 
-    /// Permanently deletes a clip or screenshot from Xbox cloud storage.
-    pub async fn delete_capture(&self, capture: &Capture) -> Result<()> {
+    /// Permanently deletes a clip or screenshot of this session's account from Xbox cloud storage.
+    pub async fn delete_capture(&self, session: u64, capture: &Capture) -> Result<()> {
         let (url, payload) = delete_request(capture.kind, &capture.content_id)?;
         let body = move |_: &super::xal::Session| payload.clone();
         let step = format!("delete {}", capture.kind.endpoint());
-        self.api(ApiCall {
+        let call = ApiCall {
             step: &step,
             method: reqwest::Method::DELETE,
             version: "2",
             url: &|_| url.clone(),
             body: Some(&body),
             extra_headers: &[],
-        })
-        .await?;
+        };
+        self.api_in(session, call).await?;
         log::write(format!("deleted one {}", capture.kind.endpoint()));
         self.forget_capture(&capture.id).await;
         Ok(())

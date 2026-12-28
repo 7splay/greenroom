@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { api, type Capture, type CaptureChunk } from "./api";
+import { DELETE_BATCH } from "./capture-list";
 import { captures } from "./captures.svelte";
 import { app } from "./state.svelte";
 
@@ -70,6 +71,23 @@ it("doesn't restore a deleted clip from an older response", async () => {
   resolve({ items: [old], next: null });
   await pending;
   expect(captures.items).toEqual([]);
+});
+
+it("leaves the next account alone when someone signs out during a deletion", async () => {
+  const many = Array.from({ length: DELETE_BATCH + 1 }, (_, i) => ({ ...clip(1), id: String(i) }));
+  const remove = vi.mocked(api.deleteCaptures);
+  remove.mockImplementationOnce(async () => {
+    signOut();
+    return { deleted: [], failed: [] };
+  });
+  await captures.remove(many);
+  expect(remove).toHaveBeenCalledTimes(1);
+  remove.mockImplementationOnce(async () => {
+    signOut();
+    throw { kind: "signInRequired", message: "Sign in again." };
+  });
+  await captures.remove([clip(1)]);
+  expect(app.fail).not.toHaveBeenCalled();
 });
 
 it("ignores an old session's response after sign-out", async () => {
