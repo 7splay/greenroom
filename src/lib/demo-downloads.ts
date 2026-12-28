@@ -113,8 +113,14 @@ export class DemoDownloads {
     }
   }
 
+  /** Does something after a while, unless the user signs out or it starts over. */
+  private later(id: string, ms: number, action: () => void) {
+    clearTimeout(this.timers.get(id));
+    this.timers.set(id, setTimeout(action, ms));
+  }
+
   private step(item: Capture, total: number, count: number) {
-    const next = setTimeout(() => {
+    this.later(item.id, STEP_MS, () => {
       if (count < STEPS) {
         const progress = { bytes: (total * count) / STEPS, total, rate: (total * 1000) / (STEPS * STEP_MS) };
         this.jobs.set(item.id, { ...this.jobs.get(item.id)!, ...progress });
@@ -130,8 +136,7 @@ export class DemoDownloads {
       const busy = [...this.jobs.values()].some((j) => j.status === "queued" || j.status === "running");
       if (!busy && this.status.preferences.notify)
         this.report({ type: "notice", kind: "saved", text: "Downloads finished." });
-    }, STEP_MS);
-    this.timers.set(item.id, next);
+    });
   }
 
   cancel(id?: string) {
@@ -147,6 +152,7 @@ export class DemoDownloads {
   stop() {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.jobs.clear();
+    this.status = { ...this.status, checking: false, lastCheck: null };
   }
 
   clear() {
@@ -169,6 +175,6 @@ export class DemoDownloads {
 
   check() {
     this.setStatus({ checking: true });
-    setTimeout(() => this.setStatus({ checking: false, lastCheck: Date.now() }), 600);
+    this.later("check", 600, () => this.setStatus({ checking: false, lastCheck: Date.now() }));
   }
 }

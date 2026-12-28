@@ -15,11 +15,13 @@ it("starts over after canceling and ends when the user signs out", () => {
   downloads.retry("a");
   vi.advanceTimersByTime(1900);
   expect(status()).toBe("running");
+  downloads.check();
   downloads.stop();
   events = [];
   vi.advanceTimersByTime(5000);
   expect(events).toEqual([]);
   downloads.watch((event) => events.push(event));
-  expect(events[0]).toMatchObject({ jobs: [], files: {} });
+  const nothing = { jobs: [], files: {}, status: { checking: false, lastCheck: null } };
+  expect(events[0]).toMatchObject(nothing);
   vi.useRealTimers();
 });
