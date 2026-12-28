@@ -84,11 +84,15 @@ impl Config {
         config
     }
 
+    /// The folder that the user chose for backups, or for their own downloads.
+    fn chosen(&self, backup: bool) -> Option<&String> {
+        let own = self.backup_directory.as_ref().filter(|_| backup);
+        own.or(self.download_directory.as_ref())
+    }
+
     /// Where backups, or the user's own downloads, are saved. `downloads` is the default.
     fn capture_dir(&self, backup: bool, downloads: &Path) -> PathBuf {
-        let chosen = self.backup_directory.as_ref().filter(|_| backup);
-        chosen
-            .or(self.download_directory.as_ref())
+        self.chosen(backup)
             .map_or_else(|| downloads.to_owned(), PathBuf::from)
     }
 
@@ -172,9 +176,11 @@ impl SharedConfig {
     /// Saves the folder for backups or for the user's own downloads. None goes back to the default.
     /// Returns whether backups are affected.
     pub fn choose_folder(&self, backup: bool, folder: Option<&Path>) -> Result<bool> {
-        if let Some(folder) = folder {
-            // The drive may take a while to answer, so nothing else waits for this.
-            self.drives.accept(folder)?;
+        // The drive may take a while to answer, so nothing else waits for this.
+        match folder {
+            Some(folder) => self.drives.accept(folder)?,
+            None if !backup || self.get().chosen(false).is_none() => self.accept_default()?,
+            None => {}
         }
         let name = folder.map(|folder| folder.to_string_lossy().into_owned());
         let mut slot = self.lock();
@@ -201,9 +207,30 @@ impl SharedConfig {
         Ok(affected)
     }
 
-    /// Whether captures can be saved in this folder now. Its drive may take a while to answer.
-    pub fn available(&self, folder: &Path) -> bool {
-        self.drives.available(folder, folder != self.downloads)
+    /// The user turns on backups, right below the folder that Settings shows. If they never chose
+    /// one, that is the system's own folder, and its drive has to be recognized from now on.
+    pub fn confirm_backup_folder(&self) -> Result<()> {
+        if self.get().chosen(true).is_some() {
+            return Ok(());
+        }
+        self.accept_default()
+    }
+
+    /// The user wants the system's own folder. The first time, its drive is the right one.
+    fn accept_default(&self) -> Result<()> {
+        if self.drives.knows(&self.downloads) {
+            return Ok(());
+        }
+        self.drives.accept(&self.downloads)
+    }
+
+    /// Whether backups, or the user's own downloads, can be saved in this folder now. Its drive may
+    /// take a while to answer.
+    pub fn available(&self, folder: &Path, backup: bool) -> bool {
+        // What the user downloads goes to the system's own folder on any drive, like in other
+        // programs. Backups go on without them, so they need the right one.
+        let default = folder == self.downloads && self.get().chosen(false).is_none();
+        self.drives.available(folder, default && !backup)
     }
 }
 
@@ -348,44 +375,82 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    /// Every folder is on another drive than the app data.
+    fn on_other_drives(store: &Store, downloads: &Path) -> SharedConfig {
+        SharedConfig {
+            drives: Drives::elsewhere(store.clone()),
+            ..SharedConfig::load(store.clone(), downloads.into())
+        }
+    }
+
     #[test]
     fn a_folder_that_cannot_be_used_is_not_chosen() {
         let dir = tempfile::tempdir().unwrap();
-        let [old, downloads] = ["old", "downloads"].map(|name| dir.path().join(name));
-        let config = SharedConfig::load(Store::new(dir.path().join("data")), downloads.clone());
+        let [old, downloads, new] = ["old", "downloads", "new"].map(|name| dir.path().join(name));
+        let config = on_other_drives(&Store::new(dir.path().join("data")), &downloads);
+        std::fs::create_dir(&old).unwrap();
         config.choose_folder(true, Some(&old)).unwrap();
-        // This counts as another drive, and it can't be marked.
-        let new = Path::new("/dev/not/there");
+        // Their drives just disappeared.
         for backup in [true, false] {
-            assert!(config.choose_folder(backup, Some(new)).is_err());
+            assert!(config.choose_folder(backup, Some(&new)).is_err());
+            assert!(config.choose_folder(backup, None).is_err());
         }
         assert_eq!(config.folder(true).unwrap(), old);
         assert_eq!(config.folder(false).unwrap(), downloads);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_folder_of_an_older_version_on_another_drive_is_chosen_again() {
+    fn backups_need_a_drive_that_can_be_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        let swap = || {
+            let _ = std::fs::remove_dir_all(&downloads);
+            std::fs::create_dir(&downloads).unwrap();
+        };
+        swap();
+        let config = on_other_drives(&Store::new(dir.path().join("data")), &downloads);
+        let available = |backup| config.available(&downloads, backup);
+        assert!(
+            available(false),
+            "the system's own folder is fine for the user's downloads"
+        );
+        assert!(!available(true));
+        config.confirm_backup_folder().unwrap();
+        assert!(available(true));
+        swap();
+        config.confirm_backup_folder().unwrap();
+        config.choose_folder(true, None).unwrap();
+        assert!(
+            !available(true) && !available(false),
+            "another drive in its place"
+        );
+        config.choose_folder(false, Some(&downloads)).unwrap();
+        assert!(available(true) && available(false));
+        // Now it is the user's choice, even though it is the same folder.
+        swap();
+        config.confirm_backup_folder().unwrap();
+        assert!(!available(true) && !available(false));
+    }
+
+    #[test]
+    fn a_folder_that_an_older_version_used_on_another_drive_is_chosen_again() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"));
-        let other_drive = PathBuf::from("/dev");
-        let config = SharedConfig::load(store.clone(), other_drive.clone());
-        assert!(
-            config.available(&config.folder(true).unwrap()),
-            "the system's choice"
-        );
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        // Also if it is the system's own folder.
         store
-            .save(
-                CONFIG_FILE,
-                &serde_json::json!({"downloadDirectory": other_drive}),
-            )
+            .save(CONFIG_FILE, &serde_json::json!({"downloadDirectory": downloads}))
             .unwrap();
-        let config = SharedConfig::load(store, dir.path().join("downloads"));
-        assert_eq!(config.folder(true).unwrap(), other_drive);
-        assert!(!config.available(&other_drive));
+        let config = on_other_drives(&store, &downloads);
+        config.confirm_backup_folder().unwrap();
+        for backup in [true, false] {
+            assert!(!config.available(&downloads, backup));
+        }
         config.choose_folder(false, None).unwrap();
-        assert!(config.available(&config.folder(true).unwrap()));
+        for backup in [true, false] {
+            assert!(config.available(&downloads, backup));
+        }
     }
 
     #[test]

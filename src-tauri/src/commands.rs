@@ -343,6 +343,9 @@ pub async fn clear_downloads(state: State<'_, AppState>) -> Result<()> {
 
 #[tauri::command]
 pub async fn configure_backup(state: State<'_, AppState>, preferences: Preferences) -> Result<()> {
+    if preferences.since.is_some() && !state.transfers.overview().backing_up {
+        blocking(|| state.config.confirm_backup_folder())?;
+    }
     state.transfers.configure(preferences).await
 }
 
@@ -396,7 +399,7 @@ pub fn open_folder(app: &AppHandle, backup: Option<bool>) -> Result<()> {
     let backup = backup.unwrap_or_else(|| state.transfers.overview().backing_up);
     let folder = state.config.folder(backup)?;
     // Nothing may have been saved yet.
-    if !state.config.available(&folder) || std::fs::create_dir_all(&folder).is_err() {
+    if !state.config.available(&folder, backup) || std::fs::create_dir_all(&folder).is_err() {
         return Err(Error::msg(
             "The folder isn't available. Reconnect its drive, or choose a folder in Settings.",
         ));
@@ -556,7 +559,7 @@ pub async fn reset_download_directory(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Settings> {
-    if state.config.choose_folder(backup.unwrap_or_default(), None)? {
+    if blocking(|| state.config.choose_folder(backup.unwrap_or_default(), None))? {
         state.transfers.folder_changed();
     }
     log::write("settings: download folder reset");

@@ -47,17 +47,21 @@ impl Drives {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether this folder has a mark, so it can be recognized.
+    pub fn knows(&self, folder: &Path) -> bool {
+        self.lock().contains_key(&name(folder))
+    }
+
     /// Whether captures can be saved in this folder now. Its drive may take a while to answer.
-    /// `chosen` is false for the system's own Downloads folder.
-    pub fn available(&self, folder: &Path, chosen: bool) -> bool {
+    /// Without a mark, another drive will only do if `any_drive` is fine.
+    pub fn available(&self, folder: &Path, any_drive: bool) -> bool {
         let mark = self.lock().get(&name(folder)).copied();
         if mark.is_some() {
             return read_mark(folder) == mark;
         }
         match (self.drive_of)(folder, self.store.dir()) {
             Drive::Own => folder_available(folder),
-            // Only the user can tell whether that is the right one.
-            Drive::Other => !chosen && folder_available(folder),
+            Drive::Other => any_drive && folder_available(folder),
             Drive::Missing => false,
         }
     }
@@ -89,6 +93,15 @@ impl Drives {
             *slot = marks;
         }
         Ok(())
+    }
+
+    /// Every folder counts as one on another drive than the app data.
+    #[cfg(test)]
+    pub(crate) fn elsewhere(store: Store) -> Self {
+        Self {
+            drive_of: |_, _| Drive::Other,
+            ..Self::load(store)
+        }
     }
 }
 
@@ -208,12 +221,8 @@ mod tests {
         Drives::load(Store::new(dir.path().join("data")))
     }
 
-    /// Every folder counts as one on another drive than the app data.
     fn on_other_drives(dir: &tempfile::TempDir) -> Drives {
-        Drives {
-            drive_of: |_, _| Drive::Other,
-            ..load(dir)
-        }
+        Drives::elsewhere(Store::new(dir.path().join("data")))
     }
 
     #[test]
@@ -225,7 +234,7 @@ mod tests {
         let drives = on_other_drives(&dir);
         drives.accept(&folder).unwrap();
         for drives in [drives, on_other_drives(&dir)] {
-            let available = || drives.available(&folder, true);
+            let available = || drives.available(&folder, false);
             assert!(available());
             std::fs::rename(&drive, &unplugged).unwrap();
             assert!(!available());
@@ -248,7 +257,7 @@ mod tests {
         for folder in [&folder, &other] {
             std::fs::create_dir(folder).unwrap();
         }
-        let available = |folder: &Path| on_other_drives(&dir).available(folder, true);
+        let available = |folder: &Path| on_other_drives(&dir).available(folder, false);
         assert!(!available(&folder), "older versions didn't mark it");
         let file = load(&dir).store.path(DRIVES_FILE);
         let lose: [fn(&Path) -> std::io::Result<()>; 2] = [
@@ -261,8 +270,7 @@ mod tests {
             lose(&file).unwrap();
             assert!(!available(&folder));
         }
-        // Nobody chose the system's own folder, so there is nothing to compare it with.
-        assert!(on_other_drives(&dir).available(&other, false));
+        assert!(on_other_drives(&dir).available(&other, true), "any drive will do");
         assert!(read_mark(&other).is_none());
     }
 
@@ -271,7 +279,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (drives, folder) = (load(&dir), dir.path().join("clips"));
         assert!(
-            drives.available(&folder, true) && !folder.exists(),
+            drives.available(&folder, false) && !folder.exists(),
             "it can be created"
         );
         std::fs::create_dir(&folder).unwrap();
@@ -279,9 +287,9 @@ mod tests {
         // The files were copied from the other drive since then.
         std::fs::remove_file(folder.join(MARK)).unwrap();
         let drives = load(&dir);
-        assert!(!drives.available(&folder, true));
+        assert!(!drives.available(&folder, false));
         drives.accept(&folder).unwrap();
-        assert!(drives.available(&folder, true) && load(&dir).available(&folder, true));
+        assert!(drives.available(&folder, false) && load(&dir).available(&folder, false));
         assert!(read_mark(&folder).is_none());
     }
 
@@ -300,16 +308,16 @@ mod tests {
         assert!(empty_place.accept(&folder).is_err() && read_mark(&folder).is_none());
         // A mark that can't be remembered would be unknown after a restart.
         std::fs::create_dir_all(drives.store.path(DRIVES_FILE)).unwrap();
-        assert!(drives.accept(&folder).is_err() && !drives.available(&folder, true));
+        assert!(drives.accept(&folder).is_err() && !drives.available(&folder, false));
         std::fs::remove_dir(drives.store.path(DRIVES_FILE)).unwrap();
         drives.accept(&folder).unwrap();
-        assert!(drives.available(&folder, true));
+        assert!(drives.available(&folder, false));
         // Another drive is in its place now, and another program uses a file with that name there.
         std::fs::write(folder.join(MARK), "someone else's").unwrap();
-        assert!(drives.accept(&folder).is_err() && !drives.available(&folder, true));
+        assert!(drives.accept(&folder).is_err() && !drives.available(&folder, false));
         // Whatever comes next, it isn't what the user chose.
         std::fs::remove_file(folder.join(MARK)).unwrap();
-        assert!(!drives.available(&folder, true) && read_mark(&folder).is_none());
+        assert!(!drives.available(&folder, false) && read_mark(&folder).is_none());
     }
 
     #[test]

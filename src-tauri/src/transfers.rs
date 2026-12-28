@@ -60,8 +60,8 @@ pub trait Backend: Send + Sync + 'static {
     fn store(&self) -> &Store;
     /// Where backups, or the user's own downloads, are saved.
     fn folder(&self, automatic: bool) -> Result<PathBuf>;
-    /// Whether captures can be saved there. Its drive may take a while to answer.
-    fn available(&self, folder: &Path) -> bool;
+    /// Whether they can be saved in this folder now. Its drive may take a while to answer.
+    fn available(&self, folder: &Path, automatic: bool) -> bool;
     /// Only answers as long as `session` is signed in.
     fn page(
         &self,
@@ -708,7 +708,7 @@ impl<B: Backend> Transfers<B> {
     }
 
     fn require(&self, folder: &Path, automatic: bool) -> Result<()> {
-        if blocking(|| self.backend.available(folder)) {
+        if blocking(|| self.backend.available(folder, automatic)) {
             return Ok(());
         }
         let name = if automatic { "backup" } else { "download" };
@@ -1331,8 +1331,8 @@ impl Backend for Live {
         self.config.folder(automatic)
     }
 
-    fn available(&self, folder: &Path) -> bool {
-        self.config.available(folder)
+    fn available(&self, folder: &Path, automatic: bool) -> bool {
+        self.config.available(folder, automatic)
     }
 
     async fn page(&self, session: u64, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
@@ -1417,7 +1417,7 @@ mod tests {
                 self.dir.path().join("downloads")
             })
         }
-        fn available(&self, folder: &Path) -> bool {
+        fn available(&self, folder: &Path, _: bool) -> bool {
             while self.stuck.lock().unwrap().as_deref() == Some(folder) {
                 std::thread::sleep(Duration::from_millis(1));
             }
