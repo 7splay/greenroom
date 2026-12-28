@@ -110,6 +110,19 @@ impl SavedFile {
         self.bytes == other.bytes && apart <= Duration::from_secs(2)
     }
 
+    /// Whether this is the same file, and not one that took its place.
+    fn is(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            let file = |saved: &Self| (saved.device, saved.inode, saved.bytes);
+            file(self) == file(other)
+        }
+        #[cfg(not(unix))]
+        {
+            self.matches(other)
+        }
+    }
+
     fn inspect(path: &Path) -> std::io::Result<Self> {
         Self::new(&path.symlink_metadata()?)
     }
@@ -464,8 +477,7 @@ impl PendingFile {
                 }
             }
             // Another program may have been faster to put something else there. That isn't ours.
-            let found = SavedFile::inspect(&path).ok();
-            let found = found.filter(|found| found.bytes == ours.bytes);
+            let found = SavedFile::inspect(&path).ok().filter(|found| found.is(&ours));
             return Ok(placed(found.unwrap_or(ours)));
         }
         Err(Error::msg(
@@ -791,6 +803,22 @@ mod tests {
         };
         drop(staged(dir.path(), "").place_with(replaced, |_| false).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        // Even a file of the same size.
+        std::fs::remove_file(&path).unwrap();
+        let synced = |from: &Dir, name: &OsStr, to: &Dir, new: &str| {
+            let copy = dir.path().join("copy");
+            std::fs::write(&copy, b"another")?;
+            // Files that come from another computer keep their dates.
+            #[cfg(windows)]
+            std::fs::File::options()
+                .write(true)
+                .open(&copy)?
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+            move_to_new_name(from, name, to, new)?;
+            std::fs::rename(copy, &path)
+        };
+        drop(staged(dir.path(), "").place_with(synced, |_| false).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
