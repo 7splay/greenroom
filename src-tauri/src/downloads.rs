@@ -176,12 +176,25 @@ impl Archive {
         self.folders.extend(later.folders.clone());
     }
 
-    /// Whether a capture was saved in this folder. Older versions only kept the file's path.
+    /// Whether a capture was saved in this backup or download folder.
     pub fn saved_in(&self, id: &str, folder: &Path) -> bool {
-        match self.folders.get(id) {
-            Some(saved) => saved == folder,
-            None => self.files.get(id).is_some_and(|file| file.starts_with(folder)),
+        self.folders.get(id).is_some_and(|saved| saved == folder)
+    }
+
+    /// Adds what older versions didn't write down: in which of the chosen `folders` they saved each
+    /// file. Returns whether anything was missing.
+    pub fn learn_folders(&mut self, folders: &[PathBuf]) -> bool {
+        let known = self.folders.len();
+        for (id, file) in &self.files {
+            self.folders.entry(id.clone()).or_insert_with(|| {
+                let around = folders.iter().filter(|folder| file.starts_with(folder));
+                let closest = around.max_by_key(|folder| folder.components().count());
+                // Another folder was chosen since then.
+                let unknown = || file.parent().unwrap_or(file).to_owned();
+                closest.cloned().unwrap_or_else(unknown)
+            });
         }
+        self.folders.len() > known
     }
 
     /// Whether both know the same file for a capture. One that was saved again is another file,
@@ -823,10 +836,27 @@ mod tests {
         assert!(archive.saved_in("id", &old));
         assert!(!archive.saved_in("id", &dir.path().join("videos")));
         assert!(!archive.saved_in("unknown", &old));
-        // Without that information, any folder around the file has to do.
-        archive.folders.clear();
-        assert!(archive.saved_in("id", &dir.path().join("videos")));
-        assert!(!archive.saved_in("id", &dir.path().join("elsewhere")));
+    }
+
+    #[test]
+    fn learns_where_older_versions_saved_their_files() {
+        let mut archive = Archive::default();
+        let [videos, backup] = ["/videos", "/videos/backup"].map(PathBuf::from);
+        for (id, file) in [
+            ("download", "/videos/a.mp4"),
+            ("backup", "/videos/backup/halo/b.mp4"),
+            ("earlier", "/clips/c.mp4"),
+        ] {
+            archive.files.insert(id.into(), file.into());
+        }
+        assert!(archive.learn_folders(&[videos.clone(), backup.clone()]));
+        assert!(archive.saved_in("download", &videos));
+        assert!(archive.saved_in("backup", &backup) && !archive.saved_in("backup", &videos));
+        assert!(archive.saved_in("earlier", Path::new("/clips")));
+        // Folders that are chosen later don't change that.
+        let learned = archive.folders.clone();
+        assert!(!archive.learn_folders(&["/videos/backup/halo".into()]));
+        assert!(archive.folders == learned);
     }
 
     #[test]

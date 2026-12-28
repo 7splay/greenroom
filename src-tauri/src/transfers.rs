@@ -471,8 +471,12 @@ impl<B: Backend> Transfers<B> {
         let result = loaded.map(|mut archive| {
             state.status.preferences = archive.preferences.clone().unwrap_or_default().sanitize();
             // Downloads from the time when the history couldn't be read.
-            if !state.archive.files.is_empty() {
-                archive.absorb(&state.archive);
+            let missed = !state.archive.files.is_empty();
+            archive.absorb(&state.archive);
+            // Without the settings, nobody knows which folders were in use.
+            let folders = [true, false].map(|automatic| self.backend.folder(automatic));
+            let folders: Result<Vec<_>> = folders.into_iter().collect();
+            if archive.learn_folders(&folders.unwrap_or_default()) || missed {
                 if let Err(error) = self.backend.store().save(&state.name, &archive) {
                     log::write(format!("capture: archive write failed ({error})"));
                 }
@@ -2024,6 +2028,24 @@ mod tests {
             jobs(&transfers).is_empty(),
             "deleted files stay deleted after all"
         );
+    }
+
+    #[tokio::test]
+    async fn remembers_where_older_versions_saved_backups() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], restore()).await;
+        check(&transfers).await;
+        assert_eq!(downloaded(&transfers), ["a"]);
+        let store = &transfers.backend.store;
+        let mut old: serde_json::Value = store.load("captures-1.json").unwrap().unwrap();
+        old.as_object_mut().unwrap().remove("folders");
+        store.save("captures-1.json", &old).unwrap();
+        std::fs::remove_file(path_of(&transfers, "a")).unwrap();
+        transfers.stop();
+        transfers.start().await.unwrap();
+        let archive = Archive::read(store, "captures-1.json").unwrap();
+        assert!(archive.saved_in("a", &transfers.backend.folder(true).unwrap()));
+        check(&transfers).await;
+        assert_eq!(downloaded(&transfers), ["a"]);
     }
 
     #[tokio::test]
