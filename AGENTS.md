@@ -13,7 +13,8 @@ src-tauri/src/
   lib.rs            app setup, plugins, command registration
   commands.rs       #[tauri::command] layer: thin wrappers around XboxService
   config.rs         user settings (config.json)
-  background.rs     running without a window: tray icon, notifications, opening the window again
+  background.rs     running without a window: tray icon, notifications, login item, opening the
+                    window again
   transfers.rs      download worker: queue, backup schedule, retries; reports events to the UI
   queue.rs          state of the download queue (pure, tested)
   downloads.rs      streaming capture downloads and the per-account history of saved files

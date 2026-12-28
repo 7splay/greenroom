@@ -204,7 +204,7 @@ pub fn open_or_focus(app: &AppHandle, state: &AppState, console_id: &str, name: 
     }
 
     let url = stream_url()?;
-    let bounds = state.config().stream_bounds(id);
+    let bounds = state.config.get().stream_bounds(id);
     let bindings = state.keymap().bindings;
     let init_script = build_init_script(&bindings);
 
@@ -317,7 +317,8 @@ fn persist_bounds(
     }
     let _ = app
         .state::<AppState>()
-        .update_config(|config| config.set_stream_bounds(console_id, next));
+        .config
+        .update(|config| config.set_stream_bounds(console_id, next));
 }
 
 pub fn update_open_windows_keymap(app: &AppHandle, bindings: &BTreeMap<String, Option<String>>) {

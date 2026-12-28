@@ -1,11 +1,12 @@
-//! Keeps Greenroom useful without a window: the tray icon, notifications and opening the window
-//! again. The downloads themselves run in [`crate::transfers`].
+//! Keeps Greenroom useful without a window: the tray icon, notifications, starting at login and
+//! opening the window again. The downloads themselves run in [`crate::transfers`].
 
 use crate::commands::{self, AppState};
 use crate::transfers::{Event, Overview};
-use crate::xbox::log;
+use crate::xbox::{log, Error, Result};
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -27,10 +28,38 @@ struct Tray {
     shown: Option<Overview>,
 }
 
+/// Where the open window listens for download updates.
+#[derive(Default)]
+struct Watcher {
+    /// Counts listeners, so one that took long to get ready can't replace a newer one.
+    latest: u64,
+    updates: Option<Channel<Event>>,
+}
+
+impl Watcher {
+    /// Announces a listener and returns its number.
+    fn expect(&mut self) -> u64 {
+        self.latest += 1;
+        self.latest
+    }
+
+    /// Does nothing if the window closed meanwhile or another listener was announced.
+    fn attach(&mut self, number: u64, updates: Channel<Event>, snapshot: Event) {
+        if self.latest == number {
+            let _ = updates.send(snapshot);
+            self.updates = Some(updates);
+        }
+    }
+
+    fn close(&mut self) {
+        self.latest += 1;
+        self.updates = None;
+    }
+}
+
 #[derive(Default)]
 pub struct Background {
-    /// Where the open window listens for download updates.
-    watcher: Mutex<Option<Channel<Event>>>,
+    watcher: Mutex<Watcher>,
     /// The user is looking at the window.
     focused: AtomicBool,
     /// Only one window may open at a time.
@@ -50,12 +79,53 @@ fn started_hidden(args: impl IntoIterator<Item = String>) -> bool {
 
 /// Closing the window leaves Greenroom running.
 fn stays_running(app: &AppHandle) -> bool {
-    app.state::<AppState>().config().background
+    app.state::<AppState>().config.get().background
+}
+
+/// The entry that starts Greenroom without a window when the user logs in.
+fn login_item(app: &AppHandle) -> Result<AutoLaunch> {
+    let program = std::env::current_exe()?;
+    // An AppImage runs from a temporary folder, so point to the file itself.
+    #[cfg(target_os = "linux")]
+    let program = app.env().appimage.map_or(program, std::path::PathBuf::from);
+    AutoLaunchBuilder::new()
+        .set_app_name(&app.package_info().name)
+        .set_app_path(&program.to_string_lossy())
+        .set_args(&[FLAG])
+        // By default, Windows would start it for everyone when Greenroom runs as administrator.
+        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
+        .build()
+        .map_err(|error| Error::Message(error.to_string()))
+}
+
+pub fn starts_at_login(app: &AppHandle) -> bool {
+    login_item(app).is_ok_and(|item| item.is_enabled().unwrap_or_default())
+}
+
+pub fn start_at_login(app: &AppHandle, enabled: bool) -> Result<()> {
+    let item = login_item(app)?;
+    let changed = if enabled { item.enable() } else { item.disable() };
+    changed.map_err(|error| {
+        log::write(format!("login item: could not change ({error})"));
+        Error::msg("Couldn't change whether Greenroom starts at login.")
+    })
 }
 
 /// Opens the window, or only the tray icon at login, and resumes backups.
 pub fn start(app: &mut App, updated: bool) -> tauri::Result<()> {
     let handle = app.handle().clone();
+    if starts_at_login(&handle) {
+        // An AppImage has a new name after an update.
+        if cfg!(all(target_os = "linux", not(debug_assertions))) {
+            let _ = start_at_login(&handle, true);
+        }
+        // Going back to 0.3.0 for a while loses this setting, but not the login item.
+        if !stays_running(&handle) {
+            let config = &app.state::<AppState>().config;
+            let restored = config.update(|config| config.background = true);
+            log::write(format!("background setting restored: {}", restored.is_ok()));
+        }
+    }
     // An update restarts Greenroom with its old arguments, but then the user is waiting for it.
     let hidden = stays_running(&handle) && !updated && started_hidden(std::env::args());
     if hidden {
@@ -71,9 +141,6 @@ pub fn start(app: &mut App, updated: bool) -> tauri::Result<()> {
     {
         let opener = handle.clone();
         let _ = app.notification().on_action(move |_| show(&opener));
-    }
-    if cfg!(all(target_os = "linux", not(debug_assertions))) {
-        commands::renew_login_item(&handle);
     }
     update_tray(&handle);
     async_runtime::spawn(refresh_tray(handle.clone()));
@@ -102,9 +169,13 @@ pub fn on_event(app: &AppHandle, event: RunEvent) {
         RunEvent::Reopen { .. } if app.get_webview_window(MAIN).is_none() => show(app),
         RunEvent::Exit => {
             let transfers = app.state::<AppState>().transfers.clone();
-            // In its own task, so the timeout works even when a drive doesn't answer.
-            let stopped = async_runtime::spawn(async move { transfers.shutdown().await });
-            let _ = async_runtime::block_on(async { tokio::time::timeout(EXIT_TIMEOUT, stopped).await });
+            let (done, stopped) = mpsc::channel();
+            async_runtime::spawn(async move {
+                transfers.shutdown().await;
+                let _ = done.send(());
+            });
+            // Unlike the timers of async tasks, this works even if a drive keeps all of them waiting.
+            let _ = stopped.recv_timeout(EXIT_TIMEOUT);
         }
         _ => {}
     }
@@ -124,7 +195,7 @@ fn on_window_event(app: &AppHandle, label: &str, event: &WindowEvent) {
         WindowEvent::Destroyed => {
             if label == MAIN {
                 state.focused.store(false, Ordering::Relaxed);
-                *lock(&state.watcher) = None;
+                lock(&state.watcher).close();
             }
             if app.webview_windows().is_empty() && stays_running(app) {
                 log::write("window closed, still running in the background");
@@ -175,10 +246,14 @@ fn open_window(app: &AppHandle) -> tauri::Result<()> {
     window.set_focus()
 }
 
+/// Announces that the window will listen for download updates. Returns a number for `attach`.
+pub fn expect_watcher(app: &AppHandle) -> u64 {
+    lock(&app.state::<Background>().watcher).expect()
+}
+
 /// Starts sending updates to the window, beginning with everything known so far.
-pub fn attach(app: &AppHandle, updates: Channel<Event>, snapshot: Event) {
-    let _ = updates.send(snapshot);
-    *lock(&app.state::<Background>().watcher) = Some(updates);
+pub fn attach(app: &AppHandle, number: u64, updates: Channel<Event>, snapshot: Event) {
+    lock(&app.state::<Background>().watcher).attach(number, updates, snapshot);
 }
 
 /// Passes on what changed: to the window, the tray and, unless the user is looking, the desktop.
@@ -189,7 +264,7 @@ pub fn report(app: &AppHandle, event: Event) {
             notify(app, text);
         }
     }
-    if let Some(updates) = lock(&state.watcher).as_ref() {
+    if let Some(updates) = &lock(&state.watcher).updates {
         let _ = updates.send(event);
     }
     state.stale.notify_one();
@@ -259,7 +334,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Tray> {
 async fn refresh_tray(app: AppHandle) {
     loop {
         app.state::<Background>().stale.notified().await;
-        // Not on the main thread, because a slow drive can hold this up.
         let overview = app.state::<AppState>().transfers.overview();
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -309,8 +383,7 @@ pub fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             });
         }
         "tray-back-up" => {
-            let transfers = app.state::<AppState>().transfers.clone();
-            async_runtime::spawn(async move { transfers.back_up_now().await });
+            app.state::<AppState>().transfers.back_up_now();
         }
         "tray-quit" => app.exit(0),
         _ => {}
@@ -335,6 +408,7 @@ pub fn on_tray_event(app: &AppHandle, event: TrayIconEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn only_the_login_item_starts_without_a_window() {
@@ -342,5 +416,30 @@ mod tests {
         assert!(started_hidden(args(&["greenroom", FLAG])));
         assert!(!started_hidden(args(&["greenroom"])));
         assert!(!started_hidden(args(&["greenroom", "--background-color"])));
+    }
+
+    #[test]
+    fn a_slow_listener_does_not_replace_a_newer_one() {
+        let event = || Event::Removed { ids: vec![] };
+        let received = Arc::new(Mutex::new(vec![]));
+        let listener = |name| {
+            let received = received.clone();
+            Channel::new(move |_| {
+                lock(&received).push(name);
+                Ok(())
+            })
+        };
+        let mut watcher = Watcher::default();
+        let (reloaded, current) = (watcher.expect(), watcher.expect());
+        watcher.attach(current, listener("current"), event());
+        watcher.attach(reloaded, listener("reloaded"), event());
+        assert_eq!(*lock(&received), ["current"]);
+
+        // The window closes before its listener is ready.
+        let late = watcher.expect();
+        watcher.close();
+        watcher.attach(late, listener("late"), event());
+        assert!(watcher.updates.is_none());
+        assert_eq!(*lock(&received), ["current"]);
     }
 }

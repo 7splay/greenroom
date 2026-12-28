@@ -47,6 +47,9 @@ pub struct Job {
     drops: u32,
     #[serde(skip)]
     pub retry_at: Option<SystemTime>,
+    /// Failed, and the user doesn't know yet.
+    #[serde(skip)]
+    news: bool,
 }
 
 impl Job {
@@ -65,6 +68,7 @@ impl Job {
             attempts: 0,
             drops: 0,
             retry_at: None,
+            news: false,
         }
     }
 
@@ -79,6 +83,7 @@ impl Job {
         self.rate = 0;
         self.error = None;
         self.retry_at = None;
+        self.news = false;
     }
 }
 
@@ -90,11 +95,10 @@ pub fn backoff(failures: u32) -> Duration {
 #[derive(Default)]
 pub struct Queue {
     jobs: Vec<Job>,
-    /// Backups the user canceled. They stay canceled until the app restarts.
+    /// Captures the user canceled. Backup leaves them alone until the app restarts.
     skipped: HashSet<String>,
     runs: u64,
     saved: usize,
-    failed: usize,
 }
 
 impl Queue {
@@ -134,17 +138,18 @@ impl Queue {
         (!active.is_empty()).then(|| (100.0 * done / count as f64).min(100.0) as u64)
     }
 
-    /// True when a backup shouldn't queue this capture again by itself.
+    /// True when a backup shouldn't queue this capture by itself: the user canceled it, or it is
+    /// here already. A failed backup is tried again by `retry_due`.
     pub fn blocks(&self, id: &str) -> bool {
-        self.skipped.contains(id)
-            || self
-                .jobs
-                .iter()
-                .any(|job| job.item.id == id && job.status != Status::Saved)
+        let handled = |job: &Job| job.active() || (job.automatic && job.status == Status::Failed);
+        self.skipped.contains(id) || self.jobs.iter().any(|job| job.item.id == id && handled(job))
     }
 
     /// Adds a capture unless it is already waiting or downloading.
     pub fn add(&mut self, item: Capture, automatic: bool) -> Option<&Job> {
+        if !automatic {
+            self.skipped.remove(&item.id);
+        }
         self.push(Job::new(item, automatic, Status::Queued))
     }
 
@@ -214,9 +219,7 @@ impl Queue {
         job.error = Some(error);
         job.attempts += 1;
         job.retry_at = job.automatic.then(|| now + backoff(job.attempts));
-        if !job.automatic || job.attempts == QUIET_ATTEMPTS {
-            self.failed += 1;
-        }
+        job.news = !job.automatic || job.attempts == QUIET_ATTEMPTS;
         self.jobs.iter().find(|job| job.run == run)
     }
 
@@ -249,11 +252,23 @@ impl Queue {
             .collect()
     }
 
-    /// The user asked to try again. `automatic` keeps it a backup, saved in the backup folder.
-    pub fn retry(&mut self, id: &str, automatic: bool) -> Option<&Job> {
+    /// When the next failed backup may be tried again.
+    pub fn next_retry(&self) -> Option<SystemTime> {
+        self.jobs.iter().filter_map(|job| job.retry_at).min()
+    }
+
+    /// A failed or canceled job, which the user can try again.
+    pub fn stopped(&self, id: &str) -> Option<&Job> {
+        self.jobs
+            .iter()
+            .find(|job| job.item.id == id && matches!(job.status, Status::Failed | Status::Canceled))
+    }
+
+    /// The user asked to try a stopped job again.
+    pub fn retry(&mut self, id: &str) -> Option<&Job> {
+        self.stopped(id)?;
         self.skipped.remove(id);
-        let job = self.find(id).filter(|job| !job.active())?;
-        job.automatic = automatic;
+        let job = self.find(id)?;
         job.attempts = 0;
         job.drops = 0;
         job.requeue();
@@ -276,9 +291,7 @@ impl Queue {
             task.abort();
         }
         job.status = Status::Canceled;
-        if job.automatic {
-            self.skipped.insert(job.item.id.clone());
-        }
+        self.skipped.insert(job.item.id.clone());
         Some(job)
     }
 
@@ -305,10 +318,13 @@ impl Queue {
 
     /// Downloads saved and failed since the last call, once nothing is left to do.
     pub fn take_report(&mut self) -> Option<(usize, usize)> {
-        if self.busy() || self.saved + self.failed == 0 {
+        if self.busy() {
             return None;
         }
-        Some((std::mem::take(&mut self.saved), std::mem::take(&mut self.failed)))
+        let saved = std::mem::take(&mut self.saved);
+        let news = self.jobs.iter_mut().map(|job| std::mem::take(&mut job.news));
+        let failed = news.map(usize::from).sum();
+        (saved + failed > 0).then_some((saved, failed))
     }
 
     /// Stops and forgets everything. Returns the tasks that are still winding down.
@@ -365,11 +381,12 @@ mod tests {
         let (old, _) = queue.start(1).unwrap();
         queue.cancel("a").unwrap();
         assert!(queue.finish(old).is_none());
-        queue.retry("a", false).unwrap();
+        queue.retry("a").unwrap();
         let (new, _) = queue.start(1).unwrap();
         assert!(queue.fail(old, "late".into(), SystemTime::now()).is_none());
         assert!(queue.progress(old, 5, None).is_none());
         assert!(queue.finish(new).is_some());
+        assert!(queue.retry("a").is_none(), "a late click must not save it twice");
         let tasks = queue.stop();
         assert!(tasks.is_empty() && queue.jobs().is_empty());
         queue.add(clip("a"), false);
@@ -377,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_canceled_backup_stays_away_even_after_clearing_the_list() {
+    fn what_the_user_cancels_stays_away_even_after_clearing_the_list() {
         let mut queue = Queue::default();
         queue.add(clip("backup"), true);
         queue.add(clip("manual"), false);
@@ -385,19 +402,30 @@ mod tests {
         queue.cancel("manual").unwrap();
         assert!(queue.cancel("manual").is_none());
         assert_eq!(queue.discard(|job| !job.active()).len(), 2);
-        assert!(queue.blocks("backup"));
-        assert!(!queue.blocks("manual"));
+        assert!(queue.blocks("backup") && queue.blocks("manual"));
         queue.add(clip("backup"), true);
         queue.cancel("backup");
-        queue.retry("backup", true).unwrap();
+        queue.retry("backup").unwrap();
         assert_eq!(statuses(&queue), [("backup", Status::Queued)]);
         queue.cancel("backup");
         assert_eq!(queue.forgive(), ["backup"]);
-        assert!(!queue.blocks("backup"));
+        assert!(!queue.blocks("backup") && !queue.blocks("manual"));
         queue.add(clip("backup"), true);
         // Settings that no longer cover a capture aren't a cancellation.
         assert_eq!(queue.discard(|job| job.automatic), ["backup"]);
         assert!(!queue.blocks("backup"));
+    }
+
+    #[test]
+    fn a_backup_takes_over_when_the_users_own_download_failed() {
+        let mut queue = Queue::default();
+        queue.add(clip("a"), false);
+        assert!(queue.blocks("a"), "the user's download comes first");
+        let (run, _) = queue.start(1).unwrap();
+        queue.fail(run, "broken".into(), SystemTime::now()).unwrap();
+        assert!(!queue.blocks("a"));
+        queue.add(clip("a"), true);
+        assert_eq!(statuses(&queue), [("a", Status::Queued)]);
     }
 
     #[test]
@@ -409,17 +437,36 @@ mod tests {
             let (run, _) = queue.start(1).unwrap();
             let job = queue.fail(run, "offline".into(), now).unwrap();
             assert_eq!(job.retry_at, Some(now + backoff(attempt)));
+            assert_eq!(queue.next_retry(), Some(now + backoff(attempt)));
             assert!(queue.blocks("backup"), "the queue retries it, not the next check");
             assert_eq!(queue.take_report(), (attempt == QUIET_ATTEMPTS).then_some((0, 1)));
             assert!(queue.retry_due(now).is_empty());
             now += backoff(attempt);
             assert_eq!(queue.retry_due(now).len(), 1);
+            assert_eq!(queue.next_retry(), None);
         }
         queue.stop();
         queue.add(clip("manual"), false);
         let (run, _) = queue.start(1).unwrap();
         assert_eq!(queue.fail(run, "offline".into(), now).unwrap().retry_at, None);
         assert_eq!(queue.take_report(), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_failure_that_was_fixed_meanwhile_is_not_reported() {
+        let mut queue = Queue::default();
+        for id in ["slow", "broken"] {
+            queue.add(clip(id), false);
+        }
+        let (slow, _) = queue.start(2).unwrap();
+        let (broken, _) = queue.start(2).unwrap();
+        queue.fail(broken, "broken".into(), SystemTime::now()).unwrap();
+        assert_eq!(queue.take_report(), None, "still busy");
+        queue.retry("broken").unwrap();
+        let (again, _) = queue.start(2).unwrap();
+        queue.finish(again).unwrap();
+        queue.finish(slow).unwrap();
+        assert_eq!(queue.take_report(), Some((2, 0)));
     }
 
     #[test]

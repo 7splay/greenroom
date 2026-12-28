@@ -35,11 +35,6 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(
-            tauri_plugin_autostart::Builder::new()
-                .arg(background::FLAG)
-                .build(),
-        )
         .on_menu_event(background::on_menu_event)
         .on_tray_icon_event(background::on_tray_event)
         // Fallback: if a platform loads the redirect instead of reporting the navigation,
@@ -62,12 +57,15 @@ pub fn run() {
             let cache_dir = app.path().app_cache_dir().ok();
             let extra: Vec<&std::path::Path> = cache_dir.iter().map(std::path::PathBuf::as_path).collect();
             let updated = webkit_cache::clear_on_upgrade(&store, &version, &extra);
+            // Not every Linux system says where downloads go.
+            let path = app.path();
+            let downloads = path
+                .download_dir()
+                .or_else(|_| path.home_dir().map(|home| home.join("Downloads")))?;
             let handle = app.handle().clone();
-            app.manage(AppState::new(
-                XboxService::new(store),
-                app.path().download_dir().ok(),
-                move |event| background::report(&handle, event),
-            ));
+            app.manage(AppState::new(XboxService::new(store), downloads, move |event| {
+                background::report(&handle, event)
+            }));
             background::start(app, updated)?;
             Ok(())
         })

@@ -1,12 +1,11 @@
 //! Saves captures with or without a window: the download queue, backup checks and their schedule.
 //!
-//! All state sits behind one mutex that is never held across an await. Events are reported while
-//! it is held, so they arrive in order; `report` must return quickly and never call back in here.
-//! Files are moved into place while it is held, too. A slow drive can make that take a while, so
-//! the main thread must not wait for it.
+//! All state sits behind one mutex. It is never held across an await or while looking at the user's
+//! files, because a drive can take minutes to answer. Events are reported while it is held, so they
+//! arrive in order; `report` must return quickly and never call back in here.
 
-use crate::config::{Config, BACKUP_FOLDER_FILE};
-use crate::downloads::{self, folder_available, Archive, PendingFile, Preferences};
+use crate::config::SharedConfig;
+use crate::downloads::{self, blocking, Archive, PendingFile, PlacedFile, Preferences};
 use crate::queue::{backoff, Job, Queue, Status};
 use crate::xbox::captures::{Capture, CaptureChunk, CaptureKind, PageCursor};
 use crate::xbox::service::XboxService;
@@ -21,6 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
+/// A check that keeps failing is only worth telling the user about after this many attempts, which
+/// take about a quarter of an hour.
+const QUIET_CHECKS: u32 = 5;
 /// Async timers stand still while the computer sleeps, so the schedule looks at the clock this often.
 const CLOCK_STEP: Duration = Duration::from_secs(30);
 /// Checks normally stop at the first page without news. This often they look at every page.
@@ -59,6 +61,8 @@ pub trait Backend: Send + Sync + 'static {
     fn store(&self) -> &Store;
     /// Where backups, or the user's own downloads, are saved.
     fn folder(&self, automatic: bool) -> Result<PathBuf>;
+    /// Whether captures can be saved there. Its drive may take a while to answer.
+    fn available(&self, folder: &Path) -> bool;
     fn page(
         &self,
         kind: CaptureKind,
@@ -73,11 +77,11 @@ pub trait Backend: Send + Sync + 'static {
         prefs: &Preferences,
         progress: impl Fn(u64, Option<u64>) + Send,
     ) -> impl Future<Output = Result<PendingFile>> + Send;
-    /// Runs `publish` unless the account changed since `session`.
+    /// Runs `record` unless the account changed since `session`.
     fn commit(
         &self,
         session: u64,
-        publish: impl FnOnce() -> Result<()> + Send,
+        record: impl FnOnce() -> Result<()> + Send,
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -183,10 +187,12 @@ struct State {
     session: Option<u64>,
     /// Archive file of that account.
     name: String,
-    archive: Archive,
+    archive: Arc<Archive>,
     queue: Queue,
-    /// Saved files that are still on disk, as last reported.
+    /// Saved files that are still on disk, as last seen.
     files: BTreeMap<String, PathBuf>,
+    /// Captures whose files disappeared from the backup folder, as last seen.
+    deleted: HashSet<String>,
     status: BackupStatus,
     /// When the next backup check runs.
     due: Option<Timer>,
@@ -231,8 +237,17 @@ impl State {
         }
     }
 
+    /// Whether capture backup still has to save this capture. One that was saved before is left
+    /// alone, unless the user wants files back that disappear from the backup folder.
+    fn needs(&self, item: &Capture) -> bool {
+        let prefs = &self.status.preferences;
+        prefs.covers(item)
+            && (!self.archive.files.contains_key(&item.id)
+                || (prefs.restore_deleted && self.deleted.contains(&item.id)))
+    }
+
     fn is_new(&self, item: &Capture) -> bool {
-        !self.queue.blocks(&item.id) && self.archive.needs(item, &self.status.preferences)
+        !self.queue.blocks(&item.id) && self.needs(item)
     }
 
     fn snapshot(&self) -> Event {
@@ -289,11 +304,50 @@ fn millis(time: SystemTime) -> Option<i64> {
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
+fn ids(items: &[Capture]) -> Vec<String> {
+    items.iter().map(|item| item.id.clone()).collect()
+}
+
+/// Goes through all captures of one kind, newest first.
+struct Pages {
+    kind: CaptureKind,
+    next: Option<PageCursor>,
+    visited: HashSet<String>,
+}
+
+impl Pages {
+    fn new(kind: CaptureKind) -> Self {
+        Self {
+            kind,
+            next: Some(PageCursor::default()),
+            visited: HashSet::new(),
+        }
+    }
+
+    /// The next page, or None after the last one.
+    async fn next(&mut self, backend: &impl Backend) -> Result<Option<Vec<Capture>>> {
+        let Some(cursor) = self.next.take() else {
+            return Ok(None);
+        };
+        // Pages can overlap completely while captures upload; only a repeated cursor is stuck.
+        let key = cursor
+            .continuation
+            .clone()
+            .unwrap_or(format!("skip:{}", cursor.skip));
+        if self.visited.len() >= 1000 || !self.visited.insert(key) {
+            return Err(Error::msg("Xbox paging stalled. Try again later."));
+        }
+        let page = backend.page(self.kind, &cursor).await?;
+        self.next = page.next;
+        Ok(Some(page.items))
+    }
+}
+
 pub struct Transfers<B: Backend> {
     backend: B,
     state: Mutex<State>,
-    /// Held while looking at the saved files.
-    look: tokio::sync::Mutex<()>,
+    /// Held while looking for all saved files, which can take a while.
+    looking: tokio::sync::Mutex<()>,
     wake: Notify,
     report: Box<dyn Fn(Event) + Send + Sync>,
 }
@@ -303,7 +357,7 @@ impl<B: Backend> Transfers<B> {
         Arc::new(Self {
             backend,
             state: Mutex::default(),
-            look: tokio::sync::Mutex::default(),
+            looking: tokio::sync::Mutex::default(),
             wake: Notify::new(),
             report: Box::new(report),
         })
@@ -311,6 +365,16 @@ impl<B: Backend> Transfers<B> {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Like `lock`, but fails when that account signed out meanwhile.
+    fn lock_for(&self, session: Option<u64>) -> Result<MutexGuard<'_, State>> {
+        let state = self.lock();
+        if state.session == session {
+            Ok(state)
+        } else {
+            Err(Error::Canceled)
+        }
     }
 
     fn report_status(&self, state: &State) {
@@ -345,15 +409,7 @@ impl<B: Backend> Transfers<B> {
             }
             state.epoch
         };
-        let store = self.backend.store().clone();
-        let file = name.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            let archive = Archive::read(&store, &file)?;
-            let files = present(&archive);
-            Ok((archive, files))
-        })
-        .await
-        .unwrap_or_else(|_| Err(Error::msg("Could not read the capture archive.")));
+        let loaded = blocking(|| Archive::read(self.backend.store(), &name));
         let mut state = self.lock();
         if state.session == Some(session) {
             // Someone else was faster, and may have saved something since.
@@ -370,10 +426,16 @@ impl<B: Backend> Transfers<B> {
         state.status.ready = true;
         state.status.manual_only = loaded.is_err();
         state.status.problem = loaded.as_ref().err().map(ToString::to_string);
-        let result = loaded.map(|(archive, files)| {
+        let result = loaded.map(|mut archive| {
             state.status.preferences = archive.preferences.clone().unwrap_or_default().sanitize();
-            state.archive = archive;
-            state.files.extend(files);
+            // Downloads from the time when the history couldn't be read.
+            if !state.archive.files.is_empty() {
+                archive.absorb(&state.archive);
+                if let Err(error) = self.backend.store().save(&state.name, &archive) {
+                    log::write(format!("capture: archive write failed ({error})"));
+                }
+            }
+            state.archive = Arc::new(archive);
         });
         state.check_soon();
         (self.report)(state.snapshot());
@@ -445,8 +507,7 @@ impl<B: Backend> Transfers<B> {
     }
 
     /// "Back up now": checks every page right away and reports problems.
-    pub async fn back_up_now(&self) {
-        self.refresh_files().await;
+    pub fn back_up_now(&self) {
         let mut state = self.lock();
         self.report_removed(state.queue.forgive());
         state.check_soon();
@@ -472,19 +533,18 @@ impl<B: Backend> Transfers<B> {
             }
             (session, full, asked)
         };
-        let folder = self.require_backup_folder();
+        let folder = self.require_folder(true);
         let folder_missing = folder.is_err();
         let result = match folder {
-            Ok(()) => {
+            Ok(folder) => {
                 self.retry_due(now);
-                self.find_new(session, full).await
+                self.find_new(session, full, &folder).await
             }
             Err(error) => Err(error),
         };
-        let mut state = self.lock();
-        if state.session != Some(session) {
+        let Ok(mut state) = self.lock_for(Some(session)) else {
             return;
-        }
+        };
         state.status.checking = false;
         match result {
             Ok(()) => {
@@ -509,17 +569,27 @@ impl<B: Backend> Transfers<B> {
                 if let Error::SignInRequired(text) = error {
                     self.sign_in_required(&mut state, text, asked);
                 } else {
-                    let text = match error {
-                        Error::Network(_) => "Can't reach Xbox. Check your connection.".into(),
-                        error => error.to_string(),
+                    // Usually this is retried quietly: brief trouble isn't news, and neither is
+                    // being offline.
+                    let offline = matches!(error, Error::Network(_));
+                    let lasting = state.failures >= QUIET_CHECKS && !offline;
+                    let text = if offline {
+                        "Can't reach Xbox. Check your connection.".into()
+                    } else {
+                        error.to_string()
                     };
                     state.status.problem = Some(text.clone());
-                    // Usually this is retried quietly: brief network trouble isn't news.
-                    if asked || folder_missing {
+                    if asked || folder_missing || lasting {
                         self.tell(&mut state, NoticeKind::Failed, text, asked);
                     }
                 }
             }
+        }
+        // Backups whose wait wasn't over yet would otherwise wait for a whole interval. Without the
+        // folder they can't be tried anyway.
+        if let Some(at) = state.queue.next_retry().filter(|_| !folder_missing) {
+            let now = SystemTime::now();
+            state.check_within(at.duration_since(now).unwrap_or_default(), now);
         }
         self.report_status(&state);
         self.settle(&mut state);
@@ -541,14 +611,16 @@ impl<B: Backend> Transfers<B> {
         }
     }
 
-    /// Without its folder every backup would fail, so ask for it once instead.
-    fn require_backup_folder(&self) -> Result<()> {
-        if folder_available(&self.backend.folder(true)?) {
-            return Ok(());
+    /// Where to save, unless that drive isn't connected.
+    fn require_folder(&self, automatic: bool) -> Result<PathBuf> {
+        let folder = self.backend.folder(automatic)?;
+        if blocking(|| self.backend.available(&folder)) {
+            return Ok(folder);
         }
-        Err(Error::msg(
-            "The backup folder isn't available. Reconnect its drive or choose another folder in Settings.",
-        ))
+        let name = if automatic { "backup" } else { "download" };
+        Err(Error::Message(format!(
+            "The {name} folder isn't available. Reconnect its drive or choose another folder in Settings."
+        )))
     }
 
     fn retry_due(self: &Arc<Self>, now: SystemTime) {
@@ -560,57 +632,41 @@ impl<B: Backend> Transfers<B> {
         }
     }
 
-    async fn find_new(self: &Arc<Self>, session: u64, full: bool) -> Result<()> {
-        let only = self.lock().status.preferences.kind;
+    async fn find_new(self: &Arc<Self>, session: u64, full: bool, folder: &Path) -> Result<()> {
+        let prefs = self.lock().status.preferences.clone();
         for kind in CaptureKind::ALL {
-            if only.is_some_and(|only| only != kind) {
+            if prefs.kind.is_some_and(|only| only != kind) {
                 continue;
             }
-            self.each_page(kind, |items| {
-                let mut state = self.lock();
-                if state.session != Some(session) || !state.backing_up() {
+            let mut pages = Pages::new(kind);
+            while let Some(items) = pages.next(&self.backend).await? {
+                if prefs.restore_deleted {
+                    let archive = self.lock().archive.clone();
+                    let mut saved_here = ids(&items);
+                    saved_here
+                        .retain(|id| archive.files.get(id).is_some_and(|file| file.starts_with(folder)));
+                    self.look(Some(&saved_here));
+                }
+                let mut state = self.lock_for(Some(session))?;
+                if !state.backing_up() {
                     return Err(Error::Canceled);
                 }
-                Ok(self.queue_new(&mut state, &items) > 0 || full)
-            })
-            .await?;
+                if self.queue_new(&mut state, &items) == 0 && !full {
+                    break;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Visits the pages of one kind until `visit` returns false or there are no more.
-    async fn each_page(
-        &self,
-        kind: CaptureKind,
-        mut visit: impl FnMut(Vec<Capture>) -> Result<bool> + Send,
-    ) -> Result<()> {
-        let mut cursor = PageCursor::default();
-        let mut visited = HashSet::new();
-        loop {
-            let page = self.backend.page(kind, &cursor).await?;
-            let more = visit(page.items)?;
-            let Some(next) = page.next.filter(|_| more) else {
-                return Ok(());
-            };
-            // Pages can overlap completely while captures upload; only a repeated cursor is stuck.
-            let key = next.continuation.clone().unwrap_or(format!("skip:{}", next.skip));
-            if visited.len() >= 1000 || !visited.insert(key) {
-                return Err(Error::msg("Xbox paging stalled. Try again later."));
-            }
-            cursor = next;
-        }
-    }
-
-    /// Captures the UI just loaded don't have to wait for the next check.
-    pub async fn observe(self: &Arc<Self>, items: &[Capture]) {
-        let news = {
-            let state = self.lock();
-            // Without a due check, backups wait for the user to sign in again.
-            state.due.is_some() && items.iter().any(|item| state.is_new(item))
+    /// The window just loaded these captures. If one of them is new, check now instead of later.
+    pub fn observe(&self, session: u64, items: &[Capture]) {
+        let Ok(mut state) = self.lock_for(Some(session)) else {
+            return;
         };
-        // The next check tells the user when the folder is missing.
-        if news && self.require_backup_folder().is_ok() {
-            self.queue_new(&mut self.lock(), items);
+        if items.iter().any(|item| state.is_new(item)) {
+            state.check_within(Duration::ZERO, SystemTime::now());
+            self.wake.notify_one();
         }
     }
 
@@ -638,40 +694,36 @@ impl<B: Backend> Transfers<B> {
 
     /// Queues captures the user chose. Files that are still there aren't downloaded again.
     pub async fn save(self: &Arc<Self>, items: Vec<Capture>) -> Result<()> {
-        let mut state = self.lock();
-        if !state.status.ready {
-            return Err(Error::msg("Capture history isn't ready. Try again shortly."));
-        }
-        // Someone is waiting, so try now even after a lost connection.
-        self.resume(&mut state);
-        let mut missing = Vec::new();
-        let mut files = BTreeMap::new();
-        let mut jobs = Vec::new();
-        for item in items {
-            let saved = if state.status.manual_only {
-                state.files.get(&item.id).filter(|path| path.is_file())
-            } else {
-                state.archive.saved(&item.id)
-            };
-            if let Some(path) = saved.cloned() {
-                state.files.insert(item.id.clone(), path.clone());
-                files.insert(item.id.clone(), Some(path));
-                jobs.extend(state.queue.add_saved(item).cloned());
-            } else {
-                missing.push(item);
+        let session = {
+            let state = self.lock();
+            if !state.status.ready {
+                return Err(Error::msg("Capture history isn't ready. Try again shortly."));
             }
-        }
-        if !files.is_empty() {
-            (self.report)(Event::Files { files });
+            state.session
+        };
+        self.look(Some(&ids(&items)));
+        self.queue_chosen(&mut *self.lock_for(session)?, items);
+        Ok(())
+    }
+
+    fn queue_chosen(self: &Arc<Self>, state: &mut State, items: Vec<Capture>) {
+        // Someone is waiting, so try now even after a lost connection.
+        self.resume(state);
+        let (saved, missing): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|item| state.files.contains_key(&item.id));
+        let jobs: Vec<Job> = saved
+            .into_iter()
+            .filter_map(|item| state.queue.add_saved(item).cloned())
+            .collect();
+        if !jobs.is_empty() {
             (self.report)(Event::Jobs { jobs });
         }
-        self.queue(&mut state, missing.into_iter(), false);
-        Ok(())
+        self.queue(state, missing.into_iter(), false);
     }
 
     /// Queues every capture that matches a selection, across all pages. Returns how many.
     pub async fn save_matching(self: &Arc<Self>, selection: Selection) -> Result<usize> {
-        self.refresh_files().await;
         let (session, search) = {
             let mut state = self.lock();
             if !state.status.ready || state.status.collecting {
@@ -684,6 +736,7 @@ impl<B: Backend> Transfers<B> {
             self.report_status(&state);
             (state.session, state.search)
         };
+        self.refresh_files().await;
         let result = self.collect(session, search, &selection).await;
         let mut state = self.lock();
         if state.session == session && state.search == search {
@@ -706,9 +759,10 @@ impl<B: Backend> Transfers<B> {
             if selection.kind.is_some_and(|only| only != kind) {
                 continue;
             }
-            self.each_page(kind, |items| {
-                let mut state = self.lock();
-                if state.session != session || state.search != search {
+            let mut pages = Pages::new(kind);
+            while let Some(items) = pages.next(&self.backend).await? {
+                let mut state = self.lock_for(session)?;
+                if state.search != search {
                     return Err(Error::Canceled);
                 }
                 let chosen: Vec<_> = items
@@ -717,21 +771,25 @@ impl<B: Backend> Transfers<B> {
                     .filter(|item| seen.insert(item.id.clone()))
                     .collect();
                 count += self.queue(&mut state, chosen.into_iter(), false);
-                Ok(true)
-            })
-            .await?;
+            }
         }
         Ok(count)
     }
 
     /// Tries a failed or canceled download again.
     pub async fn retry(self: &Arc<Self>, id: &str) {
-        let mut state = self.lock();
-        // A backup that the settings no longer ask for becomes the user's own download.
-        let automatic = state.queue.jobs().iter().any(|job| {
-            job.item.id == id && job.automatic && state.archive.needs(&job.item, &state.status.preferences)
-        });
-        if let Some(job) = state.queue.retry(id, automatic).cloned() {
+        let session = self.lock().session;
+        self.look(Some(&[id.to_owned()]));
+        let Ok(mut state) = self.lock_for(session) else {
+            return;
+        };
+        let Some(job) = state.queue.stopped(id).cloned() else {
+            return;
+        };
+        if !job.automatic || !state.needs(&job.item) {
+            // A backup that isn't needed any more becomes the user's own download.
+            self.queue_chosen(&mut state, vec![job.item]);
+        } else if let Some(job) = state.queue.retry(id).cloned() {
             (self.report)(Event::Jobs { jobs: vec![job] });
             self.resume(&mut state);
             self.pump(&mut state);
@@ -762,13 +820,14 @@ impl<B: Backend> Transfers<B> {
     }
 
     /// These captures were deleted from Xbox, so there is nothing left to download.
-    pub async fn forget(&self, ids: &[String]) {
+    pub async fn forget(self: &Arc<Self>, ids: &[String]) {
         let mut state = self.lock();
         self.report_removed(
             state
                 .queue
                 .discard(|job| job.status != Status::Saved && ids.contains(&job.item.id)),
         );
+        self.settle(&mut state);
     }
 
     /// Removes finished downloads from the list. Files stay.
@@ -783,10 +842,10 @@ impl<B: Backend> Transfers<B> {
         if !state.status.ready || state.status.manual_only {
             return Err(Error::msg("Capture history isn't ready. Try again shortly."));
         }
-        let mut archive = state.archive.clone();
+        let mut archive = (*state.archive).clone();
         archive.preferences = Some(preferences.clone());
         self.backend.store().save(&state.name, &archive)?;
-        state.archive = archive;
+        state.archive = Arc::new(archive);
         let old = std::mem::replace(&mut state.status.preferences, preferences.clone());
         let schedule = |prefs: &Preferences| (prefs.since, prefs.kind, prefs.minutes, prefs.restore_deleted);
         if schedule(&old) != schedule(&preferences) {
@@ -795,12 +854,15 @@ impl<B: Backend> Transfers<B> {
                 state.status.problem = None;
             }
         }
-        let State { queue, archive, .. } = &mut *state;
-        self.report_removed(queue.discard(|job| {
-            job.automatic
-                && (job.active() || job.status == Status::Failed)
-                && !archive.needs(&job.item, &preferences)
-        }));
+        let unwanted: Vec<_> = state
+            .queue
+            .jobs()
+            .iter()
+            .filter(|job| job.automatic && (job.active() || job.status == Status::Failed))
+            .filter(|job| !state.needs(&job.item))
+            .map(|job| job.item.id.clone())
+            .collect();
+        self.report_removed(state.queue.discard(|job| unwanted.contains(&job.item.id)));
         self.report_status(&state);
         self.settle(&mut state);
         self.wake.notify_one();
@@ -811,46 +873,62 @@ impl<B: Backend> Transfers<B> {
     pub fn folder_changed(&self) {
         let mut state = self.lock();
         state.told = None;
+        state.deleted.clear();
         state.check_soon();
         self.wake.notify_one();
     }
 
     /// Like `refresh_files`, unless a slow drive is still busy with the last look.
     pub async fn refresh_files_if_idle(&self) {
-        if self.look.try_lock().is_ok() {
+        if self.looking.try_lock().is_ok() {
             self.refresh_files().await;
         }
     }
 
     /// Looks for saved files that were deleted or came back since the last look.
     pub async fn refresh_files(&self) {
-        let _look = self.look.lock().await;
-        let (session, archive) = {
+        let _looking = self.looking.lock().await;
+        self.look(None);
+    }
+
+    /// Looks for the files of some captures, or of all.
+    fn look(&self, ids: Option<&[String]>) {
+        let (session, archive, restore) = {
             let state = self.lock();
-            if !state.status.ready || state.status.manual_only {
-                return;
-            }
-            (state.session, state.archive.clone())
+            let restore = state.status.preferences.restore_deleted;
+            (state.session, state.archive.clone(), restore)
         };
-        let Ok((archive, found)) = tokio::task::spawn_blocking(move || {
-            let found = present(&archive);
-            (archive, found)
-        })
-        .await
-        else {
-            return;
+        let looked: Vec<_> = match ids {
+            Some(ids) => ids.iter().filter(|id| archive.files.contains_key(*id)).collect(),
+            None => archive.files.keys().collect(),
         };
-        let mut state = self.lock();
-        if state.session != session {
+        if looked.is_empty() {
             return;
         }
+        let mut found = blocking(|| archive.look(ids));
+        if !restore {
+            found.missing.clear();
+        } else if !found.missing.is_empty() {
+            // Only the backup folder is kept complete. Without its drive, all of it looks deleted.
+            let folder = self.require_folder(true).ok();
+            let in_folder = |file: &Path| folder.as_ref().is_some_and(|folder| file.starts_with(folder));
+            found.missing.retain(|id| in_folder(&archive.files[id]));
+        }
+        let Ok(mut state) = self.lock_for(session) else {
+            return;
+        };
         let mut files = BTreeMap::new();
-        for (id, path) in &archive.files {
+        for id in looked {
             // Leave out what was saved again while we looked.
-            if state.archive.files.get(id) != Some(path) {
+            if state.archive.files.get(id) != archive.files.get(id) {
                 continue;
             }
-            let now = found.get(id);
+            if found.missing.contains(id) {
+                state.deleted.insert(id.clone());
+            } else {
+                state.deleted.remove(id);
+            }
+            let now = found.present.get(id);
             if state.files.get(id) != now {
                 files.insert(id.clone(), now.cloned());
                 match now {
@@ -914,10 +992,9 @@ impl<B: Backend> Transfers<B> {
 
     async fn transfer(self: Arc<Self>, session: u64, run: u64, item: Capture, automatic: bool) {
         let result = self.save_one(session, run, &item, automatic).await;
-        let mut state = self.lock();
-        if state.session != Some(session) {
+        let Ok(mut state) = self.lock_for(Some(session)) else {
             return;
-        }
+        };
         let now = SystemTime::now();
         match result {
             Ok(()) => {
@@ -969,15 +1046,8 @@ impl<B: Backend> Transfers<B> {
     ) -> Result<()> {
         // The UI only names a capture. Its link and dates come from Xbox.
         let item = self.backend.fresh(item).await?;
-        let prefs = {
-            let state = self.lock();
-            let prefs = &state.status.preferences;
-            if automatic && !state.archive.needs(&item, prefs) {
-                return Err(Error::Canceled);
-            }
-            prefs.clone()
-        };
-        let folder = self.backend.folder(automatic)?;
+        let folder = self.require_folder(automatic)?;
+        let prefs = self.wanted(run, &item, automatic, &folder)?;
         let this = self.clone();
         let progress = move |bytes, total| {
             if let Some(job) = this.lock().queue.progress(run, bytes, total) {
@@ -990,33 +1060,70 @@ impl<B: Backend> Transfers<B> {
             }
         };
         let file = self.backend.download(&item, &folder, &prefs, progress).await?;
+        // Downloads can take long enough for the user to change their mind.
+        self.wanted(run, &item, automatic, &folder)?;
+        // Files of other captures may be gone, but could be restored under their old names.
+        let history = self.lock().archive.clone();
+        let reserved = |path: &Path| {
+            let mut others = history.files.iter().filter(|(id, _)| **id != item.id);
+            others.any(|(_, saved)| saved == path)
+        };
+        let placed = blocking(|| file.place(reserved))?;
         self.backend
-            .commit(session, || self.publish(run, automatic, &item, file))
-            .await
+            .commit(session, || self.record(run, &item, automatic, &folder, &placed))
+            .await?;
+        placed.keep();
+        Ok(())
     }
 
-    /// Moves a finished download into place and records it, unless it was canceled or the
-    /// backup settings changed meanwhile.
-    fn publish(&self, run: u64, automatic: bool, item: &Capture, file: PendingFile) -> Result<()> {
-        let mut state = self.lock();
-        let unwanted = automatic
-            && (!state.archive.needs(item, &state.status.preferences)
-                || self.backend.folder(true)? != file.root);
-        if unwanted || !state.queue.is_running(run) {
-            return Err(Error::Canceled);
+    /// Fails when a download was canceled, or when a backup isn't needed any more: the settings
+    /// changed, or its deleted file came back. Returns the current settings otherwise.
+    fn wanted(&self, run: u64, item: &Capture, automatic: bool, folder: &Path) -> Result<Preferences> {
+        if automatic {
+            self.look(Some(std::slice::from_ref(&item.id)));
         }
-        let path = if state.status.manual_only {
-            log::write("capture: archive unavailable, saving without recording");
-            file.publish(|_| Ok(()))?
+        let state = self.lock();
+        self.still_wanted(&state, run, item, automatic, folder)?;
+        Ok(state.status.preferences.clone())
+    }
+
+    fn still_wanted(
+        &self,
+        state: &State,
+        run: u64,
+        item: &Capture,
+        automatic: bool,
+        folder: &Path,
+    ) -> Result<()> {
+        let needed = !automatic || (state.needs(item) && self.backend.folder(true)? == folder);
+        if needed && state.queue.is_running(run) {
+            Ok(())
         } else {
-            let mut archive = state.archive.clone();
-            let path = file.publish(|path| {
-                archive.record(item.id.clone(), path.to_owned())?;
-                Ok(self.backend.store().save(&state.name, &archive)?)
-            })?;
-            state.archive = archive;
-            path
-        };
+            Err(Error::Canceled)
+        }
+    }
+
+    /// Adds a saved file to the history, unless it isn't wanted any more.
+    fn record(
+        &self,
+        run: u64,
+        item: &Capture,
+        automatic: bool,
+        folder: &Path,
+        file: &PlacedFile,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        self.still_wanted(&state, run, item, automatic, folder)?;
+        let mut archive = (*state.archive).clone();
+        archive.record(item.id.clone(), file);
+        if state.status.manual_only {
+            log::write("capture: archive unavailable, saved without recording");
+        } else {
+            self.backend.store().save(&state.name, &archive)?;
+        }
+        let path = archive.files[&item.id].clone();
+        state.archive = Arc::new(archive);
+        state.deleted.remove(&item.id);
         state.files.insert(item.id.clone(), path.clone());
         (self.report)(Event::Files {
             files: BTreeMap::from([(item.id.clone(), Some(path))]),
@@ -1028,21 +1135,10 @@ impl<B: Backend> Transfers<B> {
     }
 }
 
-/// Saved files that are still on disk.
-fn present(archive: &Archive) -> BTreeMap<String, PathBuf> {
-    archive
-        .files
-        .keys()
-        .filter_map(|id| Some((id.clone(), archive.saved(id)?.clone())))
-        .collect()
-}
-
 /// Xbox Live and the folders chosen in Settings.
 pub struct Live {
     pub service: Arc<XboxService>,
-    pub config: Arc<Mutex<Config>>,
-    /// The system Downloads folder.
-    pub downloads: Option<PathBuf>,
+    pub config: Arc<SharedConfig>,
 }
 
 impl Backend for Live {
@@ -1060,18 +1156,11 @@ impl Backend for Live {
     }
 
     fn folder(&self, automatic: bool) -> Result<PathBuf> {
-        let mut config = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if automatic {
-            // An unreadable choice must not send backups somewhere else.
-            let chosen = self
-                .store()
-                .load::<Option<String>>(BACKUP_FOLDER_FILE)
-                .map_err(|_| Error::msg("Choose a backup folder again before resuming backups."))?;
-            if let Some(folder) = chosen {
-                config.backup_directory = folder;
-            }
-        }
-        Ok(config.capture_dir(automatic, self.downloads.clone()))
+        self.config.folder(automatic)
+    }
+
+    fn available(&self, folder: &Path) -> bool {
+        self.config.available(folder)
     }
 
     async fn page(&self, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
@@ -1092,18 +1181,19 @@ impl Backend for Live {
         downloads::download(self.service.http().client(), item, root, prefs, progress).await
     }
 
-    async fn commit(&self, session: u64, publish: impl FnOnce() -> Result<()> + Send) -> Result<()> {
-        self.service.in_capture_session(session, publish).await
+    async fn commit(&self, session: u64, record: impl FnOnce() -> Result<()> + Send) -> Result<()> {
+        self.service.in_capture_session(session, record).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::downloads::staged;
+    use crate::downloads::{folder_available, staged};
     use crate::xbox::captures::RawCapture;
     use serde_json::json;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Semaphore;
 
     /// What the fake Xbox and disk look like right now.
@@ -1127,6 +1217,8 @@ mod tests {
         world: Arc<Mutex<World>>,
         /// Each download waits for a permit.
         gate: Semaphore,
+        /// The drive doesn't answer.
+        stuck: AtomicBool,
     }
 
     impl Fake {
@@ -1148,6 +1240,12 @@ mod tests {
             } else {
                 self.dir.path().join("downloads")
             })
+        }
+        fn available(&self, folder: &Path) -> bool {
+            while self.stuck.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            folder_available(folder)
         }
         async fn page(&self, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
             let mut world = self.world();
@@ -1187,11 +1285,11 @@ mod tests {
             self.world().downloaded.push(item.id.clone());
             Ok(staged(root, ""))
         }
-        async fn commit(&self, session: u64, publish: impl FnOnce() -> Result<()> + Send) -> Result<()> {
+        async fn commit(&self, session: u64, record: impl FnOnce() -> Result<()> + Send) -> Result<()> {
             if self.account().await?.0 != session {
                 return Err(Error::Canceled);
             }
-            publish()
+            record()
         }
     }
 
@@ -1212,6 +1310,7 @@ mod tests {
             dir,
             world: Arc::new(Mutex::new(world)),
             gate: Semaphore::new(1000),
+            stuck: AtomicBool::new(false),
         };
         let transfers = Transfers::new(backend, move |event| seen.lock().unwrap().push(event));
         (transfers, events)
@@ -1230,6 +1329,13 @@ mod tests {
         Preferences {
             since: Some(1),
             ..Default::default()
+        }
+    }
+
+    fn restore() -> Preferences {
+        Preferences {
+            restore_deleted: true,
+            ..on()
         }
     }
 
@@ -1288,6 +1394,11 @@ mod tests {
         transfers.lock().files[id].clone()
     }
 
+    fn fail_next(transfers: &Transfers<Fake>, id: &str, error: Error) {
+        let failures = &mut transfers.backend.world().failures;
+        failures.entry(id.into()).or_default().push(error);
+    }
+
     #[tokio::test]
     async fn backs_up_new_captures_and_leaves_deleted_files_alone() {
         let mut old = capture("old");
@@ -1320,11 +1431,7 @@ mod tests {
         check(&transfers).await;
         assert!(downloaded(&transfers).is_empty());
 
-        let restore = Preferences {
-            restore_deleted: true,
-            ..on()
-        };
-        transfers.configure(restore).await.unwrap();
+        transfers.configure(restore()).await.unwrap();
         check(&transfers).await;
         assert_eq!(downloaded(&transfers), ["a"]);
     }
@@ -1405,7 +1512,7 @@ mod tests {
         transfers.backend.gate.add_permits(1000);
         check(&transfers).await;
         assert!(downloaded(&transfers).is_empty());
-        transfers.back_up_now().await;
+        transfers.back_up_now();
         assert_eq!(transfers.next_wait(SystemTime::now()), Some(Duration::ZERO));
         check(&transfers).await;
         assert_eq!(downloaded(&transfers), ["a", "b"]);
@@ -1433,11 +1540,18 @@ mod tests {
         check(&transfers).await;
         assert_eq!(listed(&transfers), [0, 1, 2, 3]);
         assert_eq!(downloaded(&transfers), ["a", "b", "c", "new"]);
-        // Pages the window loads are news too.
-        transfers.observe(&[capture("seen")]).await;
-        transfers.observe(&[capture("seen"), capture("a")]).await;
-        settle().await;
-        assert_eq!(downloaded(&transfers), ["seen"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_capture_in_the_window_brings_the_check_forward() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], on()).await;
+        check(&transfers).await;
+        let wait = || transfers.next_wait(SystemTime::now()).unwrap();
+        transfers.observe(1, &[capture("a")]);
+        transfers.observe(2, &[capture("another account's")]);
+        assert!(wait() > Duration::from_secs(200));
+        transfers.observe(1, &[capture("a"), capture("new")]);
+        assert_eq!(wait(), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -1480,7 +1594,7 @@ mod tests {
         assert!(notices(&events).is_empty());
         assert!(transfers.lock().status.problem.is_some());
         assert!(transfers.next_wait(SystemTime::now()).unwrap() <= backoff(1));
-        transfers.back_up_now().await;
+        transfers.back_up_now();
         check(&transfers).await;
         let text = "Can't reach Xbox. Check your connection.".to_string();
         assert_eq!(notices(&events), [(NoticeKind::Failed, text)]);
@@ -1497,16 +1611,12 @@ mod tests {
         check(&transfers).await;
         assert_eq!(transfers.next_wait(SystemTime::now()), None);
         assert_eq!(transfers.overview().text, "Sign in again to resume backups");
-        transfers.observe(&[capture("a")]).await;
-        assert!(jobs(&transfers).is_empty());
+        transfers.observe(1, &[capture("a")]);
+        assert_eq!(transfers.next_wait(SystemTime::now()), None);
         let told = (NoticeKind::SignInRequired, "Sign in again.".to_string());
         assert_eq!(notices(&events), [told]);
+        fail_next(&transfers, "b", Error::SignInRequired("Sign in again.".into()));
         transfers.save(vec![capture("b")]).await.unwrap();
-        transfers
-            .backend
-            .world()
-            .failures
-            .insert("b".into(), vec![Error::SignInRequired("Sign in again.".into())]);
         settle().await;
         let failed = (
             NoticeKind::Failed,
@@ -1535,11 +1645,7 @@ mod tests {
     #[tokio::test]
     async fn unplugging_the_backup_drive_neither_retries_nor_copies_anything() {
         use std::os::unix::fs::PermissionsExt;
-        let restore = Preferences {
-            restore_deleted: true,
-            ..on()
-        };
-        let (transfers, events) = backing_up(vec![vec![capture("a"), capture("b")]], restore).await;
+        let (transfers, events) = backing_up(vec![vec![capture("a"), capture("b")]], restore()).await;
         let volumes = transfers.backend.dir.path().join("volumes");
         let (drive, unplugged) = (
             volumes.join("drive"),
@@ -1553,18 +1659,18 @@ mod tests {
             std::fs::rename(from, to).unwrap();
             std::fs::set_permissions(&volumes, std::fs::Permissions::from_mode(0o555)).unwrap();
         };
-        let failures = vec![Error::msg("Broken.")];
-        transfers.backend.world().failures.insert("b".into(), failures);
+        fail_next(&transfers, "b", Error::msg("Broken."));
         check(&transfers).await;
         assert_eq!(downloaded(&transfers), ["a"]);
         assert_eq!(notices(&events).len(), 1);
         plug(&drive, &unplugged);
-        transfers.observe(&[capture("a"), capture("c")]).await;
+        transfers.refresh_files().await;
+        assert!(transfers.lock().deleted.is_empty(), "the file isn't deleted");
         transfers.check(SystemTime::now() + backoff(1)).await;
         settle().await;
         assert_eq!(
             jobs(&transfers),
-            [("a".into(), Status::Saved), ("b".into(), Status::Failed)],
+            [("b".into(), Status::Failed)],
             "nothing is tried without the drive"
         );
         let told = notices(&events);
@@ -1579,12 +1685,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_deleted_file_is_restored_only_while_it_is_missing_and_wanted() {
-        let restore = Preferences {
-            restore_deleted: true,
+        let one_at_a_time = Preferences {
             parallel: 1,
-            ..on()
+            ..restore()
         };
-        let (transfers, _) = backing_up(vec![vec![capture("a"), capture("b")]], restore).await;
+        let (transfers, _) = backing_up(vec![vec![capture("a"), capture("b")]], one_at_a_time).await;
         check(&transfers).await;
         assert_eq!(downloaded(&transfers), ["a", "b"]);
         let (path, trash) = (
@@ -1634,11 +1739,7 @@ mod tests {
     #[tokio::test]
     async fn failed_backups_are_tried_again_later() {
         let (transfers, events) = backing_up(vec![vec![capture("a")]], on()).await;
-        transfers
-            .backend
-            .world()
-            .failures
-            .insert("a".into(), vec![Error::msg("Broken.")]);
+        fail_next(&transfers, "a", Error::msg("Broken."));
         check(&transfers).await;
         assert_eq!(jobs(&transfers), [("a".into(), Status::Failed)]);
         assert!(notices(&events).is_empty());
@@ -1646,7 +1747,7 @@ mod tests {
         assert!(transfers.next_wait(SystemTime::now()).unwrap() <= backoff(1));
         check(&transfers).await;
         assert!(downloaded(&transfers).is_empty(), "its wait isn't over");
-        transfers.back_up_now().await;
+        transfers.back_up_now();
         check(&transfers).await;
         assert_eq!(downloaded(&transfers), ["a"]);
     }
@@ -1654,12 +1755,12 @@ mod tests {
     #[tokio::test]
     async fn a_capture_deleted_from_xbox_is_no_longer_backed_up() {
         let (transfers, events) = backing_up(vec![vec![capture("a")]], on()).await;
-        let gone = || vec![Error::Gone("Gone.".into())];
-        transfers.backend.world().failures.insert("a".into(), gone());
+        let gone = || Error::Gone("Gone.".into());
+        fail_next(&transfers, "a", gone());
         check(&transfers).await;
         assert!(jobs(&transfers).is_empty() && notices(&events).is_empty());
         // Someone who asked for it gets an answer.
-        transfers.backend.world().failures.insert("a".into(), gone());
+        fail_next(&transfers, "a", gone());
         transfers.save(vec![capture("a")]).await.unwrap();
         settle().await;
         assert_eq!(jobs(&transfers), [("a".into(), Status::Failed)]);
@@ -1670,8 +1771,7 @@ mod tests {
     async fn a_failed_download_waits_for_the_user() {
         let (transfers, events) = fixture();
         transfers.start().await.unwrap();
-        let failures = vec![Error::msg("Broken.")];
-        transfers.backend.world().failures.insert("a".into(), failures);
+        fail_next(&transfers, "a", Error::msg("Broken."));
         transfers.save(vec![capture("a")]).await.unwrap();
         settle().await;
         let failed = (
@@ -1684,11 +1784,189 @@ mod tests {
         transfers.retry("a").await;
         settle().await;
         assert_eq!(downloaded(&transfers), ["a"]);
-        // A capture that was deleted from Xbox has nothing left to retry.
+        // A second click that arrives late must not save it again.
+        transfers.retry("a").await;
+        settle().await;
+        assert!(downloaded(&transfers).is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_capture_from_xbox_makes_room_for_the_next_download() {
+        let (transfers, _) = backing_up(Vec::new(), Preferences::default()).await;
+        let one_at_a_time = Preferences {
+            parallel: 1,
+            ..Default::default()
+        };
+        transfers.configure(one_at_a_time).await.unwrap();
+        transfers.save(vec![capture("saved")]).await.unwrap();
+        settle().await;
         transfers.backend.gate.forget_permits(1000);
-        transfers.save(vec![capture("b")]).await.unwrap();
-        transfers.forget(&["a".into(), "b".into()]).await;
+        transfers
+            .save(vec![capture("deleted"), capture("next")])
+            .await
+            .unwrap();
+        settle().await;
+        transfers.forget(&["saved".into(), "deleted".into()]).await;
+        assert_eq!(
+            jobs(&transfers),
+            [("saved".into(), Status::Saved), ("next".into(), Status::Running)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_came_back_is_not_saved_again_by_retry() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], restore()).await;
+        check(&transfers).await;
+        assert_eq!(downloaded(&transfers), ["a"]);
+        let path = path_of(&transfers, "a");
+        let elsewhere = transfers.backend.dir.path().join("elsewhere");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        fail_next(&transfers, "a", Error::msg("Broken."));
+        check(&transfers).await;
+        assert_eq!(jobs(&transfers), [("a".into(), Status::Failed)]);
+        std::fs::rename(&elsewhere, &path).unwrap();
+        transfers.retry("a").await;
+        settle().await;
+        assert!(downloaded(&transfers).is_empty());
         assert_eq!(jobs(&transfers), [("a".into(), Status::Saved)]);
+    }
+
+    #[tokio::test]
+    async fn a_backup_steps_in_when_the_users_download_failed() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], on()).await;
+        fail_next(&transfers, "a", Error::msg("Broken."));
+        transfers.save(vec![capture("a")]).await.unwrap();
+        settle().await;
+        assert_eq!(jobs(&transfers), [("a".into(), Status::Failed)]);
+        check(&transfers).await;
+        assert_eq!(downloaded(&transfers), ["a"]);
+        assert!(path_of(&transfers, "a").starts_with(transfers.backend.folder(true).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn every_failed_backup_is_tried_again_on_time() {
+        let hourly = Preferences { minutes: 60, ..on() };
+        let (transfers, _) = backing_up(vec![vec![capture("a"), capture("b")]], hourly).await;
+        fail_next(&transfers, "a", Error::msg("Broken."));
+        fail_next(&transfers, "b", Error::msg("Broken."));
+        check(&transfers).await;
+        // The next check comes just in time for the first one, but too early for the second.
+        let first = transfers.lock().queue.next_retry().unwrap();
+        transfers.check(first).await;
+        settle().await;
+        assert_eq!(downloaded(&transfers), ["a"]);
+        assert!(transfers.next_wait(SystemTime::now()).unwrap() <= backoff(1));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_keeps_failing_is_told_once_but_being_offline_is_not() {
+        let (transfers, events) = backing_up(vec![vec![capture("a")]], on()).await;
+        let fail = async |error: Error, times: u32| {
+            transfers.backend.world().listing = Some(error);
+            for _ in 0..times {
+                check(&transfers).await;
+            }
+            notices(&events)
+        };
+        assert!(fail(Error::Network("Offline.".into()), 20).await.is_empty());
+        transfers.lock().failures = 0;
+        let refused = Error::msg("Xbox denied access.");
+        assert!(fail(refused.clone(), QUIET_CHECKS - 1).await.is_empty());
+        let told = (NoticeKind::Failed, "Xbox denied access.".to_string());
+        assert_eq!(fail(refused, 5).await, [told]);
+    }
+
+    #[tokio::test]
+    async fn a_request_does_not_carry_over_to_the_next_account() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], Preferences::default()).await;
+        // The files take a while to look at, and someone else signs in meanwhile.
+        let looking = transfers.looking.lock().await;
+        let request = tokio::spawn({
+            let transfers = transfers.clone();
+            async move { transfers.save_matching(Selection::default()).await }
+        });
+        settle().await;
+        transfers.stop();
+        transfers.backend.world().account = Some((2, "captures-2.json".into()));
+        transfers.start().await.unwrap();
+        drop(looking);
+        assert_eq!(request.await.unwrap(), Err(Error::Canceled));
+        assert!(jobs(&transfers).is_empty() && !transfers.lock().status.collecting);
+    }
+
+    #[tokio::test]
+    async fn a_new_backup_folder_does_not_restore_files_from_the_old_one() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], restore()).await;
+        check(&transfers).await;
+        assert_eq!(downloaded(&transfers), ["a"]);
+        let old = transfers.backend.folder(true).unwrap();
+        transfers.backend.world().backup_folder = transfers.backend.dir.path().join("new");
+        transfers.folder_changed();
+        // Its drive isn't needed any more, or it was moved to the new place as a whole.
+        std::fs::remove_dir_all(old).unwrap();
+        check(&transfers).await;
+        assert!(downloaded(&transfers).is_empty());
+        assert_eq!(jobs(&transfers), [("a".into(), Status::Saved)]);
+    }
+
+    #[tokio::test]
+    async fn restored_files_get_their_old_names_back() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], on()).await;
+        check(&transfers).await;
+        let name = path_of(&transfers, "a");
+        std::fs::remove_file(&name).unwrap();
+        // Another capture with the same name must not take it over.
+        transfers.backend.world().clips[0].push(capture("b"));
+        check(&transfers).await;
+        assert_ne!(path_of(&transfers, "b"), name);
+        transfers.configure(restore()).await.unwrap();
+        check(&transfers).await;
+        assert_eq!(downloaded(&transfers), ["a", "b", "a"]);
+        assert_eq!(path_of(&transfers, "a"), name);
+    }
+
+    #[tokio::test]
+    async fn a_drive_that_disappears_does_not_get_a_local_copy() {
+        let one_at_a_time = Preferences { parallel: 1, ..on() };
+        let (transfers, _) = backing_up(vec![vec![capture("a"), capture("b")]], one_at_a_time).await;
+        let drive = transfers.backend.dir.path().join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        transfers.backend.world().backup_folder = drive.join("captures");
+        transfers.backend.gate.forget_permits(1000);
+        fail_next(&transfers, "a", Error::msg("Broken."));
+        check(&transfers).await;
+        std::fs::remove_dir_all(&drive).unwrap();
+        transfers.backend.gate.add_permits(1000);
+        settle().await;
+        assert_eq!(
+            jobs(&transfers),
+            [("a".into(), Status::Failed), ("b".into(), Status::Failed)]
+        );
+        assert!(downloaded(&transfers).is_empty() && !drive.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_drive_that_does_not_answer_holds_up_nothing_else() {
+        let (transfers, _) = backing_up(vec![vec![capture("a")]], on()).await;
+        transfers.backend.stuck.store(true, Ordering::Relaxed);
+        let schedule = tokio::spawn(transfers.clone().run());
+        while !transfers.lock().status.checking {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The only worker thread is waiting for the drive now.
+        let others = tokio::spawn({
+            let transfers = transfers.clone();
+            async move {
+                transfers.save(vec![capture("b")]).await.unwrap();
+                transfers.cancel(None).await;
+                transfers.overview()
+            }
+        });
+        let done = tokio::time::timeout(Duration::from_secs(5), others).await;
+        let schedule_waits = transfers.lock().status.checking;
+        transfers.backend.stuck.store(false, Ordering::Relaxed);
+        assert!(done.is_ok() && schedule_waits);
+        schedule.abort();
     }
 
     #[tokio::test]
@@ -1793,6 +2071,13 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         transfers.start().await.unwrap();
         assert!(!transfers.lock().status.manual_only);
+        // The recovered history knows about downloads from the time without it.
+        transfers.backend.world().clips = vec![vec![capture("a")]];
+        transfers.configure(on()).await.unwrap();
+        check(&transfers).await;
+        assert!(downloaded(&transfers).is_empty());
+        let archive = Archive::read(&transfers.backend.store, "captures-1.json").unwrap();
+        assert!(archive.files.contains_key("a"));
     }
 
     #[tokio::test]

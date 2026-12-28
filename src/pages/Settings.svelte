@@ -19,7 +19,8 @@
   async function run<T>(action: () => Promise<T>, done?: (value: T) => void) {
     busy = true;
     try {
-      done?.(await action());
+      const result = await action();
+      done?.(result);
     } catch (error) {
       app.fail(error);
     } finally {

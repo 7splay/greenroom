@@ -70,7 +70,7 @@
     <label>
       <span>
         When I delete a saved file
-        <small>Also applies to files you move out of the folder.</small>
+        <small>Also applies to files you move out of the backup folder.</small>
       </span>
       <select
         class="select"
