@@ -172,6 +172,17 @@ impl SharedConfig {
     /// Saves the folder for backups or for the user's own downloads. None goes back to the default.
     /// Returns whether backups are affected.
     pub fn choose_folder(&self, backup: bool, folder: Option<&Path>) -> Result<bool> {
+        let in_use = {
+            let config = self.lock();
+            [true, false].map(|backup| config.capture_dir(backup, &self.downloads))
+        };
+        let default = if backup { &in_use[1] } else { &self.downloads };
+        // The drive may take a while to answer, so nothing else waits for this.
+        if !self.drives.accept(folder, default, &in_use) {
+            return Err(Error::msg(
+                "Greenroom can't save captures in this folder. Choose another one.",
+            ));
+        }
         let name = folder.map(|folder| folder.to_string_lossy().into_owned());
         let mut slot = self.lock();
         let mut config = slot.clone();
@@ -185,15 +196,15 @@ impl SharedConfig {
             }
         } else {
             config.download_directory = name;
-            // This doesn't answer where backups belong if that is what can't be read.
-            let backup_folder = self.store.load::<Option<String>>(BACKUP_FOLDER_FILE);
-            config.folders_lost &= backup_folder.is_err();
+            // This doesn't answer where backups belong. That may be readable again, though.
+            if let Ok(saved) = self.store.load::<Option<String>>(BACKUP_FOLDER_FILE) {
+                config.backup_directory = saved.unwrap_or(config.backup_directory);
+                config.folders_lost = false;
+            }
             self.store.save(CONFIG_FILE, &config)?;
         }
-        let affected = backup || config.backup_directory.is_none();
+        let affected = backup || slot.folders_lost || config.backup_directory.is_none();
         *slot = config;
-        drop(slot);
-        self.drives.accept(folder);
         Ok(affected)
     }
 
@@ -323,6 +334,42 @@ mod tests {
         assert!(config.folder(true).is_err() && load().folder(true).is_err());
         config.choose_folder(true, None).unwrap();
         assert_eq!(load().folder(true).unwrap(), dir.path());
+    }
+
+    #[test]
+    fn a_backup_folder_that_can_be_read_again_is_used_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let load = || SharedConfig::load(store.clone(), dir.path().join("downloads"));
+        let [backup, manual] = ["backup", "manual"].map(|name| dir.path().join(name));
+        load().choose_folder(true, Some(&backup)).unwrap();
+        let saved = std::fs::read(store.path(BACKUP_FOLDER_FILE)).unwrap();
+        std::fs::write(store.path(BACKUP_FOLDER_FILE), b"{broken").unwrap();
+        let config = load();
+        assert!(config.folder(true).is_err());
+        std::fs::write(store.path(BACKUP_FOLDER_FILE), saved).unwrap();
+        assert_eq!(config.choose_folder(false, Some(&manual)), Ok(true));
+        for config in [config, load()] {
+            assert_eq!(config.folder(true).unwrap(), backup);
+            assert_eq!(config.folder(false).unwrap(), manual);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_used_is_not_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let [old, new] = ["old", "new"].map(|name| dir.path().join(name));
+        let config = SharedConfig::load(store.clone(), dir.path().join("downloads"));
+        config.choose_folder(true, Some(&old)).unwrap();
+        // Without this file, nobody could tell later which drive is the right one.
+        std::fs::create_dir(store.path("drives.json")).unwrap();
+        let config = SharedConfig::load(store, dir.path().join("downloads"));
+        for backup in [true, false] {
+            assert!(config.choose_folder(backup, Some(&new)).is_err());
+        }
+        assert_eq!(config.folder(true).unwrap(), old);
+        assert_eq!(config.folder(false).unwrap(), dir.path().join("downloads"));
     }
 
     #[test]
