@@ -226,6 +226,7 @@ fn on_window_event(app: &AppHandle, label: &str, event: &WindowEvent) {
             if label == MAIN {
                 state.focused.store(false, Ordering::Relaxed);
                 lock(&state.watcher).close();
+                commands::abandon_sign_in(app);
             }
             if app.webview_windows().is_empty() && stays_running(app) {
                 log::write("window closed, still running in the background");

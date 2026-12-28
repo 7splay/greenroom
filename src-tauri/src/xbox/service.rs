@@ -257,11 +257,12 @@ impl XboxService {
 
     /// Step 1: device token + SISU authenticate. Returns the Microsoft login page URL.
     pub async fn begin_sign_in(&self) -> Result<Url> {
-        {
+        let generation = {
             let mut state = self.state.lock().await;
             state.generation += 1;
             state.pending = None;
-        }
+            state.generation
+        };
         let device = self.device_token(None).await?;
         let signer = self.signer().await?;
         let pkce = Pkce::new();
@@ -288,7 +289,11 @@ impl XboxService {
             .filter(|u| u.scheme() == "https")
             .ok_or_else(|| Error::msg("Xbox sign-in returned an invalid login page."))?;
         let session_id = response.header("X-SessionId").map(str::to_string);
-        self.state.lock().await.pending = Some(Pending {
+        let mut state = self.state.lock().await;
+        if state.generation != generation {
+            return Err(Error::Canceled);
+        }
+        state.pending = Some(Pending {
             pkce,
             state: oauth_state,
             session_id,

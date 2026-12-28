@@ -82,6 +82,16 @@ pub fn deliver_login(app: &AppHandle, outcome: Result<String>) {
     }
 }
 
+/// The window that asked for the account was closed, so nobody would hear about it.
+pub fn abandon_sign_in(app: &AppHandle) {
+    deliver_login(app, Err(Error::Canceled));
+    let app = app.clone();
+    // Also while the login page isn't there yet, or has just been left.
+    tauri::async_runtime::spawn(async move {
+        app.state::<AppState>().service.cancel_sign_in().await;
+    });
+}
+
 fn is_redirect(url: &url::Url) -> bool {
     url.scheme().eq_ignore_ascii_case(xal::REDIRECT_SCHEME)
 }
@@ -118,12 +128,12 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Result<Accou
     if state.config.get().browsing_data_left && !clear_browsing_data(&app) {
         return Err(Error::msg("Couldn't clear the last account's data. Try again."));
     }
-    let url = state.service.begin_sign_in().await?;
     let (sender, receiver) = oneshot::channel();
     *state
         .login
         .lock()
         .map_err(|_| Error::msg("Sign-in state is unavailable."))? = Some(sender);
+    let url = state.service.begin_sign_in().await?;
 
     let handle = app.clone();
     let window = WebviewWindowBuilder::new(&app, LOGIN_LABEL, WebviewUrl::External(url.clone()))
