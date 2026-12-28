@@ -62,6 +62,9 @@ pub trait Backend: Send + Sync + 'static {
     fn folder(&self, automatic: bool) -> Result<PathBuf>;
     /// Whether they can be saved in this folder now. Its drive may take a while to answer.
     fn available(&self, folder: &Path, automatic: bool) -> bool;
+    /// The user turns on backups, so the drive they go to has to be recognized from now on. It may
+    /// take a while to answer, too.
+    fn confirm_backup_folder(&self) -> Result<()>;
     /// Only answers as long as `session` is signed in.
     fn page(
         &self,
@@ -984,6 +987,13 @@ impl<B: Backend> Transfers<B> {
         if !state.status.ready || state.status.manual_only {
             return Err(Error::msg("Capture history isn't ready. Try again shortly."));
         }
+        if preferences.since.is_some() && !state.backing_up() {
+            let session = state.session;
+            drop(state);
+            blocking(|| self.backend.confirm_backup_folder())?;
+            // Someone else may have signed in before the drive answered.
+            state = self.lock_for(session)?;
+        }
         let mut archive = (*state.archive).clone();
         archive.preferences = Some(preferences.clone());
         self.backend.store().save(&state.name, &archive)?;
@@ -1335,6 +1345,10 @@ impl Backend for Live {
         self.config.available(folder, automatic)
     }
 
+    fn confirm_backup_folder(&self) -> Result<()> {
+        self.config.confirm_backup_folder()
+    }
+
     async fn page(&self, session: u64, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
         self.service.capture_page(session, kind, cursor).await
     }
@@ -1380,6 +1394,8 @@ mod tests {
         /// Downloads fail with these, last one first.
         failures: HashMap<String, Vec<Error>>,
         backup_folder: PathBuf,
+        /// How often it was confirmed.
+        confirmed: usize,
         listed: Vec<(CaptureKind, usize)>,
         downloaded: Vec<String>,
     }
@@ -1391,13 +1407,21 @@ mod tests {
         /// Each download waits for a permit, and so does each question who is signed in.
         gate: Semaphore,
         accounts: Semaphore,
-        /// The drive with this folder doesn't answer.
+        /// The drive with this folder doesn't answer, and someone waits for it.
         stuck: Mutex<Option<PathBuf>>,
+        waiting: Notify,
     }
 
     impl Fake {
         fn world(&self) -> MutexGuard<'_, World> {
             self.world.lock().unwrap()
+        }
+
+        fn wait_for_drive(&self, folder: &Path) {
+            while self.stuck.lock().unwrap().as_deref() == Some(folder) {
+                self.waiting.notify_one();
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -1418,14 +1442,19 @@ mod tests {
             })
         }
         fn available(&self, folder: &Path, _: bool) -> bool {
-            while self.stuck.lock().unwrap().as_deref() == Some(folder) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            self.wait_for_drive(folder);
             let mut world = self.world();
             if let Some(next) = world.next_folder.take() {
                 world.backup_folder = next;
             }
             folder_available(folder)
+        }
+        fn confirm_backup_folder(&self) -> Result<()> {
+            let folder = self.folder(true)?;
+            self.wait_for_drive(&folder);
+            self.world().confirmed += 1;
+            let missing = || Error::msg("No drive is connected in this place.");
+            folder_available(&folder).then_some(()).ok_or_else(missing)
         }
         async fn page(&self, session: u64, kind: CaptureKind, cursor: &PageCursor) -> Result<CaptureChunk> {
             let mut world = self.world();
@@ -1495,6 +1524,7 @@ mod tests {
             gate: Semaphore::new(1000),
             accounts: Semaphore::new(1000),
             stuck: Mutex::default(),
+            waiting: Notify::new(),
         };
         let transfers = Transfers::new(backend, move |event| seen.lock().unwrap().push(event));
         (transfers, events)
@@ -2378,6 +2408,43 @@ mod tests {
         assert_eq!(request.await.unwrap(), Err(Error::Canceled));
         assert!(jobs(&transfers).is_empty() && !transfers.lock().status.collecting);
         assert!(transfers.backend.world().listed.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_on_backups_does_not_carry_over_to_the_next_account() {
+        let (transfers, _) = fixture();
+        transfers.start().await.unwrap();
+        let stuck = |folder| *transfers.backend.stuck.lock().unwrap() = folder;
+        stuck(transfers.backend.folder(true).ok());
+        let request = tokio::spawn({
+            let transfers = transfers.clone();
+            async move { transfers.configure(on()).await }
+        });
+        // The drive takes a while to answer, and someone else signs in meanwhile.
+        let waiting = transfers.backend.waiting.notified();
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        transfers.stop();
+        transfers.backend.world().account = Some((2, "captures-2.json".into()));
+        transfers.start().await.unwrap();
+        stuck(None);
+        assert!(waited.is_ok());
+        assert_eq!(request.await.unwrap(), Err(Error::Canceled));
+        assert!(!transfers.overview().backing_up);
+    }
+
+    #[tokio::test]
+    async fn backups_need_a_confirmed_folder_when_they_are_turned_on() {
+        let (transfers, _) = backing_up(vec![], on()).await;
+        let confirmed = || transfers.backend.world().confirmed;
+        assert_eq!(confirmed(), 1);
+        // Other changes don't have to wait for a slow drive.
+        transfers.configure(restore()).await.unwrap();
+        transfers.configure(Preferences::default()).await.unwrap();
+        assert_eq!(confirmed(), 1);
+        let unplugged = transfers.backend.dir.path().join("drive/backup");
+        transfers.backend.world().backup_folder = unplugged;
+        assert!(transfers.configure(on()).await.is_err());
+        assert!(confirmed() == 2 && !transfers.overview().backing_up);
     }
 
     #[tokio::test]

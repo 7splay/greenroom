@@ -343,9 +343,6 @@ pub async fn clear_downloads(state: State<'_, AppState>) -> Result<()> {
 
 #[tauri::command]
 pub async fn configure_backup(state: State<'_, AppState>, preferences: Preferences) -> Result<()> {
-    if preferences.since.is_some() && !state.transfers.overview().backing_up {
-        blocking(|| state.config.confirm_backup_folder())?;
-    }
     state.transfers.configure(preferences).await
 }
 
