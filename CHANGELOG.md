@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.0](https://github.com/7splay/greenroom/compare/v0.3.0...v0.4.0) (2026-12-28)
+
+
+### Features
+
+* **captures:** back up in the background, even after the window is closed ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+* **captures:** leave deleted clips deleted ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+* **captures:** open the captures folder from Captures, Settings and the tray ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+* **captures:** recognize backup drives (after updating, choose a folder on another drive once more) ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+
+
+### Bug Fixes
+
+* **auth:** don't bring back the previous account when renewing a sign-in is slow ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+* **captures:** retry after a brief timeout instead of showing an error ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+* **settings:** make Reveal Log work again ([#9](https://github.com/7splay/greenroom/issues/9)) ([3a7d811](https://github.com/7splay/greenroom/commit/3a7d8116f91909c9b6faa27c07ab059b87270335))
+
 ## [0.3.0](https://github.com/7splay/greenroom/compare/v0.2.1...v0.3.0) (2026-12-25)
 
 
