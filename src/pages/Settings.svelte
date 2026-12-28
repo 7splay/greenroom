@@ -4,7 +4,9 @@
   import ControlsEditor from "../components/ControlsEditor.svelte";
   import Icon from "../components/Icon.svelte";
   import PageHeader from "../components/PageHeader.svelte";
+  import { openFolder } from "../lib/actions";
   import { api, demoMode, type Settings } from "../lib/api";
+  import { archive, isActive } from "../lib/archive.svelte";
   import { games } from "../lib/games.svelte";
   import { marketLabel, STORE_MARKETS } from "../lib/markets";
   import { updates } from "../lib/updates.svelte";
@@ -49,6 +51,29 @@
       },
     );
   };
+  const setBackground = (enabled: boolean) =>
+    run(
+      () => api.setBackground(enabled),
+      (next) => (settings = next),
+    );
+  const setAutostart = (enabled: boolean) =>
+    run(
+      () => api.setAutostart(enabled),
+      (next) => (settings = next),
+    );
+  async function quit() {
+    const active = [...archive.jobs.values()].filter(isActive).length;
+    if (
+      active &&
+      !(await app.confirm({
+        title: "Quit Greenroom?",
+        body: `${active === 1 ? "1 download" : `${active} downloads`} will stop. Backups continue when you open Greenroom again.`,
+        action: "Quit",
+      }))
+    )
+      return;
+    await run(api.quit);
+  }
   const copyLog = () => run(api.copyRedactedLog, (lines) => app.notify(`Copied ${lines} log lines.`));
 
   async function signOut() {
@@ -71,6 +96,20 @@
     }
   });
 </script>
+
+{#snippet toggle(label: string, on: boolean | undefined, change: (on: boolean) => void)}
+  <button
+    class="btn"
+    class:primary={on}
+    role="switch"
+    aria-checked={!!on}
+    aria-label={label}
+    disabled={busy || on === undefined}
+    onclick={() => change(!on)}
+  >
+    {on ? "On" : "Off"}
+  </button>
+{/snippet}
 
 <PageHeader title="Settings" />
 
@@ -113,17 +152,10 @@
         {#if settings?.customDownloadDirectory}
           <button class="btn" onclick={resetFolder} disabled={busy}>Use Downloads</button>
         {/if}
-        {#if settings}
-          <button
-            class="btn"
-            onclick={() => settings && api.reveal(settings.downloadDirectory).catch(app.fail.bind(app))}
-          >
-            Show in folder
-          </button>
-        {/if}
+        <button class="btn" onclick={() => openFolder(false)}>Open folder</button>
       </div>
     {/if}
-    <BackupSettings>
+    <BackupSettings background={settings?.background ?? false}>
       {#snippet folder()}
         {#if !demoMode && settings}
           {@const destination = settings.backupDirectory ?? settings.downloadDirectory}
@@ -151,17 +183,38 @@
               >
                 Use download folder
               </button>{/if}
-            <button
-              class="btn"
-              disabled={busy}
-              onclick={() => api.reveal(destination).catch(app.fail.bind(app))}
-            >
-              Show in folder
-            </button>
+            <button class="btn" onclick={() => openFolder(true)}>Open folder</button>
           </div>
         {/if}
       {/snippet}
     </BackupSettings>
+  </section>
+
+  <section>
+    <h2>Background</h2>
+    <div class="switch">
+      <div>
+        <strong>Keep running when the window is closed</strong>
+        <p class="hint">
+          Greenroom stays in the menu bar or system tray and keeps saving captures. Open or quit it there.
+        </p>
+      </div>
+      {@render toggle("Keep running when the window is closed", settings?.background, setBackground)}
+    </div>
+    {#if settings?.background}
+      <div class="switch">
+        <div>
+          <strong>Start at login</strong>
+          <p class="hint">Start in the background, without a window.</p>
+        </div>
+        {@render toggle("Start at login", settings.autostart, setAutostart)}
+      </div>
+      {#if !demoMode}
+        <button class="btn" onclick={quit} disabled={busy}>
+          <Icon name="power" size={17} /> Quit Greenroom
+        </button>
+      {/if}
+    {/if}
   </section>
 
   <section>
@@ -289,6 +342,20 @@
   }
   .hint:last-child {
     margin-bottom: 0;
+  }
+  .switch {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .switch:last-child {
+    margin-bottom: 0;
+  }
+  .switch .hint {
+    margin: 4px 0 0;
+    font-size: 13px;
   }
   .account {
     display: flex;

@@ -1,24 +1,27 @@
 <script lang="ts">
   import { archive } from "../lib/archive.svelte";
   import type { BackupPreferences } from "../lib/api";
-  let { folder }: { folder: import("svelte").Snippet } = $props();
+  let { folder, background }: { folder: import("svelte").Snippet; background: boolean } = $props();
+  const status = $derived(archive.status);
   const prefs = $derived(archive.prefs);
   const enabled = $derived(prefs.since !== null);
 </script>
 
-{#if archive.manualOnly}
+{#if status.manualOnly}
   <p>Backup history is unavailable. You can still download captures manually.</p>
   <button class="btn" onclick={() => archive.init()}>Retry loading history</button>
 {/if}
-<fieldset disabled={!archive.ready || archive.manualOnly || archive.saving}>
+<fieldset disabled={!status.ready || status.manualOnly || archive.saving}>
   <legend>Capture backup</legend>
   {@render folder()}
   <div class="row">
     <div>
       <strong>Back up new captures</strong>
       <p>
-        Save new uploads while Greenroom is running. It also checks for missed captures when you reopen the
-        app.
+        Save new uploads while Greenroom is running{background
+          ? ", also without its window"
+          : ". To keep saving after you close the window, turn on Background below"}. Missed captures are
+        saved when Greenroom starts again.
       </p>
     </div>
     <button
@@ -52,7 +55,7 @@
       </select>
     </label>
     <label>
-      Background check interval
+      Check for new captures every
       <select
         class="select"
         value={prefs.minutes}
@@ -62,6 +65,20 @@
             {n}
             {n === 1 ? "minute" : "minutes"}
           </option>{/each}
+      </select>
+    </label>
+    <label>
+      <span>
+        When I delete a saved file
+        <small>Also applies to files you move out of the folder.</small>
+      </span>
+      <select
+        class="select"
+        value={prefs.restoreDeleted ? "restore" : "leave"}
+        onchange={(e) => archive.configure({ restoreDeleted: e.currentTarget.value === "restore" })}
+      >
+        <option value="leave">Leave it deleted</option>
+        <option value="restore">Download it again</option>
       </select>
     </label>
   {/if}
@@ -98,7 +115,7 @@
     </select>
   </label>
   <label>
-    Notify me in Greenroom when downloads finish
+    Notify me when downloads finish
     <input
       type="checkbox"
       checked={prefs.notify}
@@ -111,10 +128,13 @@
   </p>
   {#if enabled}
     <div class="row">
-      <button class="btn" disabled={archive.scanning} onclick={() => archive.scan()}>
-        {archive.scanning ? "Checking…" : "Back up now"}
+      <button class="btn" disabled={status.checking} onclick={archive.backUpNow}>
+        {status.checking ? "Checking…" : "Back up now"}
       </button>
-      {#if archive.lastCheck}<small>Last checked {new Date(archive.lastCheck).toLocaleString()}</small>{/if}
+      <small role="status">
+        {#if status.problem}Last check failed: {status.problem}
+        {:else if status.lastCheck}Last checked {new Date(status.lastCheck).toLocaleString()}{/if}
+      </small>
     </div>
   {/if}
 </fieldset>
@@ -152,6 +172,10 @@
     font-size: 13px;
     color: var(--muted);
     margin: 4px 0;
+  }
+  label small {
+    display: block;
+    margin: 2px 0 0;
   }
   input,
   select {

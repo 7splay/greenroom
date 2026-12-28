@@ -12,7 +12,6 @@ const fresh = (): Record<CaptureKind, Feed> => ({
 /** Clips and screenshots, loaded a page (100 per kind) at a time. */
 class CaptureStore {
   items = $state<Capture[]>([]);
-  onNewPage?: (items: Capture[]) => void;
   loading = $state(false);
   loaded = $state(false);
   feeds = $state(fresh());
@@ -85,7 +84,6 @@ class CaptureStore {
       for (const result of results) {
         if (!result) continue;
         const incoming = result.chunk.items.filter((c) => !excluded.has(c.id));
-        if (reset) this.onNewPage?.(incoming);
         const next = result.chunk.items.length ? result.chunk.next : null;
         if (reset) {
           // Keep the loaded tail and its cursor only when the new page overlaps it.

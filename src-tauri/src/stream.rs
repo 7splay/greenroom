@@ -315,10 +315,9 @@ fn persist_bounds(
         }
         *guard = Some((Instant::now(), next));
     }
-    let state = app.state::<AppState>();
-    let mut cfg = state.config();
-    cfg.set_stream_bounds(console_id, next);
-    let _ = state.save_config(cfg);
+    let _ = app
+        .state::<AppState>()
+        .update_config(|config| config.set_stream_bounds(console_id, next));
 }
 
 pub fn update_open_windows_keymap(app: &AppHandle, bindings: &BTreeMap<String, Option<String>>) {

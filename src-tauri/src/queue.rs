@@ -1,0 +1,480 @@
+//! The capture download queue: a plain state machine without I/O, so its rules are easy to test.
+
+use crate::xbox::captures::Capture;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::task::AbortHandle;
+
+/// A backup that keeps failing is only worth telling the user about after this many attempts.
+const QUIET_ATTEMPTS: u32 = 3;
+/// A download that loses its connection this often has a problem of its own.
+const MAX_DROPS: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Status {
+    Queued,
+    Running,
+    Failed,
+    Canceled,
+    Saved,
+}
+
+/// One capture to save, as the UI sees it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub item: Capture,
+    /// Queued by capture backup rather than by the user.
+    pub automatic: bool,
+    pub status: Status,
+    pub bytes: u64,
+    pub total: Option<u64>,
+    /// Average bytes per second.
+    pub rate: u64,
+    pub error: Option<String>,
+    /// Identifies one attempt, so a stopped attempt can't report into a newer one.
+    #[serde(skip)]
+    run: u64,
+    #[serde(skip)]
+    started: Option<Instant>,
+    #[serde(skip)]
+    task: Option<AbortHandle>,
+    #[serde(skip)]
+    attempts: u32,
+    #[serde(skip)]
+    drops: u32,
+    #[serde(skip)]
+    pub retry_at: Option<SystemTime>,
+}
+
+impl Job {
+    fn new(item: Capture, automatic: bool, status: Status) -> Self {
+        Self {
+            item,
+            automatic,
+            status,
+            bytes: 0,
+            total: None,
+            rate: 0,
+            error: None,
+            run: 0,
+            started: None,
+            task: None,
+            attempts: 0,
+            drops: 0,
+            retry_at: None,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        matches!(self.status, Status::Queued | Status::Running)
+    }
+
+    fn requeue(&mut self) {
+        self.status = Status::Queued;
+        self.bytes = 0;
+        self.total = None;
+        self.rate = 0;
+        self.error = None;
+        self.retry_at = None;
+    }
+}
+
+/// How long to wait before trying again: 1, 2, 4… minutes, at most an hour.
+pub fn backoff(failures: u32) -> Duration {
+    Duration::from_secs(60 << failures.saturating_sub(1).min(6)).min(Duration::from_secs(3600))
+}
+
+#[derive(Default)]
+pub struct Queue {
+    jobs: Vec<Job>,
+    /// Backups the user canceled. They stay canceled until the app restarts.
+    skipped: HashSet<String>,
+    runs: u64,
+    saved: usize,
+    failed: usize,
+}
+
+impl Queue {
+    pub fn jobs(&self) -> &[Job] {
+        &self.jobs
+    }
+
+    fn find(&mut self, id: &str) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|job| job.item.id == id)
+    }
+
+    fn running(&mut self, run: u64) -> Option<&mut Job> {
+        self.jobs
+            .iter_mut()
+            .find(|job| job.status == Status::Running && job.run == run)
+    }
+
+    pub fn is_running(&self, run: u64) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.status == Status::Running && job.run == run)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.jobs.iter().any(Job::active)
+    }
+
+    /// How far the current batch is, counting what it saved already. None when nothing is left.
+    pub fn percent(&self) -> Option<u64> {
+        let active: Vec<_> = self.jobs.iter().filter(|job| job.active()).collect();
+        let count = self.saved + active.len();
+        let share = |job: &&Job| match job.total {
+            Some(total) if total > 0 => job.bytes as f64 / total as f64,
+            _ => 0.0,
+        };
+        let done = self.saved as f64 + active.iter().map(share).sum::<f64>();
+        (!active.is_empty()).then(|| (100.0 * done / count as f64).min(100.0) as u64)
+    }
+
+    /// True when a backup shouldn't queue this capture again by itself.
+    pub fn blocks(&self, id: &str) -> bool {
+        self.skipped.contains(id)
+            || self
+                .jobs
+                .iter()
+                .any(|job| job.item.id == id && job.status != Status::Saved)
+    }
+
+    /// Adds a capture unless it is already waiting or downloading.
+    pub fn add(&mut self, item: Capture, automatic: bool) -> Option<&Job> {
+        self.push(Job::new(item, automatic, Status::Queued))
+    }
+
+    /// Lists a capture that is on disk already.
+    pub fn add_saved(&mut self, item: Capture) -> Option<&Job> {
+        self.push(Job::new(item, false, Status::Saved))
+    }
+
+    fn push(&mut self, job: Job) -> Option<&Job> {
+        if self.find(&job.item.id).is_some_and(|old| old.active()) {
+            return None;
+        }
+        self.jobs.retain(|old| old.item.id != job.item.id);
+        self.jobs.push(job);
+        self.jobs.last()
+    }
+
+    /// Starts the next job if fewer than `limit` are running. What the user asked for goes first.
+    pub fn start(&mut self, limit: usize) -> Option<(u64, &Job)> {
+        let running = self.jobs.iter().filter(|job| job.status == Status::Running);
+        if running.count() >= limit {
+            return None;
+        }
+        let next = |automatic| {
+            self.jobs
+                .iter()
+                .position(|job| job.status == Status::Queued && job.automatic == automatic)
+        };
+        let index = next(false).or_else(|| next(true))?;
+        self.runs += 1;
+        let job = &mut self.jobs[index];
+        job.status = Status::Running;
+        job.run = self.runs;
+        job.started = Some(Instant::now());
+        Some((self.runs, job))
+    }
+
+    /// Lets a cancellation stop the task that runs this attempt.
+    pub fn attach(&mut self, run: u64, task: AbortHandle) {
+        if let Some(job) = self.running(run) {
+            job.task = Some(task);
+        }
+    }
+
+    pub fn progress(&mut self, run: u64, bytes: u64, total: Option<u64>) -> Option<&Job> {
+        let job = self.running(run)?;
+        job.bytes = bytes;
+        job.total = total;
+        let elapsed = job.started.map_or(0.0, |started| started.elapsed().as_secs_f64());
+        job.rate = (bytes as f64 / elapsed.max(0.001)) as u64;
+        Some(job)
+    }
+
+    pub fn finish(&mut self, run: u64) -> Option<&Job> {
+        let job = self.running(run)?;
+        job.status = Status::Saved;
+        job.task = None;
+        self.saved += 1;
+        self.jobs.iter().find(|job| job.run == run)
+    }
+
+    /// Records a failed attempt. A backup is tried again later; anything else waits for the user.
+    pub fn fail(&mut self, run: u64, error: String, now: SystemTime) -> Option<&Job> {
+        let job = self.running(run)?;
+        job.status = Status::Failed;
+        job.task = None;
+        job.error = Some(error);
+        job.attempts += 1;
+        job.retry_at = job.automatic.then(|| now + backoff(job.attempts));
+        if !job.automatic || job.attempts == QUIET_ATTEMPTS {
+            self.failed += 1;
+        }
+        self.jobs.iter().find(|job| job.run == run)
+    }
+
+    /// Puts an attempt that lost its connection back in line.
+    pub fn interrupt(&mut self, run: u64, error: String, now: SystemTime) -> Option<&Job> {
+        let job = self.running(run)?;
+        job.drops += 1;
+        if job.drops >= MAX_DROPS {
+            job.drops = 0;
+            return self.fail(run, error, now);
+        }
+        job.requeue();
+        job.task = None;
+        // Others go first, so one bad download can't hold up the rest.
+        let index = self.jobs.iter().position(|job| job.run == run)?;
+        let job = self.jobs.remove(index);
+        self.jobs.push(job);
+        self.jobs.last()
+    }
+
+    /// Queues failed backups whose wait is over.
+    pub fn retry_due(&mut self, now: SystemTime) -> Vec<Job> {
+        self.jobs
+            .iter_mut()
+            .filter(|job| job.status == Status::Failed && job.retry_at.is_some_and(|at| at <= now))
+            .map(|job| {
+                job.requeue();
+                job.clone()
+            })
+            .collect()
+    }
+
+    /// The user asked to try again. `automatic` keeps it a backup, saved in the backup folder.
+    pub fn retry(&mut self, id: &str, automatic: bool) -> Option<&Job> {
+        self.skipped.remove(id);
+        let job = self.find(id).filter(|job| !job.active())?;
+        job.automatic = automatic;
+        job.attempts = 0;
+        job.drops = 0;
+        job.requeue();
+        Some(job)
+    }
+
+    /// "Back up now" starts over with backups that failed or were canceled.
+    pub fn forgive(&mut self) -> Vec<String> {
+        self.skipped.clear();
+        self.discard(|job| job.automatic && matches!(job.status, Status::Failed | Status::Canceled))
+    }
+
+    /// Stops a waiting or running job.
+    pub fn cancel(&mut self, id: &str) -> Option<&Job> {
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.item.id == id && job.active())?;
+        if let Some(task) = job.task.take() {
+            task.abort();
+        }
+        job.status = Status::Canceled;
+        if job.automatic {
+            self.skipped.insert(job.item.id.clone());
+        }
+        Some(job)
+    }
+
+    /// Forgets matching jobs, stopping them if needed. Unlike `cancel`, they may come back.
+    pub fn discard(&mut self, matching: impl Fn(&Job) -> bool) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.jobs.retain(|job| {
+            if !matching(job) {
+                return true;
+            }
+            if let Some(task) = &job.task {
+                task.abort();
+            }
+            removed.push(job.item.id.clone());
+            false
+        });
+        removed
+    }
+
+    /// Forgets one attempt whose settings or account changed meanwhile.
+    pub fn discard_run(&mut self, run: u64) -> Vec<String> {
+        self.discard(|job| job.status == Status::Running && job.run == run)
+    }
+
+    /// Downloads saved and failed since the last call, once nothing is left to do.
+    pub fn take_report(&mut self) -> Option<(usize, usize)> {
+        if self.busy() || self.saved + self.failed == 0 {
+            return None;
+        }
+        Some((std::mem::take(&mut self.saved), std::mem::take(&mut self.failed)))
+    }
+
+    /// Stops and forgets everything. Returns the tasks that are still winding down.
+    pub fn stop(&mut self) -> Vec<AbortHandle> {
+        let old = std::mem::take(self);
+        // Attempts of the old queue must not match new ones.
+        self.runs = old.runs;
+        let tasks: Vec<_> = old.jobs.into_iter().filter_map(|job| job.task).collect();
+        tasks.iter().for_each(AbortHandle::abort);
+        tasks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xbox::captures::{CaptureKind, RawCapture};
+
+    fn clip(id: &str) -> Capture {
+        let raw = format!(r#"{{"contentId":"{id}"}}"#);
+        let mut item = serde_json::from_str::<RawCapture>(&raw)
+            .unwrap()
+            .into_capture(CaptureKind::Clip);
+        item.id = id.into();
+        item
+    }
+
+    fn statuses(queue: &Queue) -> Vec<(&str, Status)> {
+        queue
+            .jobs()
+            .iter()
+            .map(|job| (job.item.id.as_str(), job.status))
+            .collect()
+    }
+
+    #[test]
+    fn caps_running_jobs_and_puts_the_users_downloads_first() {
+        let mut queue = Queue::default();
+        queue.add(clip("backup"), true);
+        queue.add(clip("manual"), false);
+        assert!(queue.add(clip("manual"), false).is_none(), "already waiting");
+        let (first, job) = queue.start(1).unwrap();
+        assert_eq!(job.item.id, "manual");
+        assert!(queue.start(1).is_none());
+        assert!(queue.add(clip("manual"), false).is_none(), "already running");
+        queue.finish(first).unwrap();
+        assert_eq!(queue.start(1).unwrap().1.item.id, "backup");
+    }
+
+    #[test]
+    fn an_old_attempt_cannot_report_into_a_newer_one() {
+        let mut queue = Queue::default();
+        queue.add(clip("a"), false);
+        let (old, _) = queue.start(1).unwrap();
+        queue.cancel("a").unwrap();
+        assert!(queue.finish(old).is_none());
+        queue.retry("a", false).unwrap();
+        let (new, _) = queue.start(1).unwrap();
+        assert!(queue.fail(old, "late".into(), SystemTime::now()).is_none());
+        assert!(queue.progress(old, 5, None).is_none());
+        assert!(queue.finish(new).is_some());
+        let tasks = queue.stop();
+        assert!(tasks.is_empty() && queue.jobs().is_empty());
+        queue.add(clip("a"), false);
+        assert_ne!(queue.start(1).unwrap().0, new);
+    }
+
+    #[test]
+    fn a_canceled_backup_stays_away_even_after_clearing_the_list() {
+        let mut queue = Queue::default();
+        queue.add(clip("backup"), true);
+        queue.add(clip("manual"), false);
+        queue.cancel("backup").unwrap();
+        queue.cancel("manual").unwrap();
+        assert!(queue.cancel("manual").is_none());
+        assert_eq!(queue.discard(|job| !job.active()).len(), 2);
+        assert!(queue.blocks("backup"));
+        assert!(!queue.blocks("manual"));
+        queue.add(clip("backup"), true);
+        queue.cancel("backup");
+        queue.retry("backup", true).unwrap();
+        assert_eq!(statuses(&queue), [("backup", Status::Queued)]);
+        queue.cancel("backup");
+        assert_eq!(queue.forgive(), ["backup"]);
+        assert!(!queue.blocks("backup"));
+        queue.add(clip("backup"), true);
+        // Settings that no longer cover a capture aren't a cancellation.
+        assert_eq!(queue.discard(|job| job.automatic), ["backup"]);
+        assert!(!queue.blocks("backup"));
+    }
+
+    #[test]
+    fn failed_backups_retry_quietly_before_they_are_reported() {
+        let mut queue = Queue::default();
+        let mut now = SystemTime::UNIX_EPOCH;
+        queue.add(clip("backup"), true);
+        for attempt in 1..=QUIET_ATTEMPTS {
+            let (run, _) = queue.start(1).unwrap();
+            let job = queue.fail(run, "offline".into(), now).unwrap();
+            assert_eq!(job.retry_at, Some(now + backoff(attempt)));
+            assert!(queue.blocks("backup"), "the queue retries it, not the next check");
+            assert_eq!(queue.take_report(), (attempt == QUIET_ATTEMPTS).then_some((0, 1)));
+            assert!(queue.retry_due(now).is_empty());
+            now += backoff(attempt);
+            assert_eq!(queue.retry_due(now).len(), 1);
+        }
+        queue.stop();
+        queue.add(clip("manual"), false);
+        let (run, _) = queue.start(1).unwrap();
+        assert_eq!(queue.fail(run, "offline".into(), now).unwrap().retry_at, None);
+        assert_eq!(queue.take_report(), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_lost_connection_requeues_until_a_download_is_clearly_broken() {
+        let mut queue = Queue::default();
+        let now = SystemTime::now();
+        queue.add(clip("bad"), false);
+        queue.add(clip("good"), false);
+        for drop in 1..MAX_DROPS {
+            let (run, job) = queue.start(1).unwrap();
+            assert_eq!(job.item.id, if drop % 2 == 1 { "bad" } else { "good" });
+            assert_eq!(
+                queue.interrupt(run, "offline".into(), now).unwrap().status,
+                Status::Queued
+            );
+            assert!(queue.interrupt(run, "offline".into(), now).is_none());
+        }
+        assert_eq!(queue.take_report(), None);
+        queue.discard(|job| job.item.id == "good");
+        let mut last = Status::Queued;
+        while last == Status::Queued {
+            let (run, _) = queue.start(1).unwrap();
+            last = queue.interrupt(run, "offline".into(), now).unwrap().status;
+        }
+        assert_eq!(last, Status::Failed);
+        assert_eq!(queue.take_report(), Some((0, 1)));
+    }
+
+    #[test]
+    fn reports_once_when_everything_is_done() {
+        let mut queue = Queue::default();
+        queue.add(clip("a"), false);
+        queue.add(clip("b"), false);
+        assert_eq!(queue.percent(), Some(0));
+        let (a, _) = queue.start(2).unwrap();
+        let (b, _) = queue.start(2).unwrap();
+        queue.progress(a, 5, Some(10));
+        queue.progress(b, 5, None);
+        assert_eq!(queue.percent(), Some(25));
+        queue.finish(a);
+        assert_eq!(queue.take_report(), None);
+        assert_eq!(queue.percent(), Some(50));
+        queue.finish(b);
+        assert_eq!(queue.percent(), None);
+        assert_eq!(queue.take_report(), Some((2, 0)));
+        assert_eq!(queue.take_report(), None);
+        queue.add_saved(clip("a"));
+        assert_eq!(queue.take_report(), None, "nothing was downloaded");
+        assert!(!queue.blocks("a"), "the archive decides about saved captures");
+    }
+
+    #[test]
+    fn waits_longer_after_each_failure_up_to_an_hour() {
+        let minutes: Vec<_> = (1..=9).map(|n| backoff(n).as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(3600));
+    }
+}

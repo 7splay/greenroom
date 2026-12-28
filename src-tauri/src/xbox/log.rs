@@ -149,12 +149,14 @@ pub fn log_response(
         safe_url(url),
         ms(started),
         body.len(),
-        // The catalog is keyed by product ID. Expanding every key here can
-        // produce megabytes of redundant diagnostics on the request path.
-        if step == "gamepass entry dates" {
-            "catalog".into()
-        } else {
-            shape(body)
+        match step {
+            // The catalog is keyed by product ID. Expanding every key here can
+            // produce megabytes of redundant diagnostics on the request path.
+            "gamepass entry dates" => "catalog".into(),
+            // Backups list captures around the clock, which would push everything else out of
+            // the log. `decode` still logs the shape when a list can't be read.
+            _ if step.starts_with("captures ") && (200..300).contains(&status) => "captures".into(),
+            _ => shape(body),
         }
     );
     if !(200..300).contains(&status) {

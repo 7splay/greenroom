@@ -1,195 +1,135 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { archive, eligible } from "./archive.svelte";
-import { api, type Capture } from "./api";
+import { archive, DEFAULT_PREFERENCES } from "./archive.svelte";
+import { api, type BackupStatus, type Capture, type DownloadEvent, type DownloadJob } from "./api";
 import { app } from "./state.svelte";
 
 vi.mock("./api", () => ({
-  demoMode: false,
-  api: { archive: vi.fn(), capturePage: vi.fn(), downloadCapture: vi.fn(), cancelCapture: vi.fn() },
+  api: {
+    watchDownloads: vi.fn(),
+    saveCaptures: vi.fn(),
+    saveMatching: vi.fn(),
+    configureBackup: vi.fn(),
+    log: vi.fn(),
+  },
   errorText: String,
-  isCommandError: (e: { kind?: string }) => !!e.kind,
 }));
-vi.mock("./state.svelte", () => ({
-  app: { onSignOut: vi.fn(), confirm: vi.fn(), notify: vi.fn(), fail: vi.fn() },
-}));
-vi.mock("./captures.svelte", () => ({ captures: {} }));
-const clip = (id: string) => ({ id, kind: "clip", date: "2026-12-10" }) as Capture;
-const reset = vi.mocked(app.onSignOut).mock.calls[0]![0];
+vi.mock("./state.svelte", () => ({ app: { onSignOut: vi.fn(), notify: vi.fn(), fail: vi.fn() } }));
+
+const clip = (id: string) => ({ id, kind: "clip" }) as Capture;
+const job = (id: string, status: DownloadJob["status"]): DownloadJob => ({
+  item: clip(id),
+  automatic: false,
+  status,
+  bytes: 0,
+  total: null,
+  rate: 0,
+  error: null,
+});
+const status: BackupStatus = {
+  ready: true,
+  manualOnly: false,
+  preferences: DEFAULT_PREFERENCES,
+  checking: false,
+  collecting: false,
+  offline: false,
+  lastCheck: null,
+  problem: null,
+};
+const signOut = vi.mocked(app.onSignOut).mock.calls[0]![0];
+/** What the Rust side sends to the newest connection. */
+const send = (event: DownloadEvent) => vi.mocked(api.watchDownloads).mock.lastCall![0](event);
+const statuses = () => [...archive.jobs].map(([id, { status }]) => [id, status]);
+
 beforeEach(async () => {
-  reset();
+  signOut();
   vi.resetAllMocks();
-  vi.mocked(api.archive).mockResolvedValue({ files: { saved: "saved.mp4" }, preferences: null });
-  vi.mocked(api.downloadCapture).mockImplementation(async (capture) => ({
-    capture,
-    path: capture.id + ".mp4",
-  }));
   await archive.init();
+  send({ type: "snapshot", jobs: [job("old", "saved")], files: { old: "old.mp4" }, status });
 });
 
-it("only backs up new published uploads of the chosen type", () => {
-  const c = { ...clip("a"), uploadedAt: "2026-12-15" };
-  expect(eligible(c, archive.prefs)).toBe(false);
-  const prefs = { ...archive.prefs, since: Date.parse("2026-12-12"), kind: "clip" as const };
-  expect(eligible(c, prefs)).toBe(true);
-  expect(eligible({ ...c, state: "PendingUpload" }, prefs)).toBe(false);
-  expect(eligible({ ...c, kind: "screenshot" }, prefs)).toBe(false);
-  expect(eligible(clip("old"), prefs)).toBe(false);
-});
-it("shares an active download, honors the concurrency cap and cancels queued jobs", async () => {
-  archive.prefs.parallel = 1;
-  const first = archive.enqueue(clip("1"));
-  expect(archive.enqueue(clip("1"))).toBe(first);
-  const second = archive.enqueue(clip("2"));
-  archive.cancel(archive.jobs.get("2")!);
-  expect(await Promise.all([first, second])).toEqual(["1.mp4", null]);
-  expect(api.downloadCapture).toHaveBeenCalledTimes(1);
-});
-it("discovers all pages and skips previously saved captures", async () => {
-  vi.mocked(api.capturePage)
-    .mockResolvedValueOnce({ items: [clip("saved")], next: { skip: 1, continuation: null } })
-    .mockResolvedValueOnce({ items: [clip("new")], next: null })
-    .mockResolvedValueOnce({ items: [], next: null });
-  await archive.scan({ kind: null, game: null, excluded: new Set() });
-  expect(api.capturePage).toHaveBeenCalledTimes(3);
-  expect(api.downloadCapture).toHaveBeenCalledTimes(1);
-  expect(archive.files.get("new")).toBe("new.mp4");
-});
-it("retries a failed download without recording it as saved first", async () => {
-  vi.mocked(api.downloadCapture).mockRejectedValueOnce(new Error("offline"));
-  expect(await archive.enqueue(clip("1"))).toBeNull();
-  expect(archive.files.has("1")).toBe(false);
-  expect(await archive.enqueue(clip("1"))).toBe("1.mp4");
-});
-it("queues a newly refreshed capture immediately and only once", async () => {
-  archive.prefs.since = 1;
-  archive.observe([clip("saved"), clip("1")]);
-  archive.observe([clip("1")]);
-  await archive.jobs.get("1")?.result;
-  expect(api.downloadCapture).toHaveBeenCalledTimes(1);
-});
-
-it("cancels a running transfer and frees the slot for the next job", async () => {
-  archive.prefs.parallel = 1;
-  vi.mocked(api.downloadCapture).mockImplementationOnce(
-    () =>
-      new Promise((_, reject) => {
-        vi.mocked(api.cancelCapture).mockImplementationOnce(async () => reject({ kind: "canceled" }));
-      }),
-  );
-  const first = archive.enqueue(clip("first"));
-  const next = archive.enqueue(clip("next"));
-  archive.cancel(archive.jobs.get("first")!);
-  expect(await Promise.all([first, next])).toEqual([null, "next.mp4"]);
-  expect(api.cancelCapture).toHaveBeenCalledWith("first", archive.jobs.get("first")!.transferId);
-  expect(archive.jobs.get("first")?.status).toBe("canceled");
-  expect(app.fail).not.toHaveBeenCalled();
-});
-it("ignores a completion after signing out", async () => {
-  const result = archive.enqueue(clip("old"));
-  vi.mocked(api.cancelCapture).mockResolvedValue(undefined);
-  reset();
-  expect(await result).toBeNull();
+it("shows downloads that ran before the window opened and follows them", () => {
+  expect(archive.ready).toBe(true);
+  expect(archive.files.get("old")).toBe("old.mp4");
+  send({ type: "jobs", jobs: [job("new", "running")] });
+  send({ type: "progress", id: "new", bytes: 5, total: 10, rate: 2 });
+  expect(archive.jobs.get("new")).toMatchObject({ status: "running", bytes: 5, total: 10, rate: 2 });
+  send({ type: "jobs", jobs: [job("new", "canceled")] });
+  send({ type: "progress", id: "new", bytes: 9, total: 10, rate: 2 });
+  expect(archive.jobs.get("new")?.bytes).toBe(0);
+  send({ type: "status", status: { ...status, offline: true } });
+  expect(archive.status.offline).toBe(true);
+  // The file was deleted in Finder.
+  send({ type: "files", files: { old: null } });
+  send({ type: "removed", ids: ["old"] });
   expect(archive.files.size).toBe(0);
-  expect(archive.jobs.size).toBe(0);
+  expect(statuses()).toEqual([["new", "canceled"]]);
 });
 
-it("routes automatic saves to the backup folder and manual saves to downloads", async () => {
-  archive.prefs.since = 1;
-  archive.observe([clip("automatic")]);
-  await archive.jobs.get("automatic")!.result;
-  await archive.enqueue(clip("manual"));
-  expect(
-    vi.mocked(api.downloadCapture).mock.calls.map(([item, , automatic]) => [item.id, automatic]),
-  ).toEqual([
-    ["automatic", true],
-    ["manual", false],
-  ]);
-});
-it("selects clips on later pages while respecting game filters and deselections", async () => {
-  const halo = (id: string) => ({ ...clip(id), titleName: "Halo" });
-  vi.mocked(api.capturePage)
-    .mockResolvedValueOnce({
-      items: [halo("skip"), { ...clip("other"), titleName: "Forza" }],
-      next: { skip: 2, continuation: null },
-    })
-    .mockResolvedValueOnce({ items: [halo("older")], next: null });
-  await archive.scan({ kind: "clip", game: "Halo", excluded: new Set(["skip"]) });
-  expect(vi.mocked(api.capturePage).mock.calls.map(([kind]) => kind)).toEqual(["clip", "clip"]);
-  expect(vi.mocked(api.downloadCapture).mock.calls.map(([c]) => c.id)).toEqual(["older"]);
+it("resolves with the file once a download ends, however many wait for it", async () => {
+  // The first update arrives while the command is still running.
+  vi.mocked(api.saveCaptures).mockImplementation(async () => {
+    send({ type: "jobs", jobs: [job("a", "queued")] });
+  });
+  const waiting = [archive.save(clip("a")), archive.save(clip("a"))];
+  send({ type: "jobs", jobs: [job("a", "running")] });
+  send({ type: "files", files: { a: "a.mp4" } });
+  send({ type: "jobs", jobs: [job("a", "saved")] });
+  expect(await Promise.all(waiting)).toEqual(["a.mp4", "a.mp4"]);
 });
 
-it("keeps scanning backup pages after a page of older uploads", async () => {
-  archive.prefs.since = Date.parse("2026-12-12");
-  const older = { ...clip("old"), uploadedAt: "2026-12-01" };
-  const newer = { ...clip("later"), uploadedAt: "2026-12-20" };
-  vi.mocked(api.capturePage)
-    .mockResolvedValueOnce({ items: [older], next: { skip: 1, continuation: null } })
-    .mockResolvedValueOnce({ items: [newer], next: null })
-    .mockResolvedValueOnce({ items: [], next: null });
-  await archive.scan();
-  expect(vi.mocked(api.downloadCapture).mock.calls.map(([item]) => item.id)).toContain("later");
+it("resolves with nothing when a download fails, is canceled, disappears or never starts", async () => {
+  const failed = archive.save(clip("a"));
+  send({ type: "jobs", jobs: [job("a", "failed")] });
+  const canceled = archive.save(clip("b"));
+  send({ type: "jobs", jobs: [job("b", "canceled")] });
+  const removed = archive.save(clip("c"));
+  send({ type: "removed", ids: ["c"] });
+  vi.mocked(api.saveCaptures).mockRejectedValueOnce(new Error("Not ready."));
+  const refused = archive.save(clip("d"));
+  expect(await Promise.all([failed, canceled, removed, refused])).toEqual([null, null, null, null]);
+  expect(app.fail).toHaveBeenCalledTimes(1);
 });
 
-it("retries a failed automatic save on the next scan", async () => {
-  archive.prefs.since = 1;
-  vi.mocked(api.downloadCapture).mockRejectedValueOnce(new Error("offline"));
-  archive.observe([clip("1")]);
-  await archive.jobs.get("1")!.result;
-  archive.observe([clip("1")]);
-  expect(await archive.jobs.get("1")!.result).toBe("1.mp4");
-});
-it("allows manual downloads while the archive is unreadable", async () => {
-  reset();
-  vi.mocked(api.archive).mockRejectedValueOnce(new Error("unreadable"));
-  await archive.init();
-  expect(archive.manualOnly).toBe(true);
-  expect(await archive.enqueue(clip("manual"))).toBe("manual.mp4");
-  await archive.init();
-  expect(archive.manualOnly).toBe(false);
+it("forgets everything on sign-out and ignores late updates", async () => {
+  const pending = archive.save(clip("a"));
+  const late = vi.mocked(api.watchDownloads).mock.lastCall![0];
+  signOut();
+  late({ type: "jobs", jobs: [job("a", "saved")] });
+  late({ type: "notice", kind: "saved", text: "Saved 1 capture." });
+  expect(await pending).toBeNull();
+  expect([archive.ready, archive.jobs.size, archive.files.size]).toEqual([false, 0, 0]);
+  expect(app.notify).not.toHaveBeenCalled();
 });
 
-it("requeues settings-canceled captures but keeps user cancellations", async () => {
-  archive.prefs.since = 1;
-  archive.prefs.parallel = 1;
-  vi.mocked(api.capturePage).mockResolvedValue({ items: [], next: null });
-  let release!: () => void;
-  vi.mocked(api.downloadCapture).mockImplementationOnce(
-    (capture) =>
-      new Promise((resolve) => {
-        release = () => resolve({ capture, path: "busy.mp4" });
-      }),
-  );
-  const busy = archive.enqueue(clip("busy"));
-  archive.observe([clip("manualCancel"), clip("settingsCancel")]);
-  archive.cancel(archive.jobs.get("manualCancel")!);
-  const old = archive.jobs.get("settingsCancel")!.result;
-  await archive.configure({ kind: "screenshot" });
-  expect(await old).toBeNull();
-  await archive.configure({ kind: null });
-  archive.observe([clip("manualCancel"), clip("settingsCancel")]);
-  expect(archive.jobs.get("manualCancel")?.status).toBe("canceled");
-  expect(archive.jobs.get("settingsCancel")?.status).toBe("queued");
-  release();
-  await busy;
-  expect(await archive.jobs.get("settingsCancel")!.result).toBe("settingsCancel.mp4");
-  reset();
+it("shows notices the way the rest of the app does", () => {
+  send({ type: "notice", kind: "saved", text: "Saved 2 captures." });
+  expect(app.notify).toHaveBeenCalledWith("Saved 2 captures.");
+  send({ type: "notice", kind: "failed", text: "Couldn't save 1 capture." });
+  expect(app.fail).toHaveBeenCalledWith("Couldn't save 1 capture.");
+  send({ type: "notice", kind: "signInRequired", text: "Sign in again." });
+  expect(app.fail).toHaveBeenLastCalledWith({ kind: "signInRequired", message: "Sign in again." });
 });
 
-it("allows a later scan after native cancellation of a running backup", async () => {
-  archive.prefs.since = 1;
-  vi.mocked(api.downloadCapture).mockRejectedValueOnce({ kind: "canceled" });
-  expect(await archive.enqueue(clip("changed"), true)).toBeNull();
-  archive.observe([clip("changed")]);
-  expect(await archive.jobs.get("changed")?.result).toBe("changed.mp4");
+it("builds each settings change on the last one", async () => {
+  await archive.configure({ since: 1 });
+  await archive.configure({ restoreDeleted: true });
+  const saved = { ...DEFAULT_PREFERENCES, since: 1, restoreDeleted: true };
+  expect(api.configureBackup).toHaveBeenLastCalledWith(saved);
+  vi.mocked(api.configureBackup).mockRejectedValueOnce(new Error("Disk full."));
+  await archive.configure({ since: null });
+  expect(archive.prefs).toEqual(saved);
+  expect(app.fail).toHaveBeenCalled();
+  send({ type: "status", status: { ...status, manualOnly: true } });
+  await archive.configure({ since: 2 });
+  expect(api.configureBackup).toHaveBeenCalledTimes(3);
 });
 
-it("continues after an entirely overlapping page with a new cursor", async () => {
-  archive.prefs.since = 1;
-  vi.mocked(api.capturePage)
-    .mockResolvedValueOnce({ items: [clip("saved")], next: { skip: 1, continuation: "a" } })
-    .mockResolvedValueOnce({ items: [clip("saved")], next: { skip: 2, continuation: "b" } })
-    .mockResolvedValueOnce({ items: [clip("new")], next: null })
-    .mockResolvedValueOnce({ items: [], next: null });
-  await archive.scan();
-  expect(archive.files.has("new")).toBe(true);
+it("says when a selection was saved already", async () => {
+  vi.mocked(api.saveMatching).mockResolvedValueOnce(3).mockResolvedValueOnce(0);
+  const scope = { kind: "clip" as const, game: "Halo" };
+  await archive.saveMatching(scope, new Set(["skip"]));
+  expect(api.saveMatching).toHaveBeenCalledWith({ ...scope, excluded: ["skip"] });
+  expect(app.notify).not.toHaveBeenCalled();
+  await archive.saveMatching(scope, []);
+  expect(app.notify).toHaveBeenCalledTimes(1);
 });

@@ -1,20 +1,19 @@
-import { SvelteMap, SvelteSet } from "svelte/reactivity";
+import { SvelteMap } from "svelte/reactivity";
 import {
   api,
-  type CaptureKind,
   errorText,
-  isCommandError,
   type BackupPreferences,
+  type BackupStatus,
   type Capture,
-  type PageCursor,
+  type CaptureKind,
+  type DownloadEvent,
+  type DownloadJob,
 } from "./api";
 import { app } from "./state.svelte";
-import { captures } from "./captures.svelte";
 
 export type CaptureScope = { kind: CaptureKind | null; game: string | null; titleId?: string };
-type Selection = CaptureScope & { excluded: ReadonlySet<string> };
 
-const defaults: BackupPreferences = {
+export const DEFAULT_PREFERENCES: BackupPreferences = {
   since: null,
   kind: null,
   parallel: 2,
@@ -22,276 +21,169 @@ const defaults: BackupPreferences = {
   folders: "flat",
   dateFirst: false,
   notify: true,
+  restoreDeleted: false,
 };
 
-function uploaded(item: Capture) {
-  return Date.parse(item.uploadedAt ?? item.date ?? "");
+const DISCONNECTED: BackupStatus = {
+  ready: false,
+  manualOnly: false,
+  preferences: DEFAULT_PREFERENCES,
+  checking: false,
+  collecting: false,
+  offline: false,
+  lastCheck: null,
+  problem: null,
+};
+
+export function isActive(job: DownloadJob | undefined): boolean {
+  return job?.status === "queued" || job?.status === "running";
 }
 
-export function eligible(item: Capture, prefs: BackupPreferences) {
-  return (
-    prefs.since !== null &&
-    (!prefs.kind || item.kind === prefs.kind) &&
-    !item.state &&
-    uploaded(item) >= prefs.since
-  );
-}
-
-class Transfer {
-  readonly transferId = crypto.randomUUID();
-  status = $state<"queued" | "running" | "canceling" | "failed" | "canceled" | "saved">("queued");
-  bytes = $state(0);
-  total = $state<number | null>(null);
-  rate = $state(0);
-  error = $state("");
-  finish!: (path: string | null) => void;
-  result = new Promise<string | null>((resolve) => (this.finish = resolve));
-  constructor(
-    readonly item: Capture,
-    readonly automatic: boolean,
-  ) {}
-}
-
+/** Downloads and capture backup, mirrored from the Rust core, which runs them without a window too. */
 class CaptureArchive {
-  prefs = $state<BackupPreferences>({ ...defaults });
+  status = $state.raw<BackupStatus>(DISCONNECTED);
+  /** Saved files that are still on disk, by capture id. */
   files = new SvelteMap<string, string>();
-  jobs = new SvelteMap<string, Transfer>();
-  ready = $state(false);
-  manualOnly = $state(false);
+  jobs = new SvelteMap<string, DownloadJob>();
+  /** Settings are being saved. */
   saving = $state(false);
-  scanning = $state(false);
-  checkingHistory = $state(false);
-  lastCheck = $state<number | null>(null);
-  private generation = 0;
-  private scanId = 0;
-  private timer?: ReturnType<typeof setInterval>;
-  private running = 0;
-  private savedCount = 0;
-  private failedCount = 0;
-
-  private report() {
-    if (this.running || this.scanning) return;
-    if (this.failedCount) app.fail("Some captures couldn't be saved. Retry them in Captures.");
-    else if (this.savedCount && this.prefs.notify)
-      app.notify(this.savedCount === 1 ? "Capture saved." : `Saved ${this.savedCount} captures.`);
-    this.savedCount = this.failedCount = 0;
-  }
+  /** Updates meant for an earlier connection are ignored. */
+  private connection = 0;
+  private waiting = new Map<string, Array<(path: string | null) => void>>();
 
   constructor() {
-    captures.onNewPage = (items) => this.observe(items);
     app.onSignOut(() => {
-      this.generation++;
-      this.cancelAll();
-      this.jobs.clear();
-      this.files.clear();
-      this.running = this.savedCount = this.failedCount = 0;
-      this.ready = false;
-      this.manualOnly = false;
+      this.connection++;
       this.saving = false;
-      this.prefs = { ...defaults };
-      this.lastCheck = null;
-      clearInterval(this.timer);
+      this.apply({ type: "snapshot", jobs: [], files: {}, status: DISCONNECTED });
     });
   }
 
+  get ready() {
+    return this.status.ready;
+  }
+
+  get prefs() {
+    return this.status.preferences;
+  }
+
+  /** Connects this window to the downloads, which may have been running for a while. */
   async init() {
-    const generation = this.generation;
+    const connection = ++this.connection;
     try {
-      const archive = await api.archive();
-      if (generation !== this.generation) return;
-      for (const [id, path] of Object.entries(archive.files)) this.files.set(id, path);
-      this.prefs = archive.preferences ?? { ...defaults };
-      this.manualOnly = false;
-      this.ready = true;
-      this.schedule();
+      await api.watchDownloads((event) => {
+        if (connection === this.connection) this.apply(event);
+      });
     } catch (error) {
-      if (generation !== this.generation) return;
-      this.manualOnly = true;
-      this.ready = true;
-      app.fail(error);
+      if (connection === this.connection) app.fail(error);
     }
   }
+
+  apply(event: DownloadEvent) {
+    switch (event.type) {
+      case "snapshot":
+        this.jobs.clear();
+        this.files.clear();
+        for (const job of event.jobs) this.jobs.set(job.item.id, job);
+        for (const [id, path] of Object.entries(event.files)) this.files.set(id, path);
+        this.status = event.status;
+        for (const id of [...this.waiting.keys()]) if (!isActive(this.jobs.get(id))) this.finish(id);
+        break;
+      case "jobs":
+        for (const job of event.jobs) {
+          this.jobs.set(job.item.id, job);
+          if (!isActive(job)) this.finish(job.item.id);
+        }
+        break;
+      case "progress": {
+        const { id, bytes, total, rate } = event;
+        const job = this.jobs.get(id);
+        if (job?.status === "running") this.jobs.set(id, { ...job, bytes, total, rate });
+        break;
+      }
+      case "removed":
+        for (const id of event.ids) {
+          this.jobs.delete(id);
+          this.finish(id);
+        }
+        break;
+      case "files":
+        for (const [id, path] of Object.entries(event.files))
+          if (path) this.files.set(id, path);
+          else this.files.delete(id);
+        break;
+      case "status":
+        this.status = event.status;
+        break;
+      case "notice":
+        if (event.kind === "saved") app.notify(event.text);
+        else if (event.kind === "failed") app.fail(event.text);
+        else app.fail({ kind: "signInRequired", message: event.text });
+        break;
+    }
+  }
+
+  private finish(id: string) {
+    const waiting = this.waiting.get(id);
+    this.waiting.delete(id);
+    const saved = this.jobs.get(id)?.status === "saved";
+    for (const resolve of waiting ?? []) resolve(saved ? (this.files.get(id) ?? null) : null);
+  }
+
+  /** Saves one capture. Resolves with its file, or null if it was canceled or failed. */
+  save(item: Capture): Promise<string | null> {
+    return new Promise((resolve) => {
+      // Updates can arrive before the command returns, so listen first.
+      this.waiting.set(item.id, [...(this.waiting.get(item.id) ?? []), resolve]);
+      void this.saveAll([item]).then((queued) => {
+        if (!queued) this.finish(item.id);
+      });
+    });
+  }
+
+  /** Queues captures for download. */
+  saveAll(items: Capture[]): Promise<boolean> {
+    return this.run(() => api.saveCaptures(items));
+  }
+
+  /** Queues everything in scope except the given captures, on all pages. */
+  async saveMatching(scope: CaptureScope, excluded: Iterable<string>) {
+    await this.run(async () => {
+      const count = await api.saveMatching({ ...scope, excluded: [...excluded] });
+      if (!count) app.notify("The selected captures are already saved.");
+    });
+  }
+
+  retry = (id: string) => this.run(() => api.retryDownload(id));
+  cancel = (id: string) => this.run(() => api.cancelDownloads(id));
+  cancelAll = () => this.run(() => api.cancelDownloads());
+  clearFinished = () => this.run(() => api.clearDownloads());
+  backUpNow = () => this.run(() => api.backUpNow());
 
   async configure(change: Partial<BackupPreferences>) {
-    if (!this.ready || this.manualOnly || this.saving) return;
-    const generation = this.generation;
+    if (!this.ready || this.status.manualOnly || this.saving) return;
+    const connection = this.connection;
+    const preferences = { ...this.prefs, ...change };
     this.saving = true;
+    await this.run(async () => {
+      await api.configureBackup(preferences);
+      // The next change builds on this one, even if the update is still on its way.
+      if (connection === this.connection) this.status = { ...this.status, preferences };
+    });
+    if (connection === this.connection) this.saving = false;
+  }
+
+  /** Runs a command and shows what went wrong. Returns whether it worked. */
+  private async run(command: () => Promise<void>): Promise<boolean> {
+    const connection = this.connection;
     try {
-      const prefs = { ...this.prefs, ...change };
-      await api.archive(prefs);
-      if (generation !== this.generation) return;
-      this.prefs = prefs;
-      for (const job of this.jobs.values())
-        if (job.automatic && job.status === "queued" && !eligible(job.item, prefs)) {
-          this.cancel(job);
-          // A settings change is temporary. Keep only explicit cancellations suppressed.
-          this.jobs.delete(job.item.id);
-        }
-      this.schedule();
-      this.pump();
+      await command();
+      return true;
     } catch (error) {
-      if (generation === this.generation) app.fail(error);
-    } finally {
-      if (generation === this.generation) this.saving = false;
+      if (connection === this.connection) app.fail(error);
+      else void api.log(`download command failed after signing out: ${errorText(error)}`);
+      return false;
     }
-  }
-
-  private schedule() {
-    clearInterval(this.timer);
-    if (this.prefs.since === null) return;
-    void this.scan();
-    this.timer = setInterval(() => void this.scan(), this.prefs.minutes * 60000);
-  }
-
-  observe(items: Capture[]) {
-    if (!this.ready || this.manualOnly || this.prefs.since === null) return;
-    for (const c of items)
-      if (
-        eligible(c, this.prefs) &&
-        (!this.jobs.has(c.id) || this.jobs.get(c.id)?.status === "failed") &&
-        !this.files.has(c.id)
-      )
-        void this.enqueue(c, true);
-  }
-
-  async scan(selection?: Selection) {
-    const all = !!selection;
-    if (!this.ready || this.scanning || (!all && this.prefs.since === null)) return;
-    const id = ++this.scanId;
-    this.scanning = true;
-    this.checkingHistory = all;
-    try {
-      const known = [...this.files.keys()];
-      const archive = this.manualOnly ? { files: Object.fromEntries(this.files) } : await api.archive();
-      if (id !== this.scanId) return;
-      for (const key of known) {
-        if (!archive.files[key]) {
-          this.files.delete(key);
-          if (this.jobs.get(key)?.status === "saved") this.jobs.delete(key);
-        }
-      }
-      const seen = new SvelteSet<string>();
-      for (const kind of ["clip", "screenshot"] as const) {
-        const filter = selection ? selection.kind : this.prefs.kind;
-        if (filter && filter !== kind) continue;
-        let cursor: PageCursor | null = null;
-        const cursors = new SvelteSet<string>();
-        do {
-          if (id !== this.scanId || (!all && this.prefs.since === null)) return;
-          const chunk = await api.capturePage(kind, cursor);
-          if (id !== this.scanId) return;
-          for (const c of chunk.items) {
-            if (seen.has(c.id)) continue;
-            seen.add(c.id);
-            if (!selection || c.state || this.files.has(c.id) || selection.excluded.has(c.id)) continue;
-            if (
-              selection.game !== null &&
-              c.titleName !== selection.game &&
-              !(selection.titleId && c.titleId === selection.titleId)
-            )
-              continue;
-            void this.enqueue(c);
-          }
-          if (!all) this.observe(chunk.items);
-          // Adjacent pages can overlap completely during concurrent uploads.
-          cursor = chunk.next;
-          if (cursor) {
-            const key = cursor.continuation ?? "skip:" + cursor.skip;
-            if (cursors.has(key) || cursors.size >= 1000)
-              throw new Error("Xbox paging stalled. Try again later.");
-            cursors.add(key);
-          }
-        } while (cursor);
-      }
-      if (!all) this.lastCheck = Date.now();
-      else app.notify("Finished checking selected captures.");
-    } catch (error) {
-      if (id === this.scanId) app.fail(error);
-    } finally {
-      if (id === this.scanId) {
-        this.scanning = this.checkingHistory = false;
-        this.report();
-      }
-    }
-  }
-
-  enqueue(item: Capture, automatic = false): Promise<string | null> {
-    if (!this.ready) {
-      app.fail("Capture history isn't ready. Try again shortly.");
-      return Promise.resolve(null);
-    }
-    const old = this.jobs.get(item.id);
-    if (old && ["queued", "canceling", "running"].includes(old.status)) return old.result;
-    const job = new Transfer(item, automatic);
-    this.jobs.set(item.id, job);
-    this.pump();
-    return job.result;
-  }
-
-  private pump() {
-    for (const job of this.jobs.values()) {
-      if (this.running >= this.prefs.parallel) break;
-      if (job.status === "queued") void this.run(job);
-    }
-  }
-
-  private async run(job: Transfer) {
-    const generation = this.generation;
-    this.running++;
-    job.status = "running";
-    const start = performance.now();
-    try {
-      const result = await api.downloadCapture(
-        job.item,
-        (bytes, total) => {
-          job.bytes = bytes;
-          job.total = total;
-          job.rate = (bytes * 1000) / Math.max(1, performance.now() - start);
-        },
-        job.automatic,
-        job.transferId,
-      );
-      if (generation !== this.generation) return;
-      job.status = "saved";
-      if (!this.files.has(job.item.id)) this.savedCount++;
-      this.files.set(job.item.id, result.path);
-      job.finish(result.path);
-    } catch (error) {
-      if (generation !== this.generation) return;
-      const userCanceled = this.jobs.get(job.item.id)?.status === "canceling";
-      job.status = isCommandError(error) && error.kind === "canceled" ? "canceled" : "failed";
-      if (job.status === "canceled" && job.automatic && !userCanceled) this.jobs.delete(job.item.id);
-      if (job.status === "failed") this.failedCount++;
-      job.error = errorText(error);
-      if (isCommandError(error) && error.kind === "signInRequired") app.fail(error);
-    } finally {
-      job.finish(null);
-      if (generation === this.generation) {
-        this.running--;
-        this.pump();
-        this.report();
-      }
-    }
-  }
-
-  cancel(job: Transfer) {
-    if (job.status === "queued") {
-      job.status = "canceled";
-      job.finish(null);
-    } else if (job.status === "running") {
-      job.status = "canceling";
-      void api.cancelCapture(job.item.id, job.transferId).catch((error) => {
-        if (job.status === "canceling") {
-          job.status = "running";
-          app.fail(error);
-        }
-      });
-    }
-  }
-  cancelAll() {
-    this.scanId++;
-    this.scanning = this.checkingHistory = false;
-    for (const job of this.jobs.values()) this.cancel(job);
   }
 }
 

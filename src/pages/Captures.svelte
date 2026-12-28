@@ -7,7 +7,8 @@
   import Icon from "../components/Icon.svelte";
   import LoadMore from "../components/LoadMore.svelte";
   import PageHeader from "../components/PageHeader.svelte";
-  import type { Capture, CaptureKind } from "../lib/api";
+  import { openFolder } from "../lib/actions";
+  import { demoMode, type Capture, type CaptureKind } from "../lib/api";
   import { captures } from "../lib/captures.svelte";
 
   type TypeFilter = "all" | CaptureKind;
@@ -64,6 +65,11 @@
       <option value="all">All games</option>
       {#each games as name (name)}<option value={name}>{name}</option>{/each}
     </select>
+    {#if !demoMode}
+      <button class="btn" title="Open the folder with your saved captures" onclick={() => openFolder()}>
+        <Icon name="folder" size={17} /> Open folder
+      </button>
+    {/if}
     <button
       class="btn"
       aria-pressed={selecting}

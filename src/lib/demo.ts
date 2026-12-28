@@ -3,10 +3,11 @@ import sampleClip from "../assets/demo.webm?url";
 import type { InvokeArgs } from "@tauri-apps/api/core";
 import type {
   Achievement,
-  Archive,
   BackupPreferences,
   Capture,
+  CaptureSelection,
   Console,
+  DownloadEvent,
   Game,
   InstalledApp,
   InstallEvent,
@@ -14,6 +15,7 @@ import type {
   Profile,
   Settings,
 } from "./api";
+import { DemoDownloads } from "./demo-downloads";
 import { defaultKeymap, parseKeymap } from "./keymap";
 
 const HUES = [118, 200, 28, 280, 350, 170, 45, 220, 90, 320, 10, 250];
@@ -267,7 +269,6 @@ function demoStoreMarket(): string {
   }
 }
 
-const archive: Archive = { files: {}, preferences: null };
 const settings: Settings = {
   version: version + "-demo",
   downloadDirectory: "~/Downloads",
@@ -275,10 +276,11 @@ const settings: Settings = {
   backupDirectory: null,
   dataDirectory: "~/.local/share/io.github.7splay.Greenroom",
   storeMarket: demoStoreMarket(),
+  background: false,
+  autostart: false,
 };
 
-const transfers = new Map<string, AbortController>();
-const saved = new Map<string, Capture>();
+const downloads = new DemoDownloads();
 
 async function png(capture: Capture): Promise<Blob> {
   const img = new Image();
@@ -398,42 +400,32 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
     }
     case "installed_apps":
       return respond([...(consoleData?.apps ?? [])]);
-    case "capture_archive":
-      if (args.preferences) archive.preferences = { ...(args.preferences as BackupPreferences) };
-      return respond(structuredClone(archive));
-    case "download_capture": {
-      const capture = args.capture as Capture;
-      const report = args.report as (bytes: number, total: number) => void;
-      const path = capture.id + (capture.kind === "clip" ? ".webm" : ".png");
-      if (saved.has(path)) return respond({ path, capture }, 0);
-      const controller = new AbortController();
-      transfers.set(String(args.transferId), controller);
-      try {
-        const total = capture.kind === "clip" ? 640000 : 96000;
-        for (let i = 1; i <= 16; i++) {
-          await wait(null, 125);
-          if (controller.signal.aborted) throw { kind: "canceled" };
-          report((total * i) / 16, total);
-        }
-        saved.set(path, capture);
-        archive.files[capture.id] = path;
-        return { path, capture } as T;
-      } finally {
-        transfers.delete(String(args.transferId));
-      }
-    }
+    case "watch_downloads":
+      return respond(downloads.watch(args.updates as (event: DownloadEvent) => void), 0);
+    case "save_captures":
+      downloads.save(args.captures as Capture[]);
+      return respond(undefined, 0);
+    case "save_matching":
+      return respond(downloads.saveMatching(CAPTURES, args.selection as CaptureSelection));
+    case "retry_download":
+      return respond(downloads.retry(String(args.id)), 0);
+    case "cancel_downloads":
+      return respond(downloads.cancel(args.id as string | undefined), 0);
+    case "clear_downloads":
+      return respond(downloads.clear(), 0);
+    case "configure_backup":
+      return respond(downloads.configure(args.preferences as BackupPreferences), 0);
+    case "back_up_now":
+      return respond(downloads.check(), 0);
     case "copy_screenshot": {
       if (!navigator.clipboard?.write || !globalThis.ClipboardItem)
         throw new Error("Image copy requires a browser with clipboard access on localhost or HTTPS.");
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png(args.capture as Capture) })]);
       return undefined as T;
     }
-    case "cancel_capture":
-      transfers.get(String(args.transferId))?.abort();
-      return respond(null, 0);
     case "reveal_path": {
       const path = String(args.path);
-      const capture = saved.get(path);
+      const capture = downloads.saved(path);
       if (!capture) throw new Error("Sample unavailable. Try downloading it again.");
       const link = document.createElement("a");
       link.download = path;
@@ -565,6 +557,13 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       }
       return respond({ ...settings }, 80);
     }
+    case "set_background":
+      settings.background = !!args.enabled;
+      settings.autostart &&= settings.background;
+      return respond({ ...settings }, 80);
+    case "set_autostart":
+      settings.autostart = !!args.enabled;
+      return respond({ ...settings }, 80);
     case "open_store_page": {
       const pid = String(args.productId ?? "").trim();
       if (/^[A-Za-z0-9]{1,32}$/.test(pid)) {

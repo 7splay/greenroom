@@ -45,6 +45,8 @@ impl Http {
             .user_agent(concat!("Greenroom/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
+            // A download whose connection died, for example during sleep, shouldn't hang.
+            .read_timeout(Duration::from_secs(60))
             .https_only(true)
             .build()
             .expect("HTTP client");
@@ -121,7 +123,7 @@ impl Http {
                     log::safe_url(&url),
                     log::ms(started)
                 ));
-                return Err(Error::msg(format!(
+                return Err(Error::Network(format!(
                     "{step}: network error ({kind}). Check your connection."
                 )));
             }

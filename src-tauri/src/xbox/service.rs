@@ -159,8 +159,13 @@ impl XboxService {
         &self.http
     }
 
-    /// Loads tokens.json. An unreadable file (older format, corruption) is removed: sign in again.
+    /// Loads tokens.json unless a session is active already, so a window can open while
+    /// downloads run. An unreadable file (older format, corruption) is removed: sign in again.
     pub async fn restore(&self) -> Option<Account> {
+        let mut state = self.state.lock().await;
+        if let Some(session) = &state.session {
+            return Some(Account::from(session));
+        }
         let session = match self.store.load::<Session>(TOKENS_FILE) {
             Ok(session) => session,
             Err(error) => {
@@ -177,7 +182,7 @@ impl XboxService {
             None => log::write("restore: saved session none"),
         }
         let account = session.as_ref().map(Account::from);
-        self.state.lock().await.replace_session(session);
+        state.replace_session(session);
         account
     }
 
@@ -686,6 +691,10 @@ mod tests {
         let service = XboxService::new(store.clone());
         let account = service.restore().await.unwrap();
         assert_eq!(account.gamertag.as_deref(), Some("Tag"));
+        // Opening the window again must not disturb downloads that use this session.
+        let capture_session = service.capture_session().await.unwrap();
+        assert_eq!(service.restore().await.unwrap().xuid, account.xuid);
+        assert_eq!(service.capture_session().await.unwrap(), capture_session);
         let auth = service.authorized_session().await.unwrap();
         assert_eq!(auth.authorization(), "XBL3.0 x=h;x");
         service.sign_out().await.unwrap();

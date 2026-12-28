@@ -35,6 +35,8 @@ pub struct Config {
     /// Where downloads go; the system Downloads folder when unset.
     pub download_directory: Option<String>,
     pub backup_directory: Option<String>,
+    /// Closing the window keeps Greenroom running with a tray icon.
+    pub background: bool,
     /// Last app version that ran; used to clear stale WebKit UI cache after upgrades.
     pub ui_version: Option<String>,
     /// Store / Game Pass market code (two-letter ISO code, e.g. "US", "GB", "DE").

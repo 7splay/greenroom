@@ -13,7 +13,10 @@ src-tauri/src/
   lib.rs            app setup, plugins, command registration
   commands.rs       #[tauri::command] layer: thin wrappers around XboxService
   config.rs         user settings (config.json)
-  downloads.rs      streaming capture downloads
+  background.rs     running without a window: tray icon, notifications, opening the window again
+  transfers.rs      download worker: queue, backup schedule, retries; reports events to the UI
+  queue.rs          state of the download queue (pure, tested)
+  downloads.rs      streaming capture downloads and the per-account history of saved files
   xbox/
     signing.rs      P-256 request signing and PKCE (golden-vector tests)
     xal.rs          SISU/MSA/XSTS endpoints, request bodies, tolerant serde helpers
@@ -58,6 +61,7 @@ All of these must pass before a commit; CI runs them on every push and pull requ
 
 - Rust: no `unsafe`, no `println!`/`dbg!`; return `xbox::Result`, map failures to short user-facing messages, and log the details with `log::write`. Parse Xbox responses with the tolerant helpers in `xal.rs` (`text`, `int`, `lenient`, `many`) so one odd field never fails a whole page.
 - New Xbox endpoints go through `XboxService::api` with a descriptive `step` name; add a parse test with a trimmed real-shaped response. Never invent endpoints. Console install/uninstall (`Shell` `InstallPackages` / `UninstallPackage`) come from OpenXbox xcloud-python/xcloud-rs and jetibox, not xbox-webapi-python; cite a source like that for any new command.
+- Downloads and backups run in Rust (`transfers.rs`) because the window may be closed. The UI only shows what `watch_downloads` reports; don't add timers or download state to the frontend.
 - Lists are games-first: title history and the remote installed list hide non-game apps (Spotify, YouTube, and similar).
 - Frontend: Svelte 5 runes, TypeScript strict. Keep logic in `src/lib` as pure, tested functions; components stay presentational. Every clickable control gets `cursor: pointer` and must work with keyboard, D-pad and the A/B buttons. Check layouts at 1280×800.
 - Look: flat, Xbox-like. Solid dark surfaces, Xbox green (`--green`) only for accents and focus, small radii, hierarchy from weight and spacing. No gradients, glows, blur or shadows.

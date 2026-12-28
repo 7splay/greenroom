@@ -388,7 +388,7 @@ impl XboxService {
             .await?
             .into_iter()
             .find(|c| c.id == capture.id)
-            .ok_or_else(|| super::Error::msg("This capture is no longer in Xbox cloud storage."))
+            .ok_or_else(|| super::Error::Gone("This capture is no longer in Xbox cloud storage.".into()))
     }
 }
 
