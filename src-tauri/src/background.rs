@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 /// The login item passes this to start Greenroom without a window.
 pub const FLAG: &str = "--background";
-const MAIN: &str = "main";
+pub const MAIN: &str = "main";
 const TRAY: &str = "greenroom";
 /// Partial downloads are removed before the app exits, if that doesn't take longer than this.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -175,6 +175,7 @@ pub fn start(app: &mut App, updated: bool) -> tauri::Result<()> {
     update_tray(&handle);
     async_runtime::spawn(refresh_tray(handle.clone()));
     async_runtime::spawn(app.state::<AppState>().transfers.clone().run());
+    async_runtime::spawn(app.state::<AppState>().transfers.clone().run_pictures());
     async_runtime::spawn(async move {
         let state = handle.state::<AppState>();
         if state.service.restore().await.is_none() {

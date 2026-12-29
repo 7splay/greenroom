@@ -3,6 +3,7 @@
 //! Sources (no auth required):
 //! - SIGLS lists: `https://catalog.gamepass.com/sigls/v2?id=…&language=…&market=…`
 //!   (collection ids from xbox.com Game Pass pages / backlogia `GAMEPASS_PLAN_MAP`)
+//!   ("Recently added" and "Leaving soon": pazguille/xbox-games-api `utils/fetch-gamepass-list.js`)
 //! - Product hydrate: `https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=…`
 //! - Store search: `…/v7.0/productFamilies/autosuggest` (xbox-webapi-python `CatalogProvider`)
 //!   plus `https://apps.microsoft.com/api/products/search` when autosuggest misses substring
@@ -16,7 +17,7 @@ use super::log;
 use super::xal::{int, lenient, many, text};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use url::Url;
 
 const SIGLS_URL: &str = "https://catalog.gamepass.com/sigls/v2";
@@ -1181,6 +1182,27 @@ pub struct GamePassIndex {
     title_ids: BTreeMap<String, String>,
 }
 
+/// Game Pass itself, without EA Play and Ubisoft+.
+const OWN_PLANS: [&str; 6] = [
+    "CFQ7TTC0K6L8",
+    "CFQ7TTC0KGQ8",
+    "CFQ7TTC0KHS0",
+    "CFQ7TTC0P85B",
+    "CFQ7TTC0K5DJ",
+    "CFQ7TTC10QFD",
+];
+
+/// When a product joined (`EntryDateUTC`) or leaves (`ExitDateUTC`) each plan.
+fn plan_dates<'a>(product: &'a Value, field: &'a str) -> impl Iterator<Item = (&'a str, i64)> {
+    let plans = product
+        .get("PassMetadataByPassProductId")
+        .and_then(Value::as_object);
+    plans.into_iter().flatten().filter_map(move |(plan, details)| {
+        let date = chrono::DateTime::parse_from_rfc3339(details.get(field)?.as_str()?).ok()?;
+        Some((plan.as_str(), date.timestamp_millis())).filter(|(_, date)| *date > 0)
+    })
+}
+
 fn entry_dates(body: &Value) -> Result<GamePassIndex> {
     let products = body
         .get("Products")
@@ -1200,20 +1222,9 @@ fn entry_dates(body: &Value) -> Result<GamePassIndex> {
     let dates = products
         .iter()
         .filter_map(|(id, product)| {
-            let passes = product.get("PassMetadataByPassProductId")?.as_object()?;
-            let added = passes
-                .iter()
-                .filter_map(|(pass, metadata)| {
-                    match pass.as_str() {
-                        "CFQ7TTC0K6L8" | "CFQ7TTC0KGQ8" | "CFQ7TTC0KHS0" | "CFQ7TTC0P85B"
-                        | "CFQ7TTC0K5DJ" | "CFQ7TTC10QFD" => (),
-                        _ => return None,
-                    }
-                    let date = chrono::DateTime::parse_from_rfc3339(metadata.get("EntryDateUTC")?.as_str()?)
-                        .ok()?
-                        .timestamp_millis();
-                    (date > 0 && date <= now).then_some(date)
-                })
+            let added = plan_dates(product, "EntryDateUTC")
+                .filter(|(plan, date)| OWN_PLANS.contains(plan) && *date <= now)
+                .map(|(_, date)| date)
                 .min()?;
             Some((id.to_ascii_lowercase(), added))
         })
@@ -1221,15 +1232,93 @@ fn entry_dates(body: &Value) -> Result<GamePassIndex> {
     Ok(GamePassIndex { dates, title_ids })
 }
 
+/// Xbox's own short lists, for consoles and PC. They cover every plan.
+const RECENTLY_ADDED: [(&str, &str); 2] = [
+    ("f13cf6b4-57e6-4459-89df-6aec18cf0538", "new on console"),
+    ("3fdd7f57-7092-4b65-bd40-5a9dac1b2b84", "new on PC"),
+];
+const LEAVING_SOON: [(&str, &str); 2] = [
+    ("393f05bf-e596-4ef6-9487-6d4fa0eab987", "leaving console"),
+    ("cc7fc951-d00f-410e-9e02-5e4628e04163", "leaving PC"),
+];
+
+/// Games that are new or about to leave, each with its date if Xbox gives one.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct GamePassNews {
+    added: BTreeMap<String, Option<i64>>,
+    leaving: BTreeMap<String, Option<i64>>,
+}
+
+/// One list for consoles and PC together.
+async fn both_lists(http: &Http, lists: [(&str, &str); 2], market: StoreMarket) -> Result<Vec<String>> {
+    let [console, pc] = lists.map(|(id, label)| fetch_sigls(http, id, label, market));
+    match tokio::join!(console, pc) {
+        (Ok(console), Ok(pc)) => Ok([console, pc].concat()),
+        // Half a list would look like all of it.
+        (Err(error @ Error::Network(_)), _) | (_, Err(error @ Error::Network(_))) => Err(error),
+        (Ok(ids), Err(error)) | (Err(error), Ok(ids)) => {
+            log::write(format!("gamepass news: one list failed: {error}"));
+            Ok(ids)
+        }
+        (Err(error), Err(_)) => Err(error),
+    }
+}
+
+/// A game is new again when it reaches another plan or PC, so its latest arrival counts, unlike in
+/// `entry_dates`. EA Play and Ubisoft+ games are in these lists too.
+fn dated_news(added: &[String], leaving: &[String], details: &Value, now: i64) -> GamePassNews {
+    let dates = |id: &str, field| {
+        let product = details.get("Products").and_then(|products| products.get(id));
+        let dates = product.map(|product| plan_dates(product, field).map(|(_, date)| date));
+        dates.into_iter().flatten().collect::<Vec<_>>()
+    };
+    let arrival = |id: &str| dates(id, "EntryDateUTC").into_iter().filter(|d| *d <= now).max();
+    let last_day = |id: &str| dates(id, "ExitDateUTC").into_iter().filter(|d| *d >= now).min();
+    GamePassNews {
+        added: added
+            .iter()
+            .map(|id| (id.to_ascii_lowercase(), arrival(id)))
+            .collect(),
+        leaving: leaving
+            .iter()
+            .map(|id| (id.to_ascii_lowercase(), last_day(id)))
+            .collect(),
+    }
+}
+
 impl super::service::XboxService {
     pub async fn game_pass_dates(&self, ids: &[String], market_code: &str) -> Result<GamePassIndex> {
         if ids.is_empty() {
             return Ok(GamePassIndex::default());
         }
+        entry_dates(&self.plan_details(ids, resolve_market(market_code)).await?)
+    }
+
+    /// What is new in Game Pass and what leaves soon.
+    pub async fn game_pass_news(&self, market_code: &str) -> Result<GamePassNews> {
+        let market = resolve_market(market_code);
+        let (added, leaving) = tokio::try_join!(
+            both_lists(self.http(), RECENTLY_ADDED, market),
+            both_lists(self.http(), LEAVING_SOON, market),
+        )?;
+        let ids: BTreeSet<_> = added.iter().chain(&leaving).cloned().collect();
+        let ids: Vec<_> = ids.into_iter().collect();
+        // The lists are useful without dates too.
+        let details = match self.plan_details(&ids, market).await {
+            Ok(details) => details,
+            Err(error) => {
+                log::write(format!("gamepass news: no dates: {error}"));
+                Value::Null
+            }
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        Ok(dated_news(&added, &leaving, &details, now))
+    }
+
+    async fn plan_details(&self, ids: &[String], market: StoreMarket) -> Result<Value> {
         if ids.len() > 2000 || ids.iter().any(|id| !super::remote::valid_product_id(id)) {
             return Err(Error::msg("Invalid Game Pass product list."));
         }
-        let market = resolve_market(market_code);
         let url = Url::parse_with_params(
             "https://catalog.gamepass.com/v3/products",
             &[
@@ -1251,7 +1340,7 @@ impl super::service::XboxService {
         let bytes = self
             .api(super::service::ServiceCall::PublicCatalog { step, request })
             .await?;
-        entry_dates(&decode(&bytes, step, None)?)
+        decode(&bytes, step, None)
     }
 }
 
@@ -1325,7 +1414,7 @@ pub async fn game_pass_ids(http: &Http, tier: GamePassTier, market_code: &str) -
     let market = resolve_market(market_code);
     let mut product_ids = Vec::new();
     let mut seen = HashSet::new();
-    for (list_id, label) in tier.lists() {
+    for (position, (list_id, label)) in tier.lists().iter().enumerate() {
         match fetch_sigls(http, list_id, label, market).await {
             Ok(ids) => {
                 for id in ids {
@@ -1336,13 +1425,18 @@ pub async fn game_pass_ids(http: &Http, tier: GamePassTier, market_code: &str) -
             }
             Err(error) => {
                 log::write(format!("gamepass: list={label} failed: {error}"));
+                // The first list is the tier itself. It usually includes the add-ons in the others,
+                // but they alone would look like a tiny tier.
+                if position == 0 {
+                    break;
+                }
             }
         }
     }
     if product_ids.is_empty() {
         return Err(Error::msg(format!(
-            "Couldn't load Game Pass {}. Check your connection and try again.",
-            tier.label()
+            "Couldn't load {}. Check your connection and try again.",
+            tier.lists()[0].1
         )));
     }
     log::write(format!(
@@ -1420,6 +1514,45 @@ mod tests {
             dates.dates,
             BTreeMap::from([("9p8lr42ptrgj".into(), 1742313600000)])
         );
+    }
+
+    #[test]
+    fn new_and_leaving_games_get_their_latest_arrival_and_last_day() {
+        let day = |date: &str| {
+            let date = chrono::DateTime::parse_from_rfc3339(&format!("{date}T18:00:00Z"));
+            Some(date.unwrap().timestamp_millis())
+        };
+        let details = json!({"Products": {
+            // On PC for a year before it came to consoles.
+            "9N9K5QP9G3GL": {"XboxTitleId": "2085652095", "PassMetadataByPassProductId": {
+                "CFQ7TTC0K6L8": {"EntryDateUTC": "2026-11-04T18:00:00Z"},
+                "CFQ7TTC0KGQ8": {"EntryDateUTC": "2025-08-19T18:00:00Z"},
+                "CFQ7TTC0P85B": {"EntryDateUTC": "2027-02-01T18:00:00Z"}}},
+            // Only in EA Play.
+            "9N8RS7CW8CGL": {"PassMetadataByPassProductId": {
+                "CFQ7TTC0K5DH": {"EntryDateUTC": "2026-11-05T18:00:00Z"}}},
+            "9NBFGKQLMV33": {"PassMetadataByPassProductId": {
+                "CFQ7TTC0K6L8": {"EntryDateUTC": "2022-06-30T00:00:00Z", "ExitDateUTC": "2027-01-01T18:00:00Z"},
+                "CFQ7TTC0KGQ8": {"EntryDateUTC": "2022-06-30T00:00:00Z", "ExitDateUTC": "2024-01-01T18:00:00Z"},
+                "CFQ7TTC0P85B": {"EntryDateUTC": "2024-08-12T14:00:00Z", "ExitDateUTC": "2027-01-15T18:00:00Z"}}},
+            "9NBADDATES00": {"PassMetadataByPassProductId": {"CFQ7TTC0K6L8": {"ExitDateUTC": "soon"}}}
+        }});
+        let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let added = ids(&["9N9K5QP9G3GL", "9N8RS7CW8CGL"]);
+        let leaving = ids(&["9NBFGKQLMV33", "9NBADDATES00", "9NNOTLISTED0"]);
+        let now = day("2026-12-29").unwrap();
+        let news = dated_news(&added, &leaving, &details, now);
+        assert_eq!(
+            serde_json::to_value(&news).unwrap(),
+            json!({
+                "added": {"9n9k5qp9g3gl": day("2026-11-04"), "9n8rs7cw8cgl": day("2026-11-05")},
+                "leaving": {"9nbfgkqlmv33": day("2027-01-01"), "9nbaddates00": null, "9nnotlisted0": null}
+            })
+        );
+        // Without details the lists still show.
+        let undated = dated_news(&added, &leaving, &Value::Null, now);
+        assert!(undated.added.keys().eq(news.added.keys()) && undated.added.values().all(Option::is_none));
+        assert!(undated.leaving.keys().eq(news.leaving.keys()));
     }
 
     #[test]

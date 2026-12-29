@@ -45,6 +45,38 @@ it("keeps older pages and a cached screenshot when only clips refresh", async ()
   expect(app.fail).not.toHaveBeenCalled();
 });
 
+it("doesn't lose a capture that Xbox leaves out for a moment", async () => {
+  vi.useFakeTimers();
+  const shown = async (days: number[], seconds: number, background = true) => {
+    vi.advanceTimersByTime(seconds * 1000);
+    page.mockResolvedValueOnce({ items: days.map(clip), next: null }).mockResolvedValueOnce(empty);
+    await captures.refresh(background);
+    return captures.items.map((c) => c.id).join("");
+  };
+  expect(await shown([3, 2, 1], 0)).toBe("321");
+  expect(await shown([3, 1], 30)).toBe("321");
+  expect(await shown([3, 1], 7)).toBe("321");
+  // It was there again meanwhile, so the wait starts over.
+  expect(await shown([3, 2, 1], 7)).toBe("321");
+  expect(await shown([4, 3, 1], 7)).toBe("4321");
+  expect(await shown([4, 3, 1], 30)).toBe("431");
+  // Someone who asks for a refresh wants to know what is there right now.
+  expect(await shown([4, 3], 30, false)).toBe("43");
+  vi.useRealTimers();
+});
+
+it("doesn't skip older captures because of one that Xbox left out", async () => {
+  page.mockResolvedValueOnce({ items: [4, 3, 2].map(clip), next: cursor }).mockResolvedValueOnce(empty);
+  await captures.refresh();
+  page.mockResolvedValueOnce({ items: [clip(1)], next: cursor });
+  await captures.loadMore();
+  page.mockResolvedValueOnce({ items: [4, 2].map(clip), next: cursor }).mockResolvedValueOnce(empty);
+  await captures.refresh(true);
+  expect(captures.items.map((c) => c.id)).toEqual(["4", "3", "2", "1"]);
+  // Xbox has three of them now, and the fourth can't be missed: duplicates are dropped.
+  expect(captures.feeds.clip.cursor?.skip).toBe(3);
+});
+
 it("refreshes once after paging even if multiple tabs request it", async () => {
   page.mockResolvedValueOnce({ items: [clip(2)], next: cursor }).mockResolvedValueOnce(empty);
   await captures.refresh();

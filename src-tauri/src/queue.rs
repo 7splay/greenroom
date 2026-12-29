@@ -1,4 +1,5 @@
 //! The capture download queue: a plain state machine without I/O, so its rules are easy to test.
+//! It holds what is waiting, running or failed. What is saved or canceled leaves it right away.
 
 use crate::xbox::captures::Capture;
 use serde::Serialize;
@@ -167,21 +168,26 @@ impl Queue {
         if !automatic {
             self.skipped.remove(&item.id);
         }
-        self.push(Job::new(item, automatic, Status::Queued))
-    }
-
-    /// Lists a capture that is on disk already.
-    pub fn add_saved(&mut self, item: Capture) -> Option<&Job> {
-        self.push(Job::new(item, false, Status::Saved))
-    }
-
-    fn push(&mut self, job: Job) -> Option<&Job> {
-        if self.find(&job.item.id).is_some_and(|old| old.active()) {
+        if !self.make_room(&item) {
             return None;
         }
-        self.jobs.retain(|old| old.item.id != job.item.id);
-        self.jobs.push(job);
+        self.jobs.push(Job::new(item, automatic, Status::Queued));
         self.jobs.last()
+    }
+
+    /// Like `add`, for a capture that is on disk already. An earlier failure doesn't matter then.
+    pub fn already_saved(&mut self, item: Capture) -> Option<Job> {
+        self.make_room(&item)
+            .then(|| Job::new(item, false, Status::Saved))
+    }
+
+    /// Forgets a failed attempt at this capture. False while another one is waiting or running.
+    fn make_room(&mut self, item: &Capture) -> bool {
+        if self.find(&item.id).is_some_and(|old| old.active()) {
+            return false;
+        }
+        self.jobs.retain(|old| old.item.id != item.id);
+        true
     }
 
     /// Starts the next job if fewer than `limit` are running. What the user asked for goes first.
@@ -220,14 +226,18 @@ impl Queue {
         Some(job)
     }
 
-    pub fn finish(&mut self, run: u64) -> Option<&Job> {
-        let job = self.running(run)?;
-        job.status = Status::Saved;
-        job.task = None;
-        job.news = false;
+    pub fn finish(&mut self, run: u64) -> Option<Job> {
+        let id = self.running(run)?.item.id.clone();
         self.saved += 1;
         self.answered();
-        self.jobs.iter().find(|job| job.run == run)
+        self.take_out(&id, Status::Saved)
+    }
+
+    /// Removes a job that ended this way.
+    fn take_out(&mut self, id: &str, status: Status) -> Option<Job> {
+        let index = self.jobs.iter().position(|job| job.item.id == id)?;
+        let job = self.jobs.remove(index);
+        Some(Job { status, ..job })
     }
 
     /// Records a failed attempt. A backup is tried again later; anything else waits for the user.
@@ -289,17 +299,15 @@ impl Queue {
         self.jobs.iter().filter_map(|job| job.retry_at).min()
     }
 
-    /// A failed or canceled job, which the user can try again.
-    pub fn stopped(&self, id: &str) -> Option<&Job> {
-        self.jobs
-            .iter()
-            .find(|job| job.item.id == id && matches!(job.status, Status::Failed | Status::Canceled))
+    /// A failed job, which the user can try again.
+    pub fn failed(&self, id: &str) -> Option<&Job> {
+        let mut jobs = self.jobs.iter();
+        jobs.find(|job| job.item.id == id && job.status == Status::Failed)
     }
 
-    /// The user asked to try a stopped job again.
+    /// The user asked to try a failed job again.
     pub fn retry(&mut self, id: &str) -> Option<&Job> {
-        self.stopped(id)?;
-        self.skipped.remove(id);
+        self.failed(id)?;
         let job = self.find(id)?;
         job.attempts = 0;
         job.drops = 0;
@@ -311,22 +319,17 @@ impl Queue {
     /// "Back up now" starts over with backups that failed or were canceled.
     pub fn forgive(&mut self) -> Vec<String> {
         self.skipped.clear();
-        self.discard(|job| job.automatic && matches!(job.status, Status::Failed | Status::Canceled))
+        self.discard(|job| job.automatic && job.status == Status::Failed)
     }
 
     /// Stops a waiting or running job.
-    pub fn cancel(&mut self, id: &str) -> Option<&Job> {
-        let job = self
-            .jobs
-            .iter_mut()
-            .find(|job| job.item.id == id && job.active())?;
-        if let Some(task) = job.task.take() {
+    pub fn cancel(&mut self, id: &str) -> Option<Job> {
+        let job = self.find(id).filter(|job| job.active())?;
+        if let Some(task) = &job.task {
             task.abort();
         }
-        job.status = Status::Canceled;
-        job.news = false;
-        self.skipped.insert(job.item.id.clone());
-        Some(job)
+        self.skipped.insert(id.to_owned());
+        self.take_out(id, Status::Canceled)
     }
 
     /// Forgets matching jobs, stopping them if needed. Unlike `cancel`, they may come back.
@@ -427,7 +430,7 @@ mod tests {
         let (old, _) = queue.start(1).unwrap();
         queue.cancel("a").unwrap();
         assert!(queue.finish(old).is_none());
-        queue.retry("a").unwrap();
+        queue.add(clip("a"), false).unwrap();
         let (new, _) = queue.start(1).unwrap();
         assert!(queue.fail(old, "late".into(), SystemTime::now()).is_none());
         assert!(queue.progress(old, 5, None).is_none());
@@ -440,22 +443,22 @@ mod tests {
     }
 
     #[test]
-    fn what_the_user_cancels_stays_away_even_after_clearing_the_list() {
+    fn what_the_user_cancels_leaves_the_list_and_stays_away() {
         let mut queue = Queue::default();
         queue.add(clip("backup"), true);
         queue.add(clip("manual"), false);
-        queue.cancel("backup").unwrap();
+        assert_eq!(queue.cancel("backup").unwrap().status, Status::Canceled);
         queue.cancel("manual").unwrap();
         assert!(queue.cancel("manual").is_none());
-        assert_eq!(queue.discard(|job| !job.active()).len(), 2);
+        assert!(queue.jobs().is_empty() && queue.take_report().is_none());
         assert!(queue.blocks("backup") && queue.blocks("manual"));
-        queue.add(clip("backup"), true);
-        queue.cancel("backup");
-        queue.retry("backup").unwrap();
-        assert_eq!(statuses(&queue), [("backup", Status::Queued)]);
-        queue.cancel("backup");
-        assert_eq!(queue.forgive(), ["backup"]);
-        assert!(!queue.blocks("backup") && !queue.blocks("manual"));
+        // Until the user asks for it, or for all of them.
+        queue.add(clip("manual"), false);
+        let (run, _) = queue.start(1).unwrap();
+        queue.finish(run).unwrap();
+        assert!(queue.blocks("backup") && !queue.blocks("manual"));
+        queue.forgive();
+        assert!(!queue.blocks("backup"));
         queue.add(clip("backup"), true);
         // Settings that no longer cover a capture aren't a cancellation.
         assert_eq!(queue.discard(|job| job.automatic), ["backup"]);
@@ -593,9 +596,6 @@ mod tests {
     #[test]
     fn signing_in_again_starts_over_with_what_the_user_asked_for() {
         let mut queue = Queue::default();
-        queue.add(clip("saved"), true);
-        let (saved, _) = queue.start(1).unwrap();
-        queue.finish(saved).unwrap();
         queue.add(clip("running"), false);
         let (running, _) = queue.start(1).unwrap();
         queue.add(clip("waiting"), false);
@@ -603,11 +603,7 @@ mod tests {
         queue.restart();
         assert_eq!(
             statuses(&queue),
-            [
-                ("saved", Status::Saved),
-                ("running", Status::Queued),
-                ("waiting", Status::Queued)
-            ]
+            [("running", Status::Queued), ("waiting", Status::Queued)]
         );
         assert!(queue.finish(running).is_none(), "the old attempt is over");
         assert!(!queue.blocks("backup"));
@@ -627,13 +623,23 @@ mod tests {
         queue.finish(a);
         assert_eq!(queue.take_report(), None);
         assert_eq!(queue.percent(), Some(50));
-        queue.finish(b);
-        assert_eq!(queue.percent(), None);
+        assert_eq!(queue.finish(b).unwrap().status, Status::Saved);
+        assert!(queue.jobs().is_empty() && queue.percent().is_none());
         assert_eq!(queue.take_report(), Some((2, 0)));
         assert_eq!(queue.take_report(), None);
-        queue.add_saved(clip("a"));
-        assert_eq!(queue.take_report(), None, "nothing was downloaded");
         assert!(!queue.blocks("a"), "the archive decides about saved captures");
+    }
+
+    #[test]
+    fn a_file_that_is_there_settles_an_earlier_failure() {
+        let mut queue = Queue::default();
+        queue.add(clip("a"), false);
+        assert!(queue.already_saved(clip("a")).is_none(), "still waiting");
+        let (run, _) = queue.start(1).unwrap();
+        queue.fail(run, "broken".into(), SystemTime::now()).unwrap();
+        assert_eq!(queue.already_saved(clip("a")).unwrap().status, Status::Saved);
+        assert!(queue.jobs().is_empty());
+        assert_eq!(queue.take_report(), None, "nothing was downloaded");
     }
 
     #[test]

@@ -8,19 +8,20 @@
   let {
     game,
     minutes,
-    added,
+    note,
     gpTier = null,
     onopen,
   }: {
     game: Game;
     minutes: number | undefined;
-    added?: string;
+    /** Shown instead of when the game was last played. */
+    note?: string;
     gpTier?: GamePassBadge | null;
     onopen: (game: Game) => void;
   } = $props();
 
   const playtime = $derived(formatPlaytime(minutes));
-  const playedCard = $derived(game.hasAchievements || !!game.lastPlayed || !!playtime);
+  const when = $derived(note ?? relativeTime(game.lastPlayed));
 </script>
 
 <button class="tile" data-title-id={game.titleId} onclick={() => onopen(game)}>
@@ -56,10 +57,6 @@
           </span>
           <span class="gs-label">Gamerscore</span>
         </span>
-      {:else if !playedCard && gpTier}
-        <span class={`chip gp gp-${gpTier}`} aria-label={`Included with ${gamePassFullLabel(gpTier)}`}>
-          {gamePassBadgeLabel(gpTier)}
-        </span>
       {/if}
     </div>
     {#if game.hasAchievements}
@@ -67,12 +64,10 @@
         <span style:width={`${Math.round(game.progress * 100)}%`}></span>
       </div>
     {/if}
-    {#if added || game.lastPlayed || (playedCard && gpTier)}
+    {#if when || gpTier}
       <div class="foot">
-        {#if added}<span class="when">{added}</span>{:else if game.lastPlayed}<span class="when">
-            {relativeTime(game.lastPlayed)}
-          </span>{/if}
-        {#if playedCard && gpTier}
+        <span class="when">{when}</span>
+        {#if gpTier}
           <span class={`chip gp gp-${gpTier}`} aria-label={`Included with ${gamePassFullLabel(gpTier)}`}>
             {gamePassBadgeLabel(gpTier)}
           </span>
@@ -126,6 +121,7 @@
     color: #1d1500;
   }
   .meta {
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -214,18 +210,20 @@
       color: var(--muted);
     }
   }
+  /* The bottom line of every tile. Tiles in a row are equally high, so their Game Pass plaques line up. */
   .foot {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-end;
     justify-content: space-between;
     gap: 6px;
+    margin-top: auto;
   }
-  .foot .gp {
-    margin-left: auto;
-  }
+  /* As high as the plaque. Where they don't fit side by side, the text takes two lines. */
   .when {
+    min-width: 0;
+    padding: 2px 0;
     font-size: 11px;
+    line-height: 14px;
     color: var(--faint);
   }
 </style>

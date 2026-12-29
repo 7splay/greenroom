@@ -70,13 +70,15 @@ export type BackupStatus = {
   /** Why the last check failed. */
   problem: string | null;
 };
+/** A saved file and what is in it, no matter whether Xbox still has the capture. */
+export type SavedCapture = { path: string; item: Capture };
 /** Updates from the download service, which runs with or without a window. */
 export type DownloadEvent =
-  | { type: "snapshot"; jobs: DownloadJob[]; files: Record<string, string>; status: BackupStatus }
+  | { type: "snapshot"; jobs: DownloadJob[]; files: Record<string, SavedCapture>; status: BackupStatus }
   | { type: "jobs"; jobs: DownloadJob[] }
   | { type: "progress"; id: string; bytes: number; total: number | null; rate: number }
   | { type: "removed"; ids: string[] }
-  | { type: "files"; files: Record<string, string | null> }
+  | { type: "files"; files: Record<string, SavedCapture | null> }
   | { type: "status"; status: BackupStatus }
   | { type: "notice"; kind: "saved" | "failed" | "signInRequired"; text: string };
 export type CaptureSelection = {
@@ -161,6 +163,8 @@ export type Game = {
   consoleInstallBytes?: number;
   consoleDownloadBytes?: number;
 };
+/** Lowercase product ids with the day a game arrived or leaves, in milliseconds since 1970. */
+export type GamePassNews = Record<"added" | "leaving", Record<string, number | null>>;
 export type TitleDetail = {
   description: string | null;
   shortDescription: string | null;
@@ -250,17 +254,22 @@ export const api = {
   retryDownload: (id: string) => invoke<void>("retry_download", { id }),
   /** Cancels one download, or all of them. */
   cancelDownloads: (id?: string) => invoke<void>("cancel_downloads", { id }),
-  clearDownloads: () => invoke<void>("clear_downloads"),
+  dismissFailed: () => invoke<void>("dismiss_failed"),
   configureBackup: (preferences: BackupPreferences) => invoke<void>("configure_backup", { preferences }),
   backUpNow: () => invoke<void>("back_up_now"),
   copyScreenshot: (capture: Capture) => invoke<void>("copy_screenshot", { capture }),
   reveal: (path: string) => invoke<void>("reveal_path", { path }),
+  /** Opens a saved capture in another app. */
+  openCapture: (id: string) => invoke<void>("open_capture", { id }),
+  /** Goes on with a drag outside of the window. The mouse button has to be down. */
+  dragCaptures: (ids: string[], grabbed: string) => invoke<void>("drag_captures", { ids, grabbed }),
   /** The backup or download folder; without a choice, the one that new captures go to. */
   openCapturesFolder: (backup?: boolean) => invoke<void>("open_captures_folder", { backup }),
   listGames: () => invoke<Game[]>("list_games"),
   gamePassIds: (tier: "essential" | "premium" | "ultimate") => invoke<string[]>("game_pass_ids", { tier }),
   gamePassDates: (ids: string[]) =>
     invoke<{ dates: Record<string, number>; titleIds: Record<string, string> }>("game_pass_dates", { ids }),
+  gamePassNews: () => invoke<GamePassNews>("game_pass_news"),
   gamePassProducts: (ids: string[]) => invoke<Game[]>("game_pass_products", { ids }),
   searchStore: (query: string) => invoke<Game[]>("search_store", { query }),
   openStorePage: (productId: string) => invoke<void>("open_store_page", { productId }),

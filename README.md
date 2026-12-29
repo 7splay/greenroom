@@ -11,10 +11,10 @@ Greenroom brings the Xbox companion experience to the desktops Microsoft doesn't
 ## Features
 
 - **Sign in with your Xbox account** in a private login window. Greenroom stays signed in and renews your session silently.
-- **Captures** — Play clips, copy full-resolution screenshots directly to the clipboard, or share temporary links. Download individual captures, a selection, or your whole Xbox capture history. Track progress, cancel transfers, and retry failures in Captures, and choose **Open folder** to see the saved files. Deleting from Xbox requires confirmation and leaves saved files alone.
+- **Captures** — Play clips, copy full-resolution screenshots directly to the clipboard, or share temporary links. Drag one or more captures from the list into Discord, a folder or another app; those not saved yet are downloaded first. Download individual captures, a selection, or your whole Xbox capture history. The **Saved** tab keeps your saved files in view, even after Xbox deletes the originals. Track progress, cancel transfers, and retry failures in Captures, and choose **Open folder** to see the saved files. Deleting from Xbox requires confirmation and leaves saved files alone.
 - **Capture backup** — Turn on **Settings › Capture backup** to save new clips, screenshots, or both. Greenroom checks while running and catches up when reopened. Choose a folder layout by game or month and a filename order. Backups to another drive wait while it isn't connected. Captures you delete from the folder or move elsewhere aren't downloaded again, unless you choose that in **When I delete a saved file**. In Captures, choose **Select → Select all → Download selected** to include older pages matching your game and capture type filters.
 - **Runs in the background** — Turn on **Settings › Background** to keep saving captures after you close the window. Greenroom stays in the menu bar or system tray, shows download progress there, and can notify you and start at login. Open Greenroom again to get the window back. GNOME shows tray icons only with the AppIndicator extension.
-- **Games**: filter your library by Played, Installed, and Game Pass (Essential, Premium, or Ultimate), with cover art, lowest Game Pass tier badges, time played, gamerscore and completion. Search the Microsoft Store with item-type and platform filters, regional prices (configurable under Settings › Store), and grid/list views.
+- **Games**: filter your library by Played, Installed, and Game Pass (Essential, Premium, or Ultimate), with cover art, lowest Game Pass tier badges, time played, gamerscore and completion. Each Game Pass tier also lists what was recently added and what is leaving soon. Search the Microsoft Store with item-type and platform filters, regional prices (configurable under Settings › Store), and grid/list views.
 - **Game pages**: Overview, Achievements and Captures tabs. Achievements show rarity, unlock dates and progress, with filters, sorting, search and tap-to-reveal secret achievements. Open any game in the Microsoft Store, queue an install with live download progress, cancel a download, or uninstall directly from your console.
 - **Consoles**: the consoles on your account with power state and storage.
 - **Remote & Remote Play**: turn a console on, off or restart it, press D-pad, A/B/X/Y, View, Menu and the Xbox button, control media and volume, monitor or cancel active downloads, and launch or uninstall installed games (destructive actions always ask first). Start a Remote Play session in its own window with a remappable keyboard-as-controller layout (Settings › Controls). Needs "Remote features" turned on on the console; installing and uninstalling also work while it's in Sleep mode.
@@ -38,11 +38,11 @@ Download the latest build from [Releases](https://github.com/7splay/greenroom/re
 
 Builds aren't signed yet. On macOS, right-click the app and choose **Open** the first time. On Windows, SmartScreen may warn; choose **More info** then **Run anyway**. On Steam Deck, switch to Desktop Mode, make the AppImage executable and add it to Steam as a non-Steam game. A Flatpak is planned.
 
-Clip playback on Linux needs the GStreamer H.264 plugins (`gst-libav` / `gstreamer1.0-libav`, `gst-plugins-good`). Downloads work without them.
+Clip playback on Linux needs the GStreamer H.264 plugins (`gst-libav` / `gstreamer1.0-libav`, `gst-plugins-good`). Downloads work without them. Clips in the **Saved** tab open in your video player there.
 
 ## Build and run from source
 
-Install [Rust](https://rustup.rs) 1.92 or newer, [Node.js](https://nodejs.org) 22 or newer, and the OS dependencies below:
+Install [Rust](https://rustup.rs) 1.94 or newer, [Node.js](https://nodejs.org) 22 or newer, and the OS dependencies below:
 
 ### macOS
 

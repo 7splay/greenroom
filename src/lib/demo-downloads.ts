@@ -5,14 +5,19 @@ import type {
   CaptureSelection,
   DownloadEvent,
   DownloadJob,
+  SavedCapture,
 } from "./api";
 
 const STEPS = 16;
 const STEP_MS = 125;
 
-/** Stands in for the Rust download service in the browser demo. Nothing is written to disk. */
+/**
+ * Stands in for the Rust download service in the browser demo. Nothing is written to disk, and
+ * nothing fails.
+ */
 export class DemoDownloads {
   private jobs = new Map<string, DownloadJob>();
+  /** Simulated files by path. */
   private files = new Map<string, Capture>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private report: (event: DownloadEvent) => void = () => {};
@@ -36,8 +41,18 @@ export class DemoDownloads {
     problem: null,
   };
 
+  /** Starts with some captures that were saved earlier. */
+  constructor(saved: Capture[] = []) {
+    for (const item of saved) this.files.set(this.path(item), item);
+  }
+
   private path(item: Capture) {
     return item.id + (item.kind === "clip" ? ".webm" : ".png");
+  }
+
+  /** What the window hears about a file. Views and likes only exist on Xbox. */
+  private file(item: Capture): Record<string, SavedCapture> {
+    return { [item.id]: { path: this.path(item), item: { ...item, views: null, likes: null } } };
   }
 
   /** The capture behind a simulated file. */
@@ -47,7 +62,7 @@ export class DemoDownloads {
 
   watch(report: (event: DownloadEvent) => void) {
     this.report = report;
-    const files = Object.fromEntries([...this.files].map(([path, item]) => [item.id, path]));
+    const files = Object.assign({}, ...[...this.files.values()].map((item) => this.file(item)));
     report({ type: "snapshot", jobs: [...this.jobs.values()], files, status: this.status });
   }
 
@@ -62,7 +77,8 @@ export class DemoDownloads {
       error: null,
     };
     const job = { ...(this.jobs.get(item.id) ?? idle), ...change };
-    this.jobs.set(item.id, job);
+    if (job.status === "saved" || job.status === "canceled") this.jobs.delete(item.id);
+    else this.jobs.set(item.id, job);
     this.report({ type: "jobs", jobs: [job] });
   }
 
@@ -75,10 +91,9 @@ export class DemoDownloads {
     let count = 0;
     for (const item of items) {
       const path = this.path(item);
-      const status = this.jobs.get(item.id)?.status;
-      if (status === "queued" || status === "running") continue;
+      if (this.jobs.has(item.id)) continue;
       if (this.files.has(path)) {
-        this.report({ type: "files", files: { [item.id]: path } });
+        this.report({ type: "files", files: this.file(item) });
         this.update(item, { status: "saved" });
       } else {
         this.update(item, { status: "queued", bytes: 0, total: null, rate: 0 });
@@ -128,20 +143,18 @@ export class DemoDownloads {
         this.step(item, total, count + 1);
         return;
       }
-      const path = this.path(item);
-      this.files.set(path, item);
-      this.report({ type: "files", files: { [item.id]: path } });
+      this.files.set(this.path(item), item);
+      this.report({ type: "files", files: this.file(item) });
       this.update(item, { status: "saved", bytes: total });
       this.pump();
-      const busy = [...this.jobs.values()].some((j) => j.status === "queued" || j.status === "running");
-      if (!busy && this.status.preferences.notify)
+      if (!this.jobs.size && this.status.preferences.notify)
         this.report({ type: "notice", kind: "saved", text: "Downloads finished." });
     });
   }
 
   cancel(id?: string) {
-    for (const { item, status } of [...this.jobs.values()])
-      if ((!id || item.id === id) && (status === "queued" || status === "running")) {
+    for (const { item } of [...this.jobs.values()])
+      if (!id || item.id === id) {
         clearTimeout(this.timers.get(item.id));
         this.update(item, { status: "canceled" });
       }
@@ -153,18 +166,6 @@ export class DemoDownloads {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.jobs.clear();
     this.status = { ...this.status, checking: false, lastCheck: null };
-  }
-
-  clear() {
-    const done = [...this.jobs.values()].filter((j) => j.status !== "queued" && j.status !== "running");
-    const ids = done.map((j) => j.item.id);
-    for (const id of ids) this.jobs.delete(id);
-    this.report({ type: "removed", ids });
-  }
-
-  retry(id: string) {
-    const job = this.jobs.get(id);
-    if (job) this.save([job.item]);
   }
 
   configure(preferences: BackupPreferences) {

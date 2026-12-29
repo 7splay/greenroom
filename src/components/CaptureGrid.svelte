@@ -5,32 +5,44 @@
   import { demoMode, type Capture } from "../lib/api";
   import { confirmDelete } from "../lib/actions";
   import { captures } from "../lib/captures.svelte";
+  import { dragOut } from "../lib/drag";
   import { app } from "../lib/state.svelte";
   import CaptureCard from "./CaptureCard.svelte";
   import CaptureViewer from "./CaptureViewer.svelte";
   import Icon from "./Icon.svelte";
   import LoadMore from "./LoadMore.svelte";
 
+  /** How many saved captures are added at a time. All of them are known, but rarely needed. */
+  const PAGE = 60;
+
   let {
     items,
     scope,
+    saved = false,
     selecting = $bindable(false),
     ongame,
     min = 240,
   }: {
     scope: CaptureScope;
     items: Capture[];
+    /** These are files, which Xbox may not know any more. */
+    saved?: boolean;
     selecting?: boolean;
     ongame?: (item: Capture) => void;
     min?: number;
   } = $props();
 
   let open = $state<Capture | null>(null);
+  let limit = $state(PAGE);
+  const listed = $derived(saved ? items.slice(0, limit) : items);
   // In all-pages mode, track exceptions so loading more keeps the selection.
   let all = $state(false);
   const toggled = new SvelteSet<string>();
-  const chosen = $derived(items.filter((c) => all !== toggled.has(c.id)));
-  const beyondPage = $derived(all && (scope.kind ? !captures.feeds[scope.kind].done : captures.hasMore));
+  const isChosen = (c: Capture) => all !== toggled.has(c.id);
+  const chosen = $derived(items.filter(isChosen));
+  const beyondPage = $derived(
+    !saved && all && (scope.kind ? !captures.feeds[scope.kind].done : captures.hasMore),
+  );
 
   function clearSelection() {
     all = false;
@@ -80,6 +92,12 @@
     else toggled.add(item.id);
   }
 
+  /** Like in a folder, a selected capture takes the others along. */
+  function ondrag(event: MouseEvent, item: Capture) {
+    if (selecting && isChosen(item)) void dragOut(event, item, chosen, beyondPage);
+    else void dragOut(event, item);
+  }
+
   async function deleteSelected() {
     if (await confirmDelete(chosen)) selecting = false;
   }
@@ -108,37 +126,44 @@
       Select all
     </button>
     {#if all || chosen.length}<button class="btn ghost" onclick={clearSelection}>Clear</button>{/if}
-    <span class="spacer"></span>
-    <button
-      class="btn primary"
-      disabled={(!chosen.length && !beyondPage) || !archive.ready || (all && archive.status.collecting)}
-      onclick={downloadSelected}
-    >
-      <Icon name="download" size={16} /> Download selected
-    </button>
-    <button class="btn danger" disabled={!chosen.length} onclick={deleteSelected}>
-      <Icon name="trash" size={17} />
-      {beyondPage ? `Delete loaded (${chosen.length})` : "Delete"}
-    </button>
+    <span class="spacer">
+      {#if saved && chosen.length && !demoMode}Drag them into another app.{/if}
+    </span>
+    {#if !saved}
+      <button
+        class="btn primary"
+        disabled={(!chosen.length && !beyondPage) || !archive.ready || (all && archive.status.collecting)}
+        onclick={downloadSelected}
+      >
+        <Icon name="download" size={16} /> Download selected
+      </button>
+      <button class="btn danger" disabled={!chosen.length} onclick={deleteSelected}>
+        <Icon name="trash" size={17} />
+        {beyondPage ? `Delete loaded (${chosen.length})` : "Delete"}
+      </button>
+    {/if}
     <button class="btn" onclick={() => (selecting = false)}>Done</button>
   </div>
 {/if}
 
 <div class="grid" style:--min={`${min}px`}>
-  {#each items as item (item.id)}
-    <CaptureCard {item} {onopen} {selecting} selected={all !== toggled.has(item.id)} />
+  {#each listed as item (item.id)}
+    <CaptureCard {item} {onopen} {ondrag} {saved} {selecting} selected={isChosen(item)} />
   {/each}
 </div>
 
-{#if captures.hasMore && captures.loaded}
+{#if saved}
+  {#if items.length > limit}<LoadMore label="Show more" onmore={() => (limit += PAGE)} />{/if}
+{:else if captures.hasMore && captures.loaded}
   <LoadMore onmore={() => captures.loadMore()} loading={captures.loading} />
 {/if}
 
 {#if open}
   <CaptureViewer
     item={open}
+    {saved}
     onclose={() => (open = null)}
-    ondelete={deleteOne}
+    ondelete={saved ? undefined : deleteOne}
     ongame={ongame
       ? (item) => {
           open = null;
@@ -164,6 +189,7 @@
   }
   .spacer {
     flex: 1;
+    color: var(--muted);
   }
   .grid {
     display: grid;

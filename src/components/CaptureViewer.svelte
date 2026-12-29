@@ -1,20 +1,24 @@
 <script lang="ts">
-  import { archive, isActive } from "../lib/archive.svelte";
+  import { archive, isActive, progressText } from "../lib/archive.svelte";
   import { onMount } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { api, demoMode, type Capture } from "../lib/api";
-  import { copyImage, copyLink, isDownloaded, download, fresh, reveal } from "../lib/actions";
+  import { copyImage, copyLink, download, fresh, isDownloaded, openElsewhere, reveal } from "../lib/actions";
+  import { dragOut } from "../lib/drag";
   import { formatDate, safeUrl } from "../lib/format";
   import { app } from "../lib/state.svelte";
   import Icon from "./Icon.svelte";
 
   let {
     item,
+    saved = false,
     onclose,
     ongame,
     ondelete,
   }: {
     item: Capture;
+    /** Shows the file, not what Xbox has. */
+    saved?: boolean;
     onclose: () => void;
     ongame?: (item: Capture) => void;
     ondelete?: (item: Capture) => void;
@@ -36,6 +40,8 @@
   let failed = $state("");
   const transfer = $derived(archive.jobs.get(item.id));
   const saving = $derived(isActive(transfer));
+  // Not for videos, where it would get in the way of the time slider.
+  const onmousedown = demoMode ? undefined : (event: MouseEvent) => dragOut(event, item);
   let busy = $state(false);
 
   onMount(() => {
@@ -55,8 +61,9 @@
   function videoError(event: Event) {
     const media = (event.currentTarget as HTMLVideoElement).error;
     void api.log(`playback FAILED code=${media?.code ?? "-"} url=${safeUrl(current?.media)}`);
-    failed =
-      "This clip can't play here. Download it instead. On Linux, install the GStreamer H.264 plugins (gst-libav, gst-plugins-good).";
+    failed = saved
+      ? "This clip can't play here."
+      : "This clip can't play here. Download it instead. On Linux, install the GStreamer H.264 plugins (gst-libav, gst-plugins-good).";
   }
 
   async function run(action: (c: Capture) => Promise<unknown>) {
@@ -83,7 +90,13 @@
       {#if !current}
         <div class="spinner"></div>
       {:else if failed}
-        <p class="failed"><Icon name="alert" /> {failed}</p>
+        <div class="failed">
+          <Icon name="alert" />
+          <p>{failed}</p>
+          {#if isDownloaded(item) && !demoMode}
+            <button class="btn" onclick={() => openElsewhere(item)}>Open in video player</button>
+          {/if}
+        </div>
       {:else if current.kind === "clip" && current.media}
         <!-- svelte-ignore a11y_media_has_caption -->
         <video
@@ -95,7 +108,8 @@
           onerror={videoError}
         ></video>
       {:else if current.media}
-        <img src={current.media} alt={current.titleName} />
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <img src={current.media} alt={current.titleName} draggable="false" {onmousedown} />
       {/if}
     </div>
     <div class="bar">
@@ -126,10 +140,8 @@
           }}
         >
           <Icon name="download" size={18} />
-          {saving
-            ? transfer?.total
-              ? Math.floor((100 * transfer.bytes) / transfer.total) + "%"
-              : "Saving…"
+          {transfer && saving
+            ? progressText(transfer)
             : isDownloaded(item)
               ? demoMode
                 ? "Export sample"
@@ -154,9 +166,11 @@
               <Icon name="folder" size={18} /> Share File…
             </button>
           {/if}
-          <button class="btn" disabled={busy} onclick={() => run(copyLink)} title="Copy a temporary link">
-            <Icon name="link" size={18} /> Copy Link
-          </button>
+          {#if !saved}
+            <button class="btn" disabled={busy} onclick={() => run(copyLink)} title="Copy a temporary link">
+              <Icon name="link" size={18} /> Copy Link
+            </button>
+          {/if}
         {/if}
         {#if ondelete}
           <button

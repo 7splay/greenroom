@@ -13,14 +13,16 @@
   import {
     DEFAULT_QUERY,
     entryDate,
-    filterGames,
     filterStoreGames,
     isFiltered,
     isGamePick,
+    PASS_LISTS,
+    passDateLabel,
     PLATFORMS,
     SOURCE_CHIPS,
     summarize,
     type GameSort,
+    type PassList,
     type StoreFilter,
     type StorePlatform,
   } from "../lib/games";
@@ -85,6 +87,12 @@
     ["achievements", "Achievements"],
   ];
 
+  const IN_LIST: Record<PassList, string> = {
+    all: "in catalog",
+    added: "recently added",
+    leaving: "leaving soon",
+  };
+
   const STORE_FILTERS: Array<[StoreFilter, string]> = [
     ["gamesAndDlc", "Games & DLCs"],
     ["games", "Games only"],
@@ -106,28 +114,25 @@
   let limit = $state(STEP);
   const storeMode = $derived(games.searchingStore);
   const library = $derived(games.searchLibrary);
-  function addedLabel(game: Game) {
-    if (games.query.sort !== "dateAdded") return undefined;
-    const date = entryDate(game, games.dates, games.titleDates);
-    return date
-      ? "Added " +
-          new Date(date).toLocaleDateString("en-US", {
-            month: "short",
-            day: "numeric",
-            year: "numeric",
-            timeZone: "UTC",
-          })
-      : "Date unknown";
+  function dateLabel(game: Game) {
+    if (games.order.sort !== "dateAdded") return undefined;
+    return passDateLabel(entryDate(game, games.listDates, games.titleDates), games.query.passList);
   }
-  const libraryShown = $derived(
-    filterGames(library, games.query, games.playtime, games.dates, games.titleDates),
-  );
+  const libraryShown = $derived(games.arrange(library));
   const storeShown = $derived(filterStoreGames(games.storeItems, games.storeFilter, games.storePlatform));
   const storeHidden = $derived(games.storeItems.length - storeShown.length);
   const shown = $derived(storeMode ? storeShown : libraryShown);
   const visible = $derived(storeMode ? shown : shown.slice(0, limit));
   const summary = $derived(summarize(shown, games.playtime));
   const filtered = $derived(isFiltered(games.query));
+  // The tier has nothing on this list, whatever the other filters are.
+  const nothing = $derived(
+    games.passListCount(games.query.passList) !== 0
+      ? null
+      : games.query.passList === "leaving"
+        ? "Nothing is leaving soon"
+        : "Nothing new",
+  );
   const catalogLoading = $derived(
     storeMode ? games.storeLoading && !games.storeItems.length : games.catalogLoading,
   );
@@ -143,6 +148,7 @@
   $effect(() => {
     void [
       games.query.search,
+      games.query.passList,
       games.query.sources.gamePassEssential,
       games.query.sources.gamePassPremium,
       games.query.sources.gamePassUltimate,
@@ -237,13 +243,7 @@
       if (limit >= shown.length && games.hasMoreGamePass) {
         await games.loadMoreGamePass();
       }
-      const updated = filterGames(
-        games.searchLibrary,
-        games.query,
-        games.playtime,
-        games.dates,
-        games.titleDates,
-      );
+      const updated = games.arrange(games.searchLibrary);
       if (!updated.length) {
         limit = STEP;
         return;
@@ -466,32 +466,47 @@
       </div>
 
       <div class="filters">
-        <div class="field">
-          <select
-            class="select"
-            bind:value={games.query.sort}
-            aria-label="Sort"
-            onchange={(event) => {
-              if (event.currentTarget.value === "dateAdded") games.query.reverse = false;
-            }}
-          >
-            {#if games.gamePassSelected}<option
-                value="dateAdded"
-                title="Earliest reported Game Pass entry across plans"
+        {#if games.gamePassSelected}
+          <div class="segmented" role="group" aria-label="Game Pass list">
+            {#each PASS_LISTS as { key, label } (key)}
+              {@const count = games.passListCount(key)}
+              <button
+                aria-pressed={games.query.passList === key}
+                onclick={() => (games.query.passList = key)}
               >
-                Date added
-              </option>{/if}
-            {#each SORTS as [value, label] (value)}<option {value}>{label}</option>{/each}
-          </select>
-          <button
-            class="btn icon-only"
-            onclick={() => (games.query.reverse = !games.query.reverse)}
-            title={ascending ? "Sort descending" : "Sort ascending"}
-            aria-label={ascending ? "Sort descending" : "Sort ascending"}
-          >
-            <Icon name={ascending ? "sortAscending" : "sortDescending"} size={18} />
-          </button>
-        </div>
+                {label}{#if count != null}<span class="count">{count}</span>{/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+        {#if games.query.passList === "all"}
+          <div class="field">
+            <select
+              class="select"
+              bind:value={games.query.sort}
+              aria-label="Sort"
+              onchange={(event) => {
+                if (event.currentTarget.value === "dateAdded") games.query.reverse = false;
+              }}
+            >
+              {#if games.gamePassSelected}<option
+                  value="dateAdded"
+                  title="Earliest reported Game Pass entry across plans"
+                >
+                  Date added
+                </option>{/if}
+              {#each SORTS as [value, label] (value)}<option {value}>{label}</option>{/each}
+            </select>
+            <button
+              class="btn icon-only"
+              onclick={() => (games.query.reverse = !games.query.reverse)}
+              title={ascending ? "Sort descending" : "Sort ascending"}
+              aria-label={ascending ? "Sort descending" : "Sort ascending"}
+            >
+              <Icon name={ascending ? "sortAscending" : "sortDescending"} size={18} />
+            </button>
+          </div>
+        {/if}
         <select class="select" bind:value={games.query.platform} aria-label="Platform">
           <option value="all">All platforms</option>
           {#each PLATFORMS as platform (platform)}<option value={platform}>{platform}</option>{/each}
@@ -537,7 +552,10 @@
           {shown.length === 1 ? "match" : "matches"}{games.hasMoreGamePass || games.checkingEditions
             ? " so far"
             : ""}
-          <span class="muted"> · {games.availableCount.toLocaleString("en-US")} in catalog</span>
+          <span class="muted">
+            · {games.availableCount.toLocaleString("en-US")}
+            {IN_LIST[games.query.passList]}
+          </span>
           {#if games.gamePassHydrating}<span class="muted"> · loading…</span>{/if}
         {:else if games.availableCount > shown.length}
           <b>{shown.length}</b> of {games.availableCount.toLocaleString("en-US")} available
@@ -574,7 +592,7 @@
       <p>
         {storeMode
           ? "Searching the Microsoft Store…"
-          : games.gamePassSelected && games.query.sort === "dateAdded" && catalogLoading
+          : games.gamePassSelected && games.order.sort === "dateAdded" && catalogLoading
             ? "Checking Game Pass dates…"
             : scanningTier || games.checkingEditions
               ? "Checking Game Pass for matches…"
@@ -587,18 +605,20 @@
       <h2>
         {storeMode
           ? "Couldn't search the store"
-          : games.datesFailed
-            ? "Couldn’t load Game Pass dates"
-            : games.comparisonFailed
-              ? "Couldn't compare Game Pass tiers"
-              : "Couldn't load your library"}
+          : games.passListFailed
+            ? "Couldn't load this Game Pass list"
+            : games.datesFailed
+              ? "Couldn’t load Game Pass dates"
+              : games.comparisonFailed
+                ? "Couldn't compare Game Pass tiers"
+                : "Couldn't load your library"}
       </h2>
       <button class="btn" onclick={retry}>Try again</button>
     </div>
   {:else if !shown.length}
     <div class="empty">
       <Icon name="games" size={40} />
-      <h2>{storeMode || filtered ? "No matches" : "No games"}</h2>
+      <h2>{nothing ?? (storeMode || filtered ? "No matches" : "No games")}</h2>
       {#if storeMode}
         {#if storeHidden > 0}
           <p>{storeHidden} item{storeHidden === 1 ? "" : "s"} hidden by the current Store filters.</p>
@@ -615,6 +635,8 @@
           <p>Try another name. Open a result to install it on a console.</p>
           <button class="btn" onclick={clear}>Clear search</button>
         {/if}
+      {:else if nothing}
+        <button class="btn" onclick={() => (games.query.passList = "all")}>Show all games</button>
       {:else if games.gamePassSelected && (games.query.sources.played || games.query.sources.installed)}
         <p>Played and Installed narrow the selected Game Pass catalog.</p>
         <button
@@ -639,7 +661,7 @@
       {#each visible as game (game.titleId)}
         <GameTile
           {game}
-          added={addedLabel(game)}
+          note={dateLabel(game)}
           minutes={games.playtime[game.titleId]}
           gpTier={games.gamePassTier(game)}
           {onopen}
@@ -651,7 +673,7 @@
       {#each visible as game (game.titleId)}
         <GameRow
           {game}
-          added={addedLabel(game)}
+          note={dateLabel(game)}
           minutes={games.playtime[game.titleId]}
           gpTier={games.gamePassTier(game)}
           {onopen}
@@ -733,6 +755,9 @@
     margin-left: 6px;
     opacity: 0.85;
     font-variant-numeric: tabular-nums;
+  }
+  .segmented .count {
+    margin-left: 0;
   }
   .muted {
     color: var(--muted);

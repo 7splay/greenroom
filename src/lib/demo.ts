@@ -124,7 +124,7 @@ const GAME_PASS: Game[] = [
 const catalog = [...new Map([...GAMES, ...GAME_PASS].map((game) => [game.productId, game])).values()];
 const PLAYTIME = Object.fromEntries(GAMES.map((g, i) => [g.titleId, ((i * 7919) % 9000) + 45]));
 
-let CAPTURES: Capture[] = Array.from({ length: 64 }, (_, i) => {
+function sampleCapture(i: number): Capture {
   const game = GAMES[i % 5]!;
   const clip = i % 3 !== 0;
   const hue = HUES[(i + 3) % HUES.length] ?? 120;
@@ -147,7 +147,9 @@ let CAPTURES: Capture[] = Array.from({ length: 64 }, (_, i) => {
     likes: i % 8 === 0 ? 2 : 0,
     device: i % 2 ? "Xbox Series X|S" : "Xbox One",
   };
-});
+}
+
+let CAPTURES = Array.from({ length: 64 }, (_, i) => sampleCapture(i));
 const DEMO_PAGE = 16;
 
 const ROMAN = [
@@ -280,7 +282,8 @@ const settings: Settings = {
   autostart: false,
 };
 
-const downloads = new DemoDownloads();
+// Xbox still has the first two of these, but it deleted the older ones.
+const downloads = new DemoDownloads([5, 12, 72, 75, 79, 83].map(sampleCapture));
 
 async function png(capture: Capture): Promise<Blob> {
   const img = new Image();
@@ -407,12 +410,11 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
       return respond(undefined, 0);
     case "save_matching":
       return respond(downloads.saveMatching(CAPTURES, args.selection as CaptureSelection));
-    case "retry_download":
-      return respond(downloads.retry(String(args.id)), 0);
     case "cancel_downloads":
       return respond(downloads.cancel(args.id as string | undefined), 0);
-    case "clear_downloads":
-      return respond(downloads.clear(), 0);
+    case "retry_download":
+    case "dismiss_failed":
+      return respond(undefined, 0);
     case "configure_backup":
       return respond(downloads.configure(args.preferences as BackupPreferences), 0);
     case "back_up_now":
@@ -463,6 +465,24 @@ export async function demoInvoke<T>(command: string, input?: InvokeArgs): Promis
         },
         120,
       );
+    case "game_pass_news": {
+      // Dates in days from now. The first tier has nothing that leaves.
+      const dated = (days: Array<[number, number]>) =>
+        Object.fromEntries(
+          days.map(([i, day]) => [GAME_PASS[i]!.productId!.toLowerCase(), Date.now() + day * 86400000]),
+        );
+      return respond({
+        added: dated([
+          [1, -20],
+          [GAME_PASS.length - 1, -2],
+          [GAME_PASS.length - 2, -9],
+        ]),
+        leaving: dated([
+          [5, 3],
+          [6, 17],
+        ]),
+      });
+    }
     case "game_pass_products": {
       const ids = new Set((args.ids as string[] | undefined) ?? []);
       return respond(

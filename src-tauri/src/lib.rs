@@ -2,9 +2,12 @@ pub mod background;
 pub mod commands;
 pub mod config;
 pub mod downloads;
+pub mod drag_out;
 pub mod drives;
 pub mod keymap;
+pub mod pictures;
 pub mod queue;
+pub mod saved;
 pub mod stream;
 pub mod transfers;
 pub mod webkit_cache;
@@ -49,6 +52,7 @@ pub fn run() {
                 ))
                 .expect("static response")
         })
+        .register_asynchronous_uri_scheme_protocol(saved::SCHEME, saved::answer)
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             log::init(dir.clone());
@@ -85,16 +89,19 @@ pub fn run() {
             commands::save_matching,
             commands::retry_download,
             commands::cancel_downloads,
-            commands::clear_downloads,
+            commands::dismiss_failed,
             commands::configure_backup,
             commands::back_up_now,
             commands::copy_screenshot,
             commands::reveal_path,
+            commands::open_capture,
+            commands::drag_captures,
             commands::open_captures_folder,
             commands::list_games,
             commands::game_pass_ids,
             commands::game_pass_products,
             commands::game_pass_dates,
+            commands::game_pass_news,
             commands::search_store,
             commands::open_store_page,
             commands::playtime,

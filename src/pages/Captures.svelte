@@ -9,31 +9,33 @@
   import PageHeader from "../components/PageHeader.svelte";
   import { openFolder } from "../lib/actions";
   import { demoMode, type Capture, type CaptureKind } from "../lib/api";
+  import { archive } from "../lib/archive.svelte";
   import { captures } from "../lib/captures.svelte";
 
-  type TypeFilter = "all" | CaptureKind;
-  let type = $state<TypeFilter>("all");
+  /** What Xbox has, and what is saved on this computer. */
+  type Tab = "all" | CaptureKind | "saved";
+  let tab = $state<Tab>("all");
   let game = $state("all");
   let selecting = $state(false);
 
-  const games = $derived(
-    [...new Set(captures.items.map((c) => c.titleName))].sort((a, b) => a.localeCompare(b)),
-  );
+  const kind = $derived(tab === "clip" || tab === "screenshot" ? tab : null);
+  const source = $derived(tab === "saved" ? archive.saved : captures.items);
+  const games = $derived([...new Set(source.map((c) => c.titleName))].sort((a, b) => a.localeCompare(b)));
   const shown = $derived(
-    captures.items.filter(
-      (c) => (type === "all" || c.kind === type) && (game === "all" || c.titleName === game),
-    ),
+    source.filter((c) => (!kind || c.kind === kind) && (game === "all" || c.titleName === game)),
   );
-  const counts = $derived({
-    all: captures.items.length,
-    clip: captures.items.filter((c) => c.kind === "clip").length,
-    screenshot: captures.items.filter((c) => c.kind === "screenshot").length,
-  });
+  const count = (kind: CaptureKind) => captures.items.filter((c) => c.kind === kind).length;
+  const tabs: Array<{ id: Tab; label: string; count: number | null }> = $derived([
+    { id: "all", label: "All", count: captures.loaded ? captures.items.length : null },
+    { id: "clip", label: "Clips", count: captures.loaded ? count("clip") : null },
+    { id: "screenshot", label: "Screenshots", count: captures.loaded ? count("screenshot") : null },
+    { id: "saved", label: "Saved", count: archive.ready ? archive.saved.length : null },
+  ]);
 
   let { ongame }: { ongame?: (item: Capture) => void } = $props();
 
   $effect(() => {
-    // The chosen game can vanish after a refresh or delete.
+    // The chosen game can vanish after a refresh or delete, and the other tabs have other games.
     if (game !== "all" && !games.includes(game)) game = "all";
   });
 
@@ -89,18 +91,19 @@
   </PageHeader>
 
   <div class="tabs" role="tablist" aria-label="Type">
-    {#each [["all", "All"], ["clip", "Clips"], ["screenshot", "Screenshots"]] as [value, label] (value)}
+    {#each tabs as { id, label, count } (id)}
       <button
         role="tab"
-        aria-selected={type === value}
+        aria-selected={tab === id}
         onclick={() => {
-          if (type === value) return;
-          type = value as TypeFilter;
+          if (tab === id) return;
+          tab = id;
           resetScroll();
-          void captures.refresh();
+          // Saved files are there without Xbox, so an error would only be in the way.
+          void captures.refresh(id === "saved");
         }}
       >
-        {label}{#if captures.loaded}<span class="count">{counts[value as TypeFilter]}</span>{/if}
+        {label}{#if count !== null}<span class="count">{count}</span>{/if}
       </button>
     {/each}
   </div>
@@ -108,12 +111,35 @@
 <Transfers />
 
 <div class="body">
-  {#if captures.loading && !captures.loaded}
+  {#if shown.length}
+    {#key JSON.stringify([game, tab])}
+      <CaptureGrid
+        items={shown}
+        saved={tab === "saved"}
+        bind:selecting
+        {ongame}
+        scope={{ kind, game: game === "all" ? null : game }}
+      />
+    {/key}
+  {:else if tab === "saved"}
+    <div class="empty">
+      <Icon name="folder" size={40} />
+      <h2>No saved captures</h2>
+      {#if archive.status.manualOnly}
+        <p>Greenroom couldn't read what it saved. Choose Retry loading history in Settings.</p>
+      {:else}
+        <p>
+          Downloads and backups show up here, even after Xbox deletes them. Files on a drive come back once
+          it's connected.
+        </p>
+      {/if}
+    </div>
+  {:else if captures.loading && !captures.loaded}
     <div class="empty">
       <div class="spinner"></div>
       <p>Loading your clips and screenshots…</p>
     </div>
-  {:else if !shown.length}
+  {:else}
     <div class="empty">
       <Icon name="captures" size={40} />
       <h2>No captures</h2>
@@ -126,15 +152,6 @@
     {#if captures.loaded && captures.hasMore}
       <LoadMore onmore={() => captures.loadMore()} loading={captures.loading} />
     {/if}
-  {:else}
-    {#key JSON.stringify([game, type])}
-      <CaptureGrid
-        items={shown}
-        bind:selecting
-        {ongame}
-        scope={{ kind: type === "all" ? null : type, game: game === "all" ? null : game }}
-      />
-    {/key}
   {/if}
 </div>
 

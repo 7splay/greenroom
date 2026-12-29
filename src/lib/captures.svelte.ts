@@ -2,6 +2,12 @@ import { api, errorText, type Capture, type CaptureKind, type PageCursor } from 
 import { batches, DELETE_BATCH, mergeCaptures, withoutIds } from "./capture-list";
 import { app } from "./state.svelte";
 
+/**
+ * Xbox sometimes leaves a capture out of its list for a moment, often right after it was used. It is
+ * only gone when it stays away for this long.
+ */
+const GRACE_MS = 20_000;
+
 type Feed = { cursor: PageCursor | null; done: boolean };
 const KINDS: CaptureKind[] = ["clip", "screenshot"];
 const fresh = (): Record<CaptureKind, Feed> => ({
@@ -17,6 +23,8 @@ class CaptureStore {
   feeds = $state(fresh());
   private paging = false;
   private refreshAfterPage = false;
+  /** Since when Xbox has left out captures that are still shown. */
+  private missing: Record<CaptureKind, Map<string, number>> = { clip: new Map(), screenshot: new Map() };
   /** Invalidate pending reads and writes on sign-out. */
   private session = 0;
   /** Ids being deleted right now; pages loaded meanwhile leave them out. */
@@ -41,6 +49,7 @@ class CaptureStore {
     return KINDS.some((k) => !this.feeds[k].done);
   }
 
+  /** In the background, errors aren't shown and captures don't vanish before `GRACE_MS`. */
   async refresh(background = false) {
     if (background && this.deleting.size) return;
     if (this.loading) {
@@ -91,13 +100,20 @@ class CaptureStore {
           const previous = items.filter((c) => c.kind === result.kind);
           let overlap = previous.length - 1;
           while (overlap >= 0 && !ids.has(previous[overlap]!.id)) overlap--;
+          // What the new page should have had stays for now, unless the user asked for this refresh.
+          const now = Date.now();
+          const since = (c: Capture) => this.missing[result.kind].get(c.id) ?? now;
+          const covered = next ? previous.slice(0, overlap + 1) : previous;
+          const missing = covered.filter((c) => background && !ids.has(c.id) && now - since(c) < GRACE_MS);
+          this.missing[result.kind] = new Map(missing.map((c) => [c.id, since(c)]));
+          incoming.push(...missing);
           items = items.filter((c) => c.kind !== result.kind);
           if (next && overlap >= 0 && overlap + 1 < previous.length) {
             items = mergeCaptures(items, mergeCaptures(incoming, previous.slice(overlap + 1)));
             // The retained cursor can point past items removed since it was issued.
             // Skip offsets count the captures still listed, so continue after the
             // captures of this kind that are still loaded.
-            const kept = items.filter((c) => c.kind === result.kind).length;
+            const kept = items.filter((c) => c.kind === result.kind).length - missing.length;
             const previousFeed = this.feeds[result.kind];
             this.feeds[result.kind] = {
               cursor: previousFeed.cursor

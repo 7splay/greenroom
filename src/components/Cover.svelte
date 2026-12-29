@@ -40,6 +40,7 @@
       class:ready={loaded}
       {src}
       {alt}
+      draggable="false"
       loading="lazy"
       decoding="async"
       style:object-fit={fit}
