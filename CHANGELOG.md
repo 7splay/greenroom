@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/7splay/greenroom/compare/v0.4.0...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* drag captures into other apps, browse saved captures and see Game Pass arrivals and departures ([#11](https://github.com/7splay/greenroom/issues/11)) ([3a57578](https://github.com/7splay/greenroom/commit/3a575788b8f4e9f8d221aa3a59ab975a07d9a498))
+
 ## [0.4.0](https://github.com/7splay/greenroom/compare/v0.3.0...v0.4.0) (2026-12-28)
 
 
