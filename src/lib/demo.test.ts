@@ -18,7 +18,7 @@ it("boots without a desktop bridge and uses the package version and playable sam
   expect(results).toHaveLength(1);
 });
 
-it("simulates downloads that can be canceled, retried and found again", async () => {
+it("simulates downloads that can be canceled, started again and found again", async () => {
   const [first, second, third] = (await api.capturePage("clip", null)).items;
   vi.useFakeTimers();
   const events: DownloadEvent[] = [];
@@ -30,21 +30,24 @@ it("simulates downloads that can be canceled, retried and found again", async ()
       .flatMap((e) => (e.type === "jobs" ? e.jobs : []))
       .filter((j) => j.item.id === id)
       .at(-1)?.status;
+  const savedFiles = () => {
+    const snapshot = events.at(-1);
+    return snapshot?.type === "snapshot" ? Object.keys(snapshot.files) : [];
+  };
   await run(api.watchDownloads((event) => events.push(event)));
+  const before = savedFiles();
   await run(api.saveCaptures([first!, second!, third!]));
   expect([first!, second!, third!].map((c) => last(c.id))).toEqual(["running", "running", "queued"]);
   expect(events.some((e) => e.type === "progress" && e.id === first!.id && e.bytes > 0)).toBe(true);
   await run(api.cancelDownloads(first!.id));
   expect([last(first!.id), last(third!.id)]).toEqual(["canceled", "running"]);
-  await run(api.retryDownload(first!.id), 5000);
+  await run(api.saveCaptures([first!]), 5000);
   expect([first!, second!, third!].map((c) => last(c.id))).toEqual(["saved", "saved", "saved"]);
   expect(events.filter((e) => e.type === "notice")).toHaveLength(1);
   // A new window starts from what is there.
-  await run(api.clearDownloads());
   await run(api.watchDownloads((event) => events.push(event)));
-  const snapshot = events.at(-1);
-  expect(snapshot).toMatchObject({ type: "snapshot", jobs: [] });
-  expect(snapshot?.type === "snapshot" && Object.keys(snapshot.files)).toHaveLength(3);
+  expect(events.at(-1)).toMatchObject({ type: "snapshot", jobs: [] });
+  expect(savedFiles().sort()).toEqual([...before, first!.id, second!.id, third!.id].sort());
 });
 
 it("selects older captures by game and skips saved and deselected ones", async () => {

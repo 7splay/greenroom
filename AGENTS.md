@@ -18,13 +18,16 @@ src-tauri/src/
   transfers.rs      download worker: queue, backup schedule, retries; reports events to the UI
   queue.rs          state of the download queue (pure, tested)
   downloads.rs      streaming capture downloads and the per-account history of saved files
+  pictures.rs       small pictures of saved captures, kept for when Xbox deletes the originals
+  saved.rs          `saved:` addresses, through which the window shows saved captures by id
+  drag_out.rs       dragging saved captures into other apps
   drives.rs         notices when a capture folder's drive is missing or another one took its place
   xbox/
     signing.rs      P-256 request signing and PKCE (golden-vector tests)
     xal.rs          SISU/MSA/XSTS endpoints, request bodies, tolerant serde helpers
     service.rs      XboxService: sign-in flow, token refresh, the generic `api` call
     http.rs         reqwest client, error mapping, logged decoding
-    storage.rs      0600 JSON files in the app-data dir
+    storage.rs      0600 files in the app-data dir: JSON and the pictures of saved captures
     log.rs          rotating, redacted debug.log
     captures.rs games.rs gamepass.rs consoles.rs profile.rs images.rs
                     one module per Xbox service (gamepass: public SIGLS + Display Catalog)

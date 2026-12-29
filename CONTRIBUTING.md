@@ -4,7 +4,7 @@ Thanks for helping! Bug reports, ideas and pull requests are all welcome. Please
 
 ## Set up
 
-You need [Rust](https://rustup.rs) 1.92 or newer (via rustup) and Node.js 22 or newer.
+You need [Rust](https://rustup.rs) 1.94 or newer (via rustup) and Node.js 22 or newer.
 
 ### macOS
 

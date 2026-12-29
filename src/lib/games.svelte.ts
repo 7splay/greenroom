@@ -1,12 +1,13 @@
 import type { StorageBaseline } from "./downloads";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
-import { api, errorText, type Game, type InstalledApp } from "./api";
+import { api, errorText, type Game, type GamePassNews, type InstalledApp } from "./api";
 import {
   availableLibraryCount,
   compareEntryDates,
   DEFAULT_QUERY,
   DEFAULT_SOURCES,
   enrichStoreResults,
+  filterGames,
   indexTitleDates,
   isGamePick,
   matchingGames,
@@ -16,12 +17,15 @@ import {
   mergeInstalledGames,
   mergeLibrary,
   normalizeSources,
+  onPassList,
   tierDifference,
   toggleSource,
   type GamePassBadge,
   type GamePassTier,
   type GameQuery,
   type LibrarySources,
+  type PassDates,
+  type PassList,
   type StoreFilter,
   type StorePlatform,
 } from "./games";
@@ -35,6 +39,7 @@ const STORE_FILTER_KEY = "greenroom.games.storeFilter";
 const STORE_PLATFORM_KEY = "greenroom.games.storePlatform";
 /** How many Game Pass products to hydrate per page (Display Catalog). */
 export const GAME_PASS_PAGE = 40;
+const HOUR = 3600_000;
 
 function savedStoreFilter(): StoreFilter {
   const raw = globalThis.localStorage?.getItem(STORE_FILTER_KEY);
@@ -79,7 +84,7 @@ function savedQuery(): GameQuery {
         sources = { ...DEFAULT_SOURCES, played: false, gamePassUltimate: true };
       }
     }
-    return { ...DEFAULT_QUERY, ...rest, sources: normalizeSources(sources), search: "" };
+    return { ...DEFAULT_QUERY, ...rest, sources: normalizeSources(sources), search: "", passList: "all" };
   } catch {
     return { ...DEFAULT_QUERY };
   }
@@ -124,6 +129,7 @@ class GameStore {
       this.epoch++;
       this.catalogEpoch++;
       this.resetDates();
+      this.resetNews();
       this.items = [];
       this.installedApps = [];
       this.storageReports.clear();
@@ -156,6 +162,7 @@ class GameStore {
   /** Drops cached Game Pass lists and Store search hits (e.g. after changing Store region). */
   resetCatalog() {
     this.resetDates();
+    this.resetNews();
     this.catalogEpoch++;
     this.storeRun++;
     this.essentialState = emptyTier();
@@ -221,10 +228,10 @@ class GameStore {
   }
 
   /** Silently fetches SIGLS product id lists for all 3 tiers so badges show the lowest tier. */
-  ensureTierIndex() {
+  ensureTierIndex(again = false) {
     for (const tier of ["essential", "premium", "ultimate"] as const) {
       const state = this.tierState(tier);
-      if (state.loaded || state.loading) continue;
+      if ((state.loaded && !again) || state.loading) continue;
       const epoch = this.catalogEpoch;
       this.setTierState(tier, { ...state, loading: true });
       api
@@ -251,7 +258,7 @@ class GameStore {
         .catch((error) => {
           if (epoch !== this.catalogEpoch) return;
           const latest = this.tierState(tier);
-          this.setTierState(tier, { ...latest, loading: false, failed: true });
+          this.setTierState(tier, { ...latest, loading: false, failed: latest.failed || !latest.loaded });
           void api.log(`gamepass tier index ${tier} unavailable: ${errorText(error)}`);
         });
     }
@@ -284,8 +291,74 @@ class GameStore {
           : null,
   );
 
+  /** New and leaving games of every tier. */
+  private news = $state.raw<GamePassNews | null>(null);
+  private newsFailed = $state(false);
+  private newsAsked = 0;
+
+  private resetNews() {
+    this.news = null;
+    this.newsFailed = false;
+    this.newsAsked = 0;
+  }
+
+  private async loadNews() {
+    const epoch = this.catalogEpoch;
+    this.newsAsked = Date.now();
+    this.newsFailed = false;
+    try {
+      const news = await api.gamePassNews();
+      if (epoch === this.catalogEpoch) this.news = news;
+    } catch (error) {
+      if (epoch !== this.catalogEpoch) return;
+      this.newsFailed = !this.news;
+      void api.log(`gamepass news unavailable: ${errorText(error)}`);
+    }
+  }
+
+  // Game Pass changes every other week, and the window can stay open for longer than that.
+  private ensureNews() {
+    if (Date.now() - this.newsAsked < (this.news ? 6 * HOUR : HOUR / 6)) return;
+    if (this.news) this.ensureTierIndex(true);
+    void this.loadNews();
+  }
+
+  /** The part of the selected tier being browsed; null means all of it. */
+  private selection = $derived.by(() => {
+    const list = this.query.passList;
+    const tier = this.tierExclusions;
+    if (list === "all" || (tier && tier.status !== "ready")) return tier;
+    const dates = this.news?.[list];
+    if (!dates)
+      return { status: this.newsFailed ? "failed" : "loading", ids: [], products: new Set<string>() };
+    const ids = onPassList(tier?.ids ?? this.tierState(this.selectedTier).ids, list, dates);
+    return { status: "ready", ids, products: new Set(ids.map((id) => id.trim().toLowerCase())) };
+  });
+
+  /** How many games of the selected tier are on a short list, once that is known. */
+  passListCount(list: PassList): number | null {
+    const tier = this.tierExclusions ?? this.tierState(this.selectedTier);
+    const known = "status" in tier ? tier.status === "ready" : tier.loaded;
+    return list !== "all" && known && this.news ? onPassList(tier.ids, list, this.news[list]).length : null;
+  }
+
+  get passListFailed() {
+    return this.query.passList !== "all" && this.newsFailed;
+  }
+
+  /** The short lists have an order of their own. */
+  readonly order = $derived.by((): Pick<GameQuery, "sort" | "reverse"> => {
+    const { passList, sort, reverse } = this.query;
+    return passList === "all" ? { sort, reverse } : { sort: "dateAdded", reverse: passList === "leaving" };
+  });
+  private byEntryDate = $derived(this.query.passList === "all" && this.query.sort === "dateAdded");
+
   private catalogTitles = $state.raw<Record<string, string>>({});
-  dates = $state.raw<Record<string, number | null>>({});
+  dates = $state.raw<PassDates>({});
+  /** The dates that games are sorted by and labeled with. */
+  readonly listDates = $derived(
+    this.query.passList === "all" ? this.dates : (this.news?.[this.query.passList] ?? {}),
+  );
   private loadingDates = $state(false);
   private failedDates = $state(false);
 
@@ -304,26 +377,21 @@ class GameStore {
   );
 
   private indexCandidates = $derived.by(() => {
-    if (!this.gamePassSelected || (!this.historyFilter && this.query.sort !== "dateAdded")) return [];
-    return this.tierExclusions?.ids ?? this.tierState(this.selectedTier).ids;
+    if (!this.gamePassSelected || (!this.historyFilter && !this.byEntryDate)) return [];
+    return this.selection?.ids ?? this.tierState(this.selectedTier).ids;
   });
 
-  readonly titleDates = $derived(indexTitleDates(this.dates, this.catalogTitles, this.indexCandidates));
+  readonly titleDates = $derived(indexTitleDates(this.listDates, this.catalogTitles, this.indexCandidates));
   private missingDates = $derived(
     this.indexCandidates.map((id) => id.trim().toLowerCase()).filter((id) => !Object.hasOwn(this.dates, id)),
   );
 
   get checkingEditions() {
-    return (
-      this.historyFilter &&
-      this.query.sort !== "dateAdded" &&
-      !this.failedDates &&
-      this.missingDates.length > 0
-    );
+    return this.historyFilter && !this.byEntryDate && !this.failedDates && this.missingDates.length > 0;
   }
 
   get datesFailed() {
-    return this.query.sort === "dateAdded" && this.failedDates && this.missingDates.length > 0;
+    return this.byEntryDate && this.failedDates && this.missingDates.length > 0;
   }
 
   async ensureDates() {
@@ -344,9 +412,9 @@ class GameStore {
   }
 
   private difference = $derived.by(() => {
-    const base = this.tierExclusions;
+    const base = this.selection;
     if (!this.indexCandidates.length) return base;
-    const byDate = this.query.sort === "dateAdded";
+    const byDate = this.byEntryDate;
     if (byDate && this.missingDates.length)
       return { status: this.datesFailed ? "failed" : "loading", ids: [], products: new Set<string>() };
     const dates = this.dates;
@@ -393,7 +461,7 @@ class GameStore {
     let products = diff?.products;
     // Previously cached cards can be far down the new order. Show only the
     // continuous loaded portion so subsequent pages never jump ahead of them.
-    if (this.gamePassOnly && this.query.sort === "dateAdded" && diff && !this.query.search.trim()) {
+    if (this.gamePassOnly && this.order.sort === "dateAdded" && diff && !this.query.search.trim()) {
       const fetched = new Set(this.tierState(this.selectedTier).fetched);
       products = new SvelteSet<string>();
       for (const id of diff.ids) {
@@ -429,6 +497,17 @@ class GameStore {
     );
     return [...enriched, ...known.map((g) => ({ ...g, isGamePass: true }))];
   });
+
+  /** Filters and sorts rows for the page. */
+  arrange(rows: Game[]): Game[] {
+    return filterGames(
+      rows,
+      { ...this.query, ...this.order },
+      this.playtime,
+      this.listDates,
+      this.titleDates,
+    );
+  }
 
   private get activeTierIds(): string[] {
     if (this.difference) return this.difference.ids;
@@ -479,8 +558,7 @@ class GameStore {
 
   /** Size of the active library (total SIGLS count when browsing a Game Pass tier alone). */
   get availableCount(): number {
-    if (this.gamePassOnly)
-      return this.tierExclusions?.ids.length ?? this.tierState(this.selectedTier).ids.length;
+    if (this.gamePassOnly) return this.selection?.ids.length ?? this.tierState(this.selectedTier).ids.length;
     return availableLibraryCount(this.libraryItems);
   }
 
@@ -589,7 +667,7 @@ class GameStore {
   }
 
   saveQuery() {
-    const { search: _search, ...rest } = this.query;
+    const { search: _search, passList: _passList, ...rest } = this.query;
     globalThis.localStorage?.setItem(QUERY_KEY, JSON.stringify(rest));
   }
 
@@ -601,9 +679,12 @@ class GameStore {
   toggleSource(key: keyof LibrarySources) {
     const sources = toggleSource(this.query.sources, key);
     this.query = { ...this.query, sources };
-    if (!this.gamePassSelected && this.query.sort === "dateAdded") {
-      this.query.sort = "lastPlayed";
-      this.query.reverse = false;
+    if (!this.gamePassSelected) {
+      this.query.passList = "all";
+      if (this.query.sort === "dateAdded") {
+        this.query.sort = "lastPlayed";
+        this.query.reverse = false;
+      }
     }
     this.saveQuery();
     void this.ensureSources();
@@ -830,6 +911,7 @@ class GameStore {
     const s = this.query.sources;
     if ((s.played || this.gamePassOnly) && !this.loaded && !this.loading) void this.refresh();
     if (s.installed && !this.installedLoaded && !this.installedLoading) void this.refreshInstalled();
+    if (this.gamePassSelected) this.ensureNews();
     const ensureTier = (on: boolean, tier: GamePassTier, state: TierState) => {
       if (!on) return;
       if (!state.loaded && !state.loading) void this.refreshTier(tier);
@@ -850,6 +932,12 @@ class GameStore {
   }
 
   retrySelected() {
+    const listFailed = this.passListFailed;
+    if (this.gamePassSelected) void this.loadNews();
+    if (listFailed) {
+      this.ensure();
+      return;
+    }
     if (this.datesFailed) {
       this.failedDates = false;
       void this.ensureDates();
@@ -932,7 +1020,7 @@ class GameStore {
   openFromCapture(titleId: string | null, name: string) {
     void api.log(`open game from capture titleId=${titleId ?? "-"}`);
     app.go("games");
-    this.query = { ...this.query, sources: { ...DEFAULT_SOURCES } };
+    this.query = { ...this.query, passList: "all", sources: { ...DEFAULT_SOURCES } };
     if (this.query.sort === "dateAdded") {
       this.query.sort = "lastPlayed";
       this.query.reverse = false;

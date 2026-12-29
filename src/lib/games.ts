@@ -5,6 +5,10 @@ export type StatusFilter = "all" | "hasData" | "noData" | "completed" | "inProgr
 /** Game Pass subscription tiers; each is its own independent filter chip. */
 export type GamePassTier = "essential" | "premium" | "ultimate";
 export type GamePassBadge = GamePassTier | "gamePass";
+/** What to browse in a tier: all of it, or one of Xbox's own short lists. */
+export type PassList = "all" | "added" | "leaving";
+/** Milliseconds since 1970 for each lowercase product id; null when Xbox gives no date. */
+export type PassDates = Record<string, number | null>;
 export type StoreFilter = "gamesAndDlc" | "games" | "all" | "addons";
 export type StorePlatform = "xbox" | "Xbox Series" | "Xbox One" | "PC" | "all";
 
@@ -26,6 +30,7 @@ export type GameQuery = {
   status: StatusFilter;
   reverse: boolean;
   excludeLowerTiers: boolean;
+  passList: PassList;
   sources: LibrarySources;
 };
 
@@ -44,6 +49,7 @@ export const DEFAULT_QUERY: GameQuery = {
   status: "all",
   reverse: false,
   excludeLowerTiers: false,
+  passList: "all",
   sources: { ...DEFAULT_SOURCES },
 };
 
@@ -53,6 +59,12 @@ export const SOURCE_CHIPS: Array<{ key: keyof LibrarySources; label: string }> =
   { key: "gamePassEssential", label: "Game Pass Essential" },
   { key: "gamePassPremium", label: "Game Pass Premium" },
   { key: "gamePassUltimate", label: "Game Pass Ultimate" },
+];
+
+export const PASS_LISTS: Array<{ key: PassList; label: string }> = [
+  { key: "all", label: "All" },
+  { key: "added", label: "Recently added" },
+  { key: "leaving", label: "Leaving soon" },
 ];
 
 const time = (iso: string | null) => (iso ? new Date(iso).getTime() || 0 : 0);
@@ -87,11 +99,33 @@ export function compareEntryDates(
   return reverse ? a - b : b - a;
 }
 
-export function indexTitleDates(
-  dates: Record<string, number | null>,
-  catalogTitles: Record<string, string>,
-  ids: string[],
-) {
+/** The products of a tier on a short list: newest first, or the first to leave first. */
+export function onPassList(ids: string[], list: "added" | "leaving", dates: PassDates): string[] {
+  const key = (id: string) => id.trim().toLowerCase();
+  return ids
+    .filter((id) => Object.hasOwn(dates, key(id)))
+    .sort((a, b) => compareEntryDates(dates[key(a)], dates[key(b)], list === "leaving"));
+}
+
+/** Longer ago, the year says more than the day. */
+const RECENT_MS = 330 * 86_400_000;
+
+/** When a game came to Game Pass, or its last day there. The date itself stays on one line. */
+export function passDateLabel(
+  date: number | null | undefined,
+  list: PassList,
+  now = Date.now(),
+): string | undefined {
+  if (!date) return list === "leaving" ? undefined : "Date unknown";
+  const text = (options: Intl.DateTimeFormatOptions) =>
+    new Date(date).toLocaleDateString("en-US", { month: "short", ...options }).replaceAll(" ", "\u00a0");
+  // A game leaves at one moment everywhere, so its last day depends on where you are.
+  if (list === "leaving") return `Leaves ${text({ day: "numeric" })}`;
+  const recent = now - date < RECENT_MS;
+  return `Added ${text({ timeZone: "UTC", ...(recent ? { day: "numeric" } : { year: "numeric" }) })}`;
+}
+
+export function indexTitleDates(dates: PassDates, catalogTitles: Record<string, string>, ids: string[]) {
   const index = new Map<string, number>();
   for (const id of ids) {
     const key = id.trim().toLowerCase();
@@ -102,11 +136,7 @@ export function indexTitleDates(
   return index;
 }
 
-export function entryDate(
-  game: Game,
-  dates: Record<string, number | null>,
-  titleDates?: ReadonlyMap<string, number>,
-) {
+export function entryDate(game: Game, dates: PassDates, titleDates?: ReadonlyMap<string, number>) {
   return (
     dates[game.productId?.trim().toLowerCase() ?? ""] ?? titleDates?.get(game.titleId.trim().toLowerCase())
   );
@@ -116,7 +146,7 @@ export function filterGames(
   games: Game[],
   query: GameQuery,
   playtime: Record<string, number>,
-  dates: Record<string, number | null> = {},
+  dates: PassDates = {},
   titleDates?: ReadonlyMap<string, number>,
 ): Game[] {
   const added = (game: Game) => entryDate(game, dates, titleDates);

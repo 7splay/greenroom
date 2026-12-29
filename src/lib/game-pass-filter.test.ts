@@ -1,12 +1,18 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { api, type Game } from "./api";
+import { api, type Game, type GamePassNews } from "./api";
 import { DEFAULT_QUERY, DEFAULT_SOURCES, filterGames } from "./games";
 import { games } from "./games.svelte";
 vi.hoisted(() => vi.stubGlobal("localStorage", { getItem: vi.fn(), setItem: vi.fn() }));
 
 vi.mock("./state.svelte", () => ({ app: { onSignOut: vi.fn(), fail: vi.fn() } }));
 vi.mock("./api", () => ({
-  api: { gamePassDates: vi.fn(), gamePassProducts: vi.fn(), gamePassIds: vi.fn(), log: vi.fn() },
+  api: {
+    gamePassDates: vi.fn(),
+    gamePassNews: vi.fn(),
+    gamePassProducts: vi.fn(),
+    gamePassIds: vi.fn(),
+    log: vi.fn(),
+  },
   errorText: String,
 }));
 
@@ -24,8 +30,16 @@ function tier(...ids: string[]) {
     hydrating: false,
   };
 }
+async function loadNews(news: GamePassNews) {
+  games.loaded = true;
+  vi.mocked(api.gamePassNews).mockResolvedValue(news);
+  games.ensureSources();
+  await vi.waitFor(() => expect(games.passListCount("added")).not.toBeNull());
+}
+const products = (rows: Game[]) => rows.map((row) => row.productId);
 beforeEach(() => {
   vi.resetAllMocks();
+  games.loaded = false;
   games.resetCatalog();
   games.items = [];
   games.query = {
@@ -274,3 +288,122 @@ it.each(["lastPlayed", "timePlayed", "name", "completion", "achievements"] as co
     games.loaded = false;
   },
 );
+
+it("shows what is new and what leaves in the selected tier, in the order of the dates", async () => {
+  games.query.excludeLowerTiers = false;
+  games.query.sort = "name";
+  games.query.reverse = true;
+  await loadNews({ added: { c: 10, b: 30, a: 20, other: 40 }, leaving: { b: 200, a: 100 } });
+  expect(games.passListCount("all")).toBeNull();
+  expect(games.passListCount("added")).toBe(3);
+  expect(products(games.arrange(games.libraryItems))).toEqual(["C", "b", "A"]);
+
+  games.query.passList = "added";
+  expect(products(games.arrange(games.libraryItems))).toEqual(["b", "A", "C"]);
+  expect(games.availableCount).toBe(3);
+  games.query.passList = "leaving";
+  expect(products(games.arrange(games.libraryItems))).toEqual(["A", "b"]);
+  expect(games.availableCount).toBe(2);
+  expect(games.listDates.a).toBe(100);
+
+  games.query.sources = { ...DEFAULT_SOURCES, played: false, gamePassEssential: true };
+  expect(games.passListCount("added")).toBe(1);
+  expect(products(games.libraryItems)).toEqual([" a "]);
+  games.query.sources = { ...DEFAULT_SOURCES, played: false, gamePassUltimate: true };
+  games.query.excludeLowerTiers = true;
+  expect(games.passListCount("leaving")).toBe(0);
+  expect(games.libraryItems).toEqual([]);
+  expect(games.catalogReady).toBe(true);
+
+  games.query.passList = "all";
+  expect(games.order).toEqual({ sort: "name", reverse: true });
+  expect(products(games.libraryItems)).toEqual(["C"]);
+});
+
+it("loads only the products on the short list", async () => {
+  const ids = Array.from({ length: 300 }, (_, i) => String(i + 1));
+  games.ultimateState = { ...tier(...ids), items: [], fetched: ["1"] };
+  games.query.excludeLowerTiers = false;
+  await loadNews({ added: { "250": 1, "299": 2 }, leaving: { "9": 1 } });
+  games.query.passList = "added";
+  expect(games.hasMoreGamePass).toBe(true);
+  vi.mocked(api.gamePassProducts).mockImplementation(async (batch) => batch.map(game));
+  await games.loadMoreGamePass();
+  expect(api.gamePassProducts).toHaveBeenCalledExactlyOnceWith(["299", "250"]);
+  expect(games.hasMoreGamePass).toBe(false);
+  expect((await games.pickTierGame("250", () => false))?.productId).toBe("299");
+  expect(api.gamePassDates).not.toHaveBeenCalled();
+
+  // Other filters still work: which games in progress leave soon?
+  games.query.passList = "leaving";
+  games.query.status = "inProgress";
+  games.items = ["9", "10"].map((id) => ({ ...game(id), completion: "inProgress" }) as Game);
+  expect(products(games.libraryItems)).toEqual(["9"]);
+  games.items = [];
+  expect(games.libraryItems).toEqual([]);
+});
+
+it("waits for the short lists only when one is open, and retries them", async () => {
+  games.loaded = true;
+  vi.mocked(api.gamePassNews).mockRejectedValueOnce(new Error("offline"));
+  games.ensureSources();
+  expect(games.catalogReady).toBe(true);
+  games.query.passList = "leaving";
+  expect(games.catalogLoading).toBe(true);
+  expect(games.passListCount("leaving")).toBeNull();
+  await vi.waitFor(() => expect(games.catalogFailed).toBe(true));
+  expect(games.passListFailed).toBe(true);
+  games.query.passList = "all";
+  expect(games.catalogFailed).toBe(false);
+
+  // Coming back to the page doesn't ask again right away, but "Try again" does.
+  games.ensureSources();
+  expect(api.gamePassNews).toHaveBeenCalledTimes(1);
+  games.query.passList = "leaving";
+  vi.mocked(api.gamePassNews).mockResolvedValueOnce({ added: {}, leaving: { c: 1 } });
+  games.retrySelected();
+  await vi.waitFor(() => expect(products(games.libraryItems)).toEqual(["C"]));
+  expect(games.catalogFailed).toBe(false);
+  // The tier itself was fine, so it isn't loaded again.
+  expect(api.gamePassIds).not.toHaveBeenCalled();
+});
+
+it("updates the lists and the tiers behind the scenes when the window stays open", async () => {
+  games.query.excludeLowerTiers = false;
+  await loadNews({ added: { a: 1 }, leaving: {} });
+  games.query.passList = "added";
+  const start = Date.now();
+  const now = vi.spyOn(Date, "now").mockReturnValue(start + 5 * 3600_000);
+  games.ensureSources();
+  expect(api.gamePassNews).toHaveBeenCalledTimes(1);
+  now.mockReturnValue(start + 7 * 3600_000);
+  vi.mocked(api.gamePassNews).mockResolvedValue({ added: { a: 1, new: 2 }, leaving: {} });
+  vi.mocked(api.gamePassIds).mockImplementation(async (name) => {
+    if (name === "essential") throw new Error("offline");
+    return ["A", "b", "C", "NEW"];
+  });
+  games.ensureSources();
+  // Nothing disappears meanwhile.
+  expect(products(games.libraryItems)).toEqual(["A"]);
+  expect(games.catalogLoading).toBe(false);
+  await vi.waitFor(() => expect(games.passListCount("added")).toBe(2));
+  expect(games.hasMoreGamePass).toBe(true);
+  expect(games.essentialState).toMatchObject({ ids: [" a "], loaded: true, loading: false, failed: false });
+  now.mockRestore();
+});
+
+it("goes back to the whole tier when Game Pass is turned off, and never saves a short list", async () => {
+  games.query.passList = "leaving";
+  games.query.sort = "name";
+  games.saveQuery();
+  const saved = JSON.parse(vi.mocked(localStorage.setItem).mock.lastCall![1]);
+  expect(saved).toMatchObject({ sort: "name", sources: { gamePassUltimate: true } });
+  expect(saved).not.toHaveProperty("passList");
+  games.loaded = true;
+  vi.mocked(api.gamePassNews).mockResolvedValue({ added: {}, leaving: {} });
+  games.toggleSource("gamePassPremium");
+  expect(games.query.passList).toBe("leaving");
+  games.toggleSource("gamePassPremium");
+  expect(games.query.sources.played).toBe(true);
+  expect(games.query.passList).toBe("all");
+});

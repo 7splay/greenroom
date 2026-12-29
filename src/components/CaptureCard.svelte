@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { archive } from "../lib/archive.svelte";
-  import type { Capture } from "../lib/api";
+  import { archive, isActive, progressText } from "../lib/archive.svelte";
+  import { demoMode, type Capture } from "../lib/api";
   import { formatDuration, relativeTime } from "../lib/format";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
@@ -8,16 +8,28 @@
   let {
     item,
     onopen,
+    ondrag,
+    saved = false,
     selecting = false,
     selected = false,
-  }: { item: Capture; onopen: (item: Capture) => void; selecting?: boolean; selected?: boolean } = $props();
+  }: {
+    item: Capture;
+    onopen: (item: Capture) => void;
+    ondrag: (event: MouseEvent, item: Capture) => void;
+    /** Shown among saved captures, where nobody needs to be told that it is one. */
+    saved?: boolean;
+    selecting?: boolean;
+    selected?: boolean;
+  } = $props();
   const duration = $derived(formatDuration(item.durationSeconds));
+  const transfer = $derived(archive.jobs.get(item.id));
 </script>
 
 <button
   class="card"
   class:selected
   onclick={() => onopen(item)}
+  onmousedown={demoMode ? undefined : (event) => ondrag(event, item)}
   title={item.titleName}
   role={selecting ? "checkbox" : undefined}
   aria-checked={selecting ? selected : undefined}
@@ -29,7 +41,9 @@
       <Icon name={item.kind === "clip" ? "play" : "image"} size={12} stroke={2.6} />
       {duration ?? (item.kind === "clip" ? "Clip" : "Screenshot")}
     </span>
-    {#if !selecting && archive.files.has(item.id)}
+    {#if !selecting && transfer && isActive(transfer)}
+      <span class="badge saved"><Icon name="download" size={14} /> {progressText(transfer)}</span>
+    {:else if !selecting && !saved && archive.files.has(item.id)}
       <span class="badge saved" title="Saved locally"><Icon name="check" size={14} /> Saved</span>
     {/if}
     {#if item.state}<span class="chip warn status">

@@ -1,4 +1,4 @@
-//! Private JSON files (tokens, device key, config) in the app-data directory.
+//! Private files (tokens, device key, config, pictures) in the app-data directory.
 //!
 //! Plain files with 0600 permissions inside a 0700 directory. No OS keychain or keyring is used.
 
@@ -31,14 +31,23 @@ impl Store {
         restrict(&self.dir, 0o700)
     }
 
-    /// Atomic write: private temporary file, then rename over the target.
+    /// A private folder in this one.
+    pub fn folder(&self, name: &str) -> Self {
+        Self::new(self.dir.join(name))
+    }
+
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> io::Result<()> {
-        self.ensure_dir()?;
         let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+        self.write(name, &bytes)
+    }
+
+    /// Atomic write: private temporary file, then rename over the target.
+    pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.ensure_dir()?;
         let temporary = self.dir.join(format!(".{name}.{}.tmp", std::process::id()));
         {
             let mut file = private_file(&temporary)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
         }
         let target = self.path(name);

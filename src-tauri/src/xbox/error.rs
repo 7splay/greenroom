@@ -29,7 +29,16 @@ impl Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::Message(error.to_string())
+        use std::io::ErrorKind::{PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+        match error.kind() {
+            StorageFull | QuotaExceeded => {
+                Self::msg("The disk is full. Free up some space, then try again.")
+            }
+            PermissionDenied | ReadOnlyFilesystem => Self::msg(
+                "Greenroom isn't allowed to save in this folder. Allow it in your system settings or choose another folder.",
+            ),
+            _ => Self::Message(error.to_string()),
+        }
     }
 }
 
@@ -47,5 +56,13 @@ mod tests {
                 serde_json::json!({"kind": "message", "message": "Text."})
             );
         }
+    }
+
+    #[test]
+    fn a_folder_without_room_or_permission_gets_advice() {
+        let text = |kind: std::io::ErrorKind| Error::from(std::io::Error::from(kind)).to_string();
+        assert!(text(std::io::ErrorKind::StorageFull).starts_with("The disk is full."));
+        assert!(text(std::io::ErrorKind::PermissionDenied).ends_with("or choose another folder."));
+        assert_eq!(text(std::io::ErrorKind::NotFound), "entity not found");
     }
 }

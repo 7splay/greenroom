@@ -3,6 +3,7 @@
 use crate::background;
 use crate::config::SharedConfig;
 use crate::downloads::{self, blocking, Preferences};
+use crate::drag_out;
 use crate::keymap::{KeymapData, KEYMAP_FILE};
 use crate::stream;
 use crate::transfers::{Event, Live, Selection, Transfers};
@@ -16,7 +17,7 @@ use crate::xbox::{log, xal, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -215,19 +216,19 @@ pub async fn capture_page(
     kind: CaptureKind,
     cursor: Option<PageCursor>,
 ) -> Result<CaptureChunk> {
-    // The UI refreshes both kinds together, so one of them is enough to look at the files.
-    let refreshing = cursor.is_none() && kind == CaptureKind::Clip;
+    // The UI refreshes both kinds together, so one of them is enough to look at the saved files.
+    // That works without Xbox too.
+    if cursor.is_none() && kind == CaptureKind::Clip {
+        let transfers = state.transfers.clone();
+        // The page doesn't wait for this, because the drive may be slow.
+        tauri::async_runtime::spawn(async move { transfers.refresh_files_if_idle().await });
+    }
     let session = state.service.capture_session().await?;
     let page = state
         .service
         .capture_page(session, kind, &cursor.unwrap_or_default())
         .await?;
     state.transfers.observe(session, &page.items);
-    if refreshing {
-        let transfers = state.transfers.clone();
-        // The page doesn't wait for this, because the drive may be slow.
-        tauri::async_runtime::spawn(async move { transfers.refresh_files_if_idle().await });
-    }
     Ok(page)
 }
 
@@ -334,10 +335,10 @@ pub async fn cancel_downloads(state: State<'_, AppState>, id: Option<String>) ->
     Ok(())
 }
 
-/// Clears finished downloads from the list. Files stay.
+/// Clears failed downloads from the list.
 #[tauri::command]
-pub async fn clear_downloads(state: State<'_, AppState>) -> Result<()> {
-    state.transfers.clear().await;
+pub async fn dismiss_failed(state: State<'_, AppState>) -> Result<()> {
+    state.transfers.dismiss_failed().await;
     Ok(())
 }
 
@@ -358,8 +359,14 @@ pub async fn copy_screenshot(app: AppHandle, state: State<'_, AppState>, capture
         return Err(Error::msg("Select a screenshot to copy."));
     }
     let session = state.service.capture_session().await?;
-    let fresh = state.service.fresh_capture(&capture).await?;
-    let image = downloads::screenshot(state.service.http().client(), &fresh).await?;
+    let files = state.transfers.files(std::slice::from_ref(&capture.id));
+    let bytes = if let Some([file]) = files.as_deref() {
+        blocking(|| downloads::read_screenshot(file))?
+    } else {
+        let fresh = state.service.fresh_capture(&capture).await?;
+        downloads::screenshot(state.service.http().client(), &fresh).await?
+    };
+    let image = blocking(|| downloads::for_clipboard(&bytes))?;
     state
         .service
         .in_capture_session(session, || {
@@ -383,6 +390,39 @@ pub async fn reveal_path(app: AppHandle, state: State<'_, AppState>, path: Strin
     app.opener()
         .reveal_item_in_dir(&path)
         .map_err(|_| Error::msg("Could not open the folder."))
+}
+
+/// Opens a saved capture in the app that the system uses for such files.
+#[tauri::command]
+pub async fn open_capture(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<()> {
+    let files = state.transfers.files(&[id]).unwrap_or_default();
+    let Some(file) = files.first() else {
+        return Err(Error::msg(
+            "The file isn't there any more. It may have been moved or deleted.",
+        ));
+    };
+    app.opener()
+        .open_path(file.to_string_lossy(), None::<&str>)
+        .map_err(|_| Error::msg("Could not open the file."))
+}
+
+/// Lets the user drop saved captures into another app. The window calls this as soon as they drag.
+/// They grabbed the first one or, if there are several, the one with the id `grabbed`.
+#[tauri::command]
+pub async fn drag_captures(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    grabbed: String,
+) -> Result<()> {
+    let Some(files) = state.transfers.files(&ids) else {
+        return Err(Error::msg(if ids.len() == 1 {
+            "The file isn't there any more. Drag it again to download it."
+        } else {
+            "Some of the files aren't there any more. Drag them again to download them."
+        }));
+    };
+    drag_out::start(window, files, state.transfers.picture_of(&grabbed)).await
 }
 
 /// Opens the backup or download folder. Without a choice, the one that fills up by itself.
@@ -433,6 +473,13 @@ pub async fn game_pass_dates(
 ) -> Result<crate::xbox::gamepass::GamePassIndex> {
     let market = state.config.get().store_market();
     state.service.game_pass_dates(&ids, market).await
+}
+
+/// New and leaving Game Pass games with their dates.
+#[tauri::command]
+pub async fn game_pass_news(state: State<'_, AppState>) -> Result<crate::xbox::gamepass::GamePassNews> {
+    let market = state.config.get().store_market();
+    state.service.game_pass_news(market).await
 }
 
 /// Hydrate a page of Game Pass product ids into library rows.

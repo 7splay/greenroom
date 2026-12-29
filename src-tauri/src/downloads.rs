@@ -1,12 +1,14 @@
 //! Saving captures to disk with readable, unique file names.
 
+use crate::pictures;
 use crate::xbox::captures::{Capture, CaptureKind};
 use crate::xbox::storage::Store;
 use crate::xbox::{log, Error, Result};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,8 @@ pub struct Archive {
     identities: BTreeMap<String, SavedFile>,
     /// The backup or download folder that each file was saved in, which may have subfolders.
     folders: BTreeMap<String, PathBuf>,
+    /// What Xbox said about each capture, which it may have deleted since.
+    captures: BTreeMap<String, Capture>,
     pub preferences: Option<Preferences>,
 }
 
@@ -176,10 +180,26 @@ impl Archive {
         look
     }
 
-    pub fn record(&mut self, id: String, file: &PlacedFile) {
-        self.identities.insert(id.clone(), file.saved.clone());
-        self.folders.insert(id.clone(), file.root.clone());
-        self.files.insert(id, file.path.clone());
+    pub fn record(&mut self, item: &Capture, file: &PlacedFile) {
+        self.identities.insert(item.id.clone(), file.saved.clone());
+        self.folders.insert(item.id.clone(), file.root.clone());
+        self.files.insert(item.id.clone(), file.path.clone());
+        self.describe(item);
+    }
+
+    /// Keeps what stays true about a capture without Xbox.
+    fn describe(&mut self, item: &Capture) {
+        let kept = Capture {
+            thumbnail: None,
+            media: None,
+            media_expiry: None,
+            state: None,
+            restricted: false,
+            views: None,
+            likes: None,
+            ..item.clone()
+        };
+        self.captures.insert(item.id.clone(), kept);
     }
 
     /// Adds everything that was saved while this history couldn't be read.
@@ -187,6 +207,61 @@ impl Archive {
         self.files.extend(later.files.clone());
         self.identities.extend(later.identities.clone());
         self.folders.extend(later.folders.clone());
+        self.captures.extend(later.captures.clone());
+    }
+
+    /// The capture in a saved file, without any links. Older versions only wrote down the file.
+    pub fn capture(&self, id: &str) -> Option<Capture> {
+        let known = self.captures.get(id).cloned();
+        known.or_else(|| Some(guess(id, self.files.get(id)?)))
+    }
+
+    /// Whether an older version saved this without writing down what it is.
+    fn is_vague(&self, id: &str) -> bool {
+        self.files.contains_key(id) && !self.captures.contains_key(id)
+    }
+
+    /// Whether some saved captures are only known by the names of their files.
+    pub fn has_gaps(&self) -> bool {
+        self.files.keys().any(|id| self.is_vague(id))
+    }
+
+    /// Fills gaps with what Xbox says about these captures. Returns the ones that were missing.
+    pub fn learn(&mut self, items: &[Capture]) -> Vec<String> {
+        let vague: Vec<_> = items.iter().filter(|item| self.is_vague(&item.id)).collect();
+        for item in &vague {
+            self.describe(item);
+        }
+        vague.into_iter().map(|item| item.id.clone()).collect()
+    }
+
+    /// Xbox doesn't know the rest any more, so the names of the files have to do. Returns what
+    /// was added.
+    pub fn close_gaps(&mut self) -> Vec<String> {
+        // Other captures of the same game tell how it is really spelled.
+        let known = self.captures.values();
+        let games: BTreeMap<_, _> = known
+            .map(|item| {
+                (
+                    safe_title(&item.title_name),
+                    (item.title_name.clone(), item.title_id.clone()),
+                )
+            })
+            .collect();
+        let mut closed = Vec::new();
+        for (id, file) in &self.files {
+            if self.captures.contains_key(id) {
+                continue;
+            }
+            let mut item = guess(id, file);
+            if let Some((name, title_id)) = games.get(&item.title_name) {
+                item.title_name.clone_from(name);
+                item.title_id.clone_from(title_id);
+            }
+            closed.push(id.clone());
+            self.captures.insert(id.clone(), item);
+        }
+        closed
     }
 
     /// Whether a capture was saved in this backup or download folder.
@@ -254,6 +329,59 @@ fn safe_title(title: &str) -> String {
     clean.to_owned()
 }
 
+/// How file names tell when a capture was made.
+const STAMP: &str = "%Y-%m-%d %H.%M.%S";
+
+/// What the name of a file that `destination` came up with tells about the capture in it.
+fn guess(id: &str, file: &Path) -> Capture {
+    const LENGTH: usize = "2026-03-15 12.00.00".len();
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    // Without the number of a second file with the same name.
+    let numbered = stem.strip_suffix(')').and_then(|rest| rest.rsplit_once(" ("));
+    let name = match numbered {
+        Some((name, number)) if number.parse::<u32>().is_ok() => name,
+        _ => &*stem,
+    };
+    let date = |stamp: Option<&str>| {
+        let date = NaiveDateTime::parse_from_str(stamp?, STAMP).ok()?;
+        Some(date.and_local_timezone(Local).earliest()?.to_rfc3339())
+    };
+    let (start, end) = (name.get(..LENGTH), name.len().checked_sub(LENGTH));
+    let (title, date) = if let Some(date) = date(start) {
+        (&name[LENGTH..], Some(date))
+    } else if let Some((end, date)) = end.and_then(|end| Some((end, date(name.get(end..))?))) {
+        (&name[..end], Some(date))
+    } else {
+        (name, None)
+    };
+    let extension = file.extension().unwrap_or_default().to_string_lossy();
+    let video = matches!(&*extension, "mp4" | "mov");
+    Capture {
+        id: id.into(),
+        content_id: id.rsplit(':').next().unwrap_or_default().into(),
+        kind: if video {
+            CaptureKind::Clip
+        } else {
+            CaptureKind::Screenshot
+        },
+        title_id: None,
+        title_name: safe_title(title),
+        date,
+        uploaded_at: None,
+        duration_seconds: None,
+        width: None,
+        height: None,
+        thumbnail: None,
+        media: None,
+        media_expiry: None,
+        state: None,
+        restricted: false,
+        views: None,
+        likes: None,
+        device: None,
+    }
+}
+
 fn destination(root: &Path, capture: &Capture, prefs: &Preferences) -> (PathBuf, String) {
     let title = safe_title(&capture.title_name);
     let date = capture
@@ -271,16 +399,14 @@ fn destination(root: &Path, capture: &Capture, prefs: &Preferences) -> (PathBuf,
                 .unwrap_or_else(|| "Undated".into()),
         );
     }
-    let stamp = date
-        .map(|d| d.format("%Y-%m-%d %H.%M.%S").to_string())
-        .unwrap_or_else(|| {
-            capture
-                .content_id
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .take(8)
-                .collect()
-        });
+    let stamp = date.map(|d| d.format(STAMP).to_string()).unwrap_or_else(|| {
+        capture
+            .content_id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect()
+    });
     let stem = if prefs.date_first {
         format!("{stamp} {title}")
     } else {
@@ -525,43 +651,64 @@ async fn media(client: &reqwest::Client, capture: &Capture) -> Result<reqwest::R
         .map_err(|e| transfer_error(e, "Couldn't fetch the capture. Check your connection and retry."))
 }
 
-pub async fn screenshot(client: &reqwest::Client, capture: &Capture) -> Result<tauri::image::Image<'static>> {
-    let mut response = media(client, capture).await?;
+/// Pictures are read as a whole, up to this size.
+const MAX_PICTURE: u64 = 64 * 1024 * 1024;
+
+fn too_large() -> Error {
+    Error::msg("This picture is too large.")
+}
+
+async fn picture(mut response: reqwest::Response) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| transfer_error(e, "Screenshot download interrupted."))?
+        .map_err(|e| transfer_error(e, "Picture download interrupted."))?
     {
-        if bytes.len() + chunk.len() > 64 * 1024 * 1024 {
-            return Err(Error::msg("Screenshot too large to copy."));
+        if (bytes.len() + chunk.len()) as u64 > MAX_PICTURE {
+            return Err(too_large());
         }
         bytes.extend_from_slice(&chunk);
     }
-    tokio::task::spawn_blocking(move || decode_screenshot(bytes))
-        .await
-        .map_err(|_| {
-            log::write("capture: screenshot worker failed");
-            Error::msg("Couldn't prepare the screenshot.")
-        })?
+    Ok(bytes)
 }
 
-fn decode_screenshot(bytes: Vec<u8>) -> Result<tauri::image::Image<'static>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader
-        .decode()
-        .map_err(|_| {
-            log::write("capture: screenshot decode failed");
-            Error::msg("Couldn't decode this screenshot.")
-        })?
-        .into_rgba8();
-    let (w, h) = img.dimensions();
-    Ok(tauri::image::Image::new_owned(img.into_raw(), w, h))
+pub async fn screenshot(client: &reqwest::Client, capture: &Capture) -> Result<Vec<u8>> {
+    picture(media(client, capture).await?).await
+}
+
+/// The small picture that Xbox shows for a capture.
+pub async fn thumbnail(client: &reqwest::Client, capture: &Capture) -> Result<Vec<u8>> {
+    let missing = || Error::msg("Xbox has no picture of this capture.");
+    let url = capture.thumbnail.as_deref().ok_or_else(missing)?;
+    let response = client.get(url).send().await;
+    let response = response.and_then(reqwest::Response::error_for_status);
+    picture(response.map_err(|e| transfer_error(e, "Couldn't fetch a picture."))?).await
+}
+
+/// A screenshot that was saved earlier. Its drive may take a while to answer.
+pub fn read_screenshot(file: &Path) -> Result<Vec<u8>> {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let file = std::fs::File::open(file)?;
+        file.take(MAX_PICTURE + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read().map_err(|error| {
+        log::write(format!("capture: saved file unreadable ({:?})", error.kind()));
+        Error::msg("Couldn't read the saved file.")
+    })?;
+    if bytes.len() as u64 > MAX_PICTURE {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// A screenshot the way the clipboard needs it.
+pub fn for_clipboard(bytes: &[u8]) -> Result<tauri::image::Image<'static>> {
+    let picture = pictures::decode(bytes)?.into_rgba8();
+    let (width, height) = picture.dimensions();
+    Ok(tauri::image::Image::new_owned(picture.into_raw(), width, height))
 }
 
 /// `target` says where and how to save. It is asked once Xbox answers and again when the file is
@@ -621,8 +768,13 @@ pub async fn download(
 /// A finished download, waiting for its final name.
 #[cfg(test)]
 pub(crate) fn staged(root: &Path, folder: &str) -> PendingFile {
+    staged_as(root, folder, "mp4", b"capture")
+}
+
+#[cfg(test)]
+pub(crate) fn staged_as(root: &Path, folder: &str, ext: &str, content: &[u8]) -> PendingFile {
     let temp = partial_file(root).unwrap();
-    std::fs::write(temp.path(), b"capture").unwrap();
+    std::fs::write(temp.path(), content).unwrap();
     PendingFile {
         root: root.into(),
         partial: Partial {
@@ -631,7 +783,7 @@ pub(crate) fn staged(root: &Path, folder: &str) -> PendingFile {
         },
         folder: folder.into(),
         stem: "a".into(),
-        ext: "mp4".into(),
+        ext: ext.into(),
     }
 }
 
@@ -645,10 +797,10 @@ mod tests {
         let source = image::RgbaImage::from_raw(2, 1, pixels.clone()).unwrap();
         let mut png = std::io::Cursor::new(Vec::new());
         source.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let image = decode_screenshot(png.into_inner()).unwrap();
+        let image = for_clipboard(png.get_ref()).unwrap();
         assert_eq!((image.width(), image.height()), (2, 1));
         assert_eq!(image.rgba(), pixels);
-        assert!(decode_screenshot(vec![1, 2, 3]).is_err());
+        assert!(for_clipboard(&[1, 2, 3]).is_err());
     }
 
     fn capture(kind: CaptureKind) -> Capture {
@@ -754,7 +906,9 @@ mod tests {
     /// Saves a capture the way a finished download does.
     fn save(archive: &mut Archive, root: &Path, folder: &str, id: &str) -> PathBuf {
         let placed = staged(root, folder).place(|_| false).unwrap();
-        archive.record(id.into(), &placed);
+        let mut item = capture(CaptureKind::Clip);
+        item.id = id.into();
+        archive.record(&item, &placed);
         placed.keep();
         archive.files[id].clone()
     }
@@ -885,6 +1039,96 @@ mod tests {
         let learned = archive.folders.clone();
         assert!(!archive.learn_folders(&["/videos/backup/halo".into()]));
         assert!(archive.folders == learned);
+    }
+
+    #[test]
+    fn a_saved_capture_is_known_without_xbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = Capture {
+            id: "id".into(),
+            title_id: Some("7".into()),
+            date: Some("2026-03-15T12:00:00+00:00".into()),
+            duration_seconds: Some(30),
+            device: Some("Xbox One".into()),
+            ..capture(CaptureKind::Clip)
+        };
+        let listed = Capture {
+            thumbnail: Some("https://xbox.test/thumbnail".into()),
+            media: Some("https://xbox.test/media".into()),
+            media_expiry: Some("2026-03-16T12:00:00+00:00".into()),
+            restricted: true,
+            views: Some(3),
+            likes: Some(1),
+            ..known.clone()
+        };
+        let mut archive = Archive::default();
+        let placed = staged(dir.path(), "").place(|_| false).unwrap();
+        archive.record(&listed, &placed);
+        let written = serde_json::to_string(&archive).unwrap();
+        let read: Archive = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.capture("id"), Some(known));
+        assert_eq!(read.capture("unknown"), None);
+        assert!(!written.contains("xbox.test"));
+    }
+
+    #[test]
+    fn file_names_tell_what_is_in_them() {
+        let mut item = capture(CaptureKind::Clip);
+        item.date = Some("2026-03-15T12:00:00Z".into());
+        let time = |item: &Capture| DateTime::parse_from_rfc3339(item.date.as_ref()?).ok();
+        for date_first in [false, true] {
+            let prefs = Preferences {
+                date_first,
+                folders: Folders::GameMonth,
+                ..Default::default()
+            };
+            let (folder, stem) = destination(Path::new("/clips"), &item, &prefs);
+            for number in ["", " (2)"] {
+                let found = guess("gameclips:0a-1b", &folder.join(format!("{stem}{number}.mp4")));
+                assert_eq!(found.title_name, "Halo_ Infinite_Test");
+                assert_eq!(time(&found), time(&item));
+                assert_eq!((&*found.content_id, found.kind), ("0a-1b", CaptureKind::Clip));
+            }
+        }
+        for (name, title) in [
+            ("Pokémon.png", "Pokémon"),
+            ("é 2026-13-45 12.00.00.jpg", "é 2026-13-45 12_00_00"),
+        ] {
+            let found = guess("a", Path::new(name));
+            assert_eq!((&*found.title_name, found.date), (title, None));
+            assert_eq!(found.kind, CaptureKind::Screenshot);
+        }
+        let nameless = guess("a", Path::new("2026-03-15 12.00.00.mp4"));
+        assert!(nameless.date.is_some() && nameless.title_name == "Unknown game");
+    }
+
+    #[test]
+    fn xbox_or_else_file_names_tell_what_older_versions_saved() {
+        let mut archive = Archive::default();
+        for (id, name) in [
+            ("a", "Halo_ Infinite_Test"),
+            ("b", "Halo_ Infinite_Test"),
+            ("c", "Hades"),
+        ] {
+            let file = format!("/clips/{name} 2026-03-15 12.00.00.mp4");
+            archive.files.insert(id.into(), file.into());
+        }
+        assert!(archive.has_gaps());
+        assert_eq!(archive.capture("a").unwrap().title_name, "Halo_ Infinite_Test");
+        let listed = ["a", "never saved"].map(|id| Capture {
+            id: id.into(),
+            title_id: Some("7".into()),
+            ..capture(CaptureKind::Clip)
+        });
+        assert_eq!(archive.learn(&listed), ["a"]);
+        assert!(archive.learn(&listed).is_empty(), "nothing new");
+        assert_eq!(archive.close_gaps(), ["b", "c"]);
+        assert!(!archive.has_gaps() && archive.close_gaps().is_empty());
+        let game = |id| archive.capture(id).map(|item| (item.title_name, item.title_id));
+        // The same game is still one game.
+        let halo = Some(("Halo: Infinite/Test".to_owned(), Some("7".to_owned())));
+        assert_eq!((game("a"), game("b")), (halo.clone(), halo));
+        assert_eq!(game("c"), Some(("Hades".into(), None)));
     }
 
     #[test]

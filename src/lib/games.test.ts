@@ -16,9 +16,12 @@ import {
   mergeInstalledGames,
   mergeLibrary,
   normalizeSources,
+  onPassList,
+  passDateLabel,
   sourceCount,
   summarize,
   toggleSource,
+  type PassList,
 } from "./games";
 
 function game(id: string, name: string, extra: Partial<Game> = {}): Game {
@@ -397,5 +400,32 @@ describe("entryDate", () => {
     ]);
     expect(entryDate(row, { catalog: 100 }, index)).toBe(100);
     expect(entryDate(row, { history: 50 }, index)).toBe(50);
+  });
+});
+
+describe("short Game Pass lists", () => {
+  it("keeps the products of the tier in the order of their dates", () => {
+    const dates = { old: 1, mid: 2, new: 3, undated: null, elsewhere: 9 };
+    const ids = ["UNDATED", "OLD", " new ", "Mid", "NOT-LISTED"];
+    expect(onPassList(ids, "added", dates)).toEqual([" new ", "Mid", "OLD", "UNDATED"]);
+    expect(onPassList(ids, "leaving", dates)).toEqual(["OLD", "Mid", " new ", "UNDATED"]);
+    expect(onPassList(ids, "added", {})).toEqual([]);
+  });
+
+  it("says when a game arrived or leaves", () => {
+    const label = (date: number | null, list: PassList) =>
+      passDateLabel(date, list, Date.UTC(2027, 0, 5))?.replaceAll("\u00a0", " ");
+    // An arrival is the same day everywhere.
+    expect(label(Date.UTC(2026, 11, 17, 23, 30), "added")).toBe("Added Dec 17");
+    expect(label(Date.UTC(2026, 2, 1), "all")).toBe("Added Mar 1");
+    expect(label(Date.UTC(2026, 0, 1), "all")).toBe("Added Jan 2026");
+    expect(label(Date.UTC(2019, 11, 31, 23, 30), "all")).toBe("Added Dec 2019");
+    expect(label(new Date(2027, 0, 15, 2).getTime(), "leaving")).toBe("Leaves Jan 15");
+    expect(label(null, "added")).toBe("Date unknown");
+    expect(label(null, "leaving")).toBeUndefined();
+  });
+
+  it("keeps the date on one line in narrow tiles", () => {
+    expect(passDateLabel(Date.UTC(2026, 11, 17), "added", Date.UTC(2026, 11, 29))).toBe("Added Dec\u00a017");
   });
 });

@@ -140,7 +140,7 @@
   <section>
     <h2>Downloads</h2>
     {#if demoMode}<p class="hint">
-        Transfers stay in memory until you reload. Choose Export sample on a completed download to save it in
+        Transfers stay in memory until you reload. Open a saved capture and choose Export sample to save it in
         your browser.
       </p>{:else}
       <p class="hint">Clips and screenshots are saved here.</p>

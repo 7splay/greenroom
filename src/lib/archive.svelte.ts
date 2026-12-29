@@ -8,7 +8,9 @@ import {
   type CaptureKind,
   type DownloadEvent,
   type DownloadJob,
+  type SavedCapture,
 } from "./api";
+import { mergeCaptures } from "./capture-list";
 import { app } from "./state.svelte";
 
 export type CaptureScope = { kind: CaptureKind | null; game: string | null; titleId?: string };
@@ -39,11 +41,24 @@ export function isActive(job: DownloadJob | undefined): boolean {
   return job?.status === "queued" || job?.status === "running";
 }
 
+/** How far an active download is. */
+export function progressText({ bytes, total }: DownloadJob): string {
+  return total ? `${Math.floor((100 * bytes) / total)}%` : "Saving…";
+}
+
 /** Downloads and capture backup, mirrored from the Rust core, which runs them without a window too. */
 class CaptureArchive {
   status = $state.raw<BackupStatus>(DISCONNECTED);
   /** Saved files that are still on disk, by capture id. */
-  files = new SvelteMap<string, string>();
+  files = new SvelteMap<string, SavedCapture>();
+  /** What is in them, newest first. */
+  saved = $derived(
+    mergeCaptures(
+      [],
+      [...this.files.values()].map((file) => file.item),
+    ),
+  );
+  /** Downloads that are waiting, running or failed, by capture id. */
   jobs = new SvelteMap<string, DownloadJob>();
   /** Settings are being saved. */
   saving = $state(false);
@@ -85,14 +100,17 @@ class CaptureArchive {
         this.jobs.clear();
         this.files.clear();
         for (const job of event.jobs) this.jobs.set(job.item.id, job);
-        for (const [id, path] of Object.entries(event.files)) this.files.set(id, path);
+        for (const [id, file] of Object.entries(event.files)) this.files.set(id, file);
         this.status = event.status;
-        for (const id of [...this.waiting.keys()]) if (!isActive(this.jobs.get(id))) this.finish(id);
+        for (const id of [...this.waiting.keys()])
+          if (!isActive(this.jobs.get(id))) this.finish(id, !this.jobs.has(id));
         break;
       case "jobs":
         for (const job of event.jobs) {
-          this.jobs.set(job.item.id, job);
-          if (!isActive(job)) this.finish(job.item.id);
+          const { id } = job.item;
+          if (isActive(job) || job.status === "failed") this.jobs.set(id, job);
+          else this.jobs.delete(id);
+          if (!isActive(job)) this.finish(id, job.status === "saved");
         }
         break;
       case "progress": {
@@ -104,12 +122,12 @@ class CaptureArchive {
       case "removed":
         for (const id of event.ids) {
           this.jobs.delete(id);
-          this.finish(id);
+          this.finish(id, false);
         }
         break;
       case "files":
-        for (const [id, path] of Object.entries(event.files))
-          if (path) this.files.set(id, path);
+        for (const [id, file] of Object.entries(event.files))
+          if (file) this.files.set(id, file);
           else this.files.delete(id);
         break;
       case "status":
@@ -123,11 +141,11 @@ class CaptureArchive {
     }
   }
 
-  private finish(id: string) {
+  /** Tells everyone who waits for a download how it ended. */
+  private finish(id: string, saved: boolean) {
     const waiting = this.waiting.get(id);
     this.waiting.delete(id);
-    const saved = this.jobs.get(id)?.status === "saved";
-    for (const resolve of waiting ?? []) resolve(saved ? (this.files.get(id) ?? null) : null);
+    for (const resolve of waiting ?? []) resolve(saved ? (this.files.get(id)?.path ?? null) : null);
   }
 
   /** Saves one capture. Resolves with its file, or null if it was canceled or failed. */
@@ -136,7 +154,7 @@ class CaptureArchive {
       // Updates can arrive before the command returns, so listen first.
       this.waiting.set(item.id, [...(this.waiting.get(item.id) ?? []), resolve]);
       void this.saveAll([item]).then((queued) => {
-        if (!queued) this.finish(item.id);
+        if (!queued) this.finish(item.id, false);
       });
     });
   }
@@ -157,7 +175,7 @@ class CaptureArchive {
   retry = (id: string) => this.run(() => api.retryDownload(id));
   cancel = (id: string) => this.run(() => api.cancelDownloads(id));
   cancelAll = () => this.run(() => api.cancelDownloads());
-  clearFinished = () => this.run(() => api.clearDownloads());
+  dismissFailed = () => this.run(() => api.dismissFailed());
   backUpNow = () => this.run(() => api.backUpNow());
 
   async configure(change: Partial<BackupPreferences>) {

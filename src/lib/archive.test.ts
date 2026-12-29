@@ -1,6 +1,13 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { archive, DEFAULT_PREFERENCES } from "./archive.svelte";
-import { api, type BackupStatus, type Capture, type DownloadEvent, type DownloadJob } from "./api";
+import {
+  api,
+  type BackupStatus,
+  type Capture,
+  type DownloadEvent,
+  type DownloadJob,
+  type SavedCapture,
+} from "./api";
 import { app } from "./state.svelte";
 
 vi.mock("./api", () => ({
@@ -16,6 +23,10 @@ vi.mock("./api", () => ({
 vi.mock("./state.svelte", () => ({ app: { onSignOut: vi.fn(), notify: vi.fn(), fail: vi.fn() } }));
 
 const clip = (id: string) => ({ id, kind: "clip" }) as Capture;
+const file = (id: string, date: string | null = null): SavedCapture => ({
+  path: id + ".mp4",
+  item: { ...clip(id), date },
+});
 const job = (id: string, status: DownloadJob["status"]): DownloadJob => ({
   item: clip(id),
   automatic: false,
@@ -44,25 +55,45 @@ beforeEach(async () => {
   signOut();
   vi.resetAllMocks();
   await archive.init();
-  send({ type: "snapshot", jobs: [job("old", "saved")], files: { old: "old.mp4" }, status });
+  send({ type: "snapshot", jobs: [job("broken", "failed")], files: { old: file("old") }, status });
 });
 
 it("shows downloads that ran before the window opened and follows them", () => {
   expect(archive.ready).toBe(true);
-  expect(archive.files.get("old")).toBe("old.mp4");
+  expect(archive.files.get("old")?.path).toBe("old.mp4");
   send({ type: "jobs", jobs: [job("new", "running")] });
   send({ type: "progress", id: "new", bytes: 5, total: 10, rate: 2 });
   expect(archive.jobs.get("new")).toMatchObject({ status: "running", bytes: 5, total: 10, rate: 2 });
-  send({ type: "jobs", jobs: [job("new", "canceled")] });
-  send({ type: "progress", id: "new", bytes: 9, total: 10, rate: 2 });
-  expect(archive.jobs.get("new")?.bytes).toBe(0);
   send({ type: "status", status: { ...status, offline: true } });
   expect(archive.status.offline).toBe(true);
   // The file was deleted in Finder.
   send({ type: "files", files: { old: null } });
-  send({ type: "removed", ids: ["old"] });
   expect(archive.files.size).toBe(0);
-  expect(statuses()).toEqual([["new", "canceled"]]);
+});
+
+it("lists downloads only until they are saved or canceled", () => {
+  send({ type: "jobs", jobs: [job("a", "queued"), job("b", "running"), job("c", "running")] });
+  send({ type: "jobs", jobs: [job("b", "saved"), job("c", "canceled")] });
+  expect(statuses()).toEqual([
+    ["broken", "failed"],
+    ["a", "queued"],
+  ]);
+  // Too late to bring it back.
+  send({ type: "progress", id: "c", bytes: 9, total: 10, rate: 2 });
+  send({ type: "removed", ids: ["broken"] });
+  send({ type: "jobs", jobs: [job("a", "saved")] });
+  expect(archive.jobs.size).toBe(0);
+});
+
+it("lists saved captures, newest first, for as long as their files are there", () => {
+  const saved = () => archive.saved.map((item) => item.id);
+  send({ type: "files", files: { older: file("older", "2026-01-01"), newer: file("newer", "2026-03-01") } });
+  expect(saved()).toEqual(["newer", "older", "old"]);
+  // Xbox told more about one of them, and the other one was deleted.
+  const update = file("older", "2026-05-01");
+  send({ type: "files", files: { older: update, newer: null } });
+  expect(saved()).toEqual(["older", "old"]);
+  expect(archive.saved[0]).toEqual(update.item);
 });
 
 it("resolves with the file once a download ends, however many wait for it", async () => {
@@ -72,9 +103,15 @@ it("resolves with the file once a download ends, however many wait for it", asyn
   });
   const waiting = [archive.save(clip("a")), archive.save(clip("a"))];
   send({ type: "jobs", jobs: [job("a", "running")] });
-  send({ type: "files", files: { a: "a.mp4" } });
+  send({ type: "files", files: { a: file("a") } });
   send({ type: "jobs", jobs: [job("a", "saved")] });
   expect(await Promise.all(waiting)).toEqual(["a.mp4", "a.mp4"]);
+});
+
+it("finds out from a new connection how a download ended", async () => {
+  const waiting = ["a", "b", "broken"].map((id) => archive.save(clip(id)));
+  send({ type: "snapshot", jobs: [job("broken", "failed")], files: { a: file("a") }, status });
+  expect(await Promise.all(waiting)).toEqual(["a.mp4", null, null]);
 });
 
 it("resolves with nothing when a download fails, is canceled, disappears or never starts", async () => {

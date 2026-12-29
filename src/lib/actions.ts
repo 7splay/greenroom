@@ -29,8 +29,13 @@ export async function copyImage(capture: Capture) {
 
 /** Shows the saved file, downloading the capture first when there is none. */
 export async function reveal(capture: Capture) {
-  const path = archive.files.get(capture.id) ?? (await archive.save(capture));
+  const path = archive.files.get(capture.id)?.path ?? (await archive.save(capture));
   if (path) await api.reveal(path).catch((e) => app.fail(e));
+}
+
+/** Opens the saved file in the app that the system uses for it. */
+export function openElsewhere(capture: Capture) {
+  return api.openCapture(capture.id).catch((e) => app.fail(e));
 }
 
 export function openFolder(backup?: boolean) {
